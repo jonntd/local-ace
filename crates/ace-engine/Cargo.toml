@@ -1,0 +1,69 @@
+[package]
+name = "ace-engine"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[features]
+# Pure-Rust CPU embedding (RTen) ships in the default build: single self-contained
+# binary with zero external ML runtime. Opt out with `--no-default-features`.
+default = ["local-rten"]
+local-candle = [
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:candle-transformers",
+    "dep:tokenizers",
+    "dep:hf-hub",
+]
+local-onnx = [
+    "dep:ort",
+    "dep:tokenizers",
+    "dep:hf-hub",
+]
+local-onnx-cuda = [
+    "local-onnx",
+    "ort/cuda",
+]
+local-onnx-coreml = [
+    "local-onnx",
+    "ort/coreml",
+]
+# Pure-Rust CPU inference via RTen; consumes the same ONNX model files as
+# `local-onnx` but requires no external onnxruntime shared library.
+local-rten = [
+    "dep:rten",
+    "dep:tokenizers",
+]
+
+[dependencies]
+ace-core = { path = "../ace-core" }
+candle-core = { version = "0.8", optional = true }
+candle-nn = { version = "0.8", optional = true }
+candle-transformers = { version = "0.8", optional = true }
+ort = { version = "2.0.0-rc.9", default-features = false, features = ["load-dynamic", "half"], optional = true }
+rten = { version = "0.28", optional = true }
+tokenizers = { version = "0.20", default-features = false, features = ["onig"], optional = true }
+hf-hub = { version = "0.3", optional = true }
+blake3.workspace = true
+dashmap.workspace = true
+half.workspace = true
+ignore.workspace = true
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+rayon.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-java.workspace = true
+tree-sitter-cpp.workspace = true
+gix = "0.91.0"

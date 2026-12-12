@@ -1,0 +1,8 @@
+/target
+/.local-ace
+/.workbuddy-ai
+**/*.rs.bk
+*.pdb
+
+# ReCode local database
+.recode

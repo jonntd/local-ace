@@ -1,0 +1,31 @@
+# cargo-dist: cross-platform static release packaging (PRD §10 release matrix).
+#
+# `dist plan` reads this file; `dist generate` derives .github/workflows/release.yml from it.
+# Nothing here runs at build time -- it only affects release CI.
+#
+# dist-workspace.toml mirrors the Cargo workspace manifest, so it needs a [workspace] table
+# before the [dist] configuration.
+[workspace]
+members = ["cargo:crates/ace-core", "cargo:crates/ace-engine", "cargo:crates/ace-cli"]
+
+[dist]
+# Pinned so CI and local `dist` agree on artifact naming and installer layout.
+cargo-dist-version = "0.34.0"
+ci = "github"
+# musl on Linux keeps the binary fully static; MSVC on Windows avoids a MinGW toolchain.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+# shell + powershell are the zero-dependency installers; npm is the "npx" wrapper from
+# PRD §10 (Phase 2). npm publishing needs an NPM_TOKEN secret in the release environment.
+installers = ["shell", "powershell", "npm"]
+# Install into ~/.cargo/bin so an existing Rust user's PATH already covers it.
+install-path = "CARGO_HOME"
+# npm publishing goes to @local-ace/ace-cli; set NPM_TOKEN in the release environment.
+npm-scope = "@local-ace"
+# Only the CLI binary is shipped; the library crates are not installable artifacts.
+precise-builds = true

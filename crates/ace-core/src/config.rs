@@ -1,0 +1,759 @@
+use crate::error::{AceError, AceResult};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct AceConfig {
+    pub workspace: WorkspaceConfig,
+    pub sync: SyncConfig,
+    pub chunking: ChunkingConfig,
+    pub embedding: EmbeddingConfig,
+    pub retrieval: RetrievalConfig,
+    pub storage_tier: StorageTierConfig,
+    pub git: GitConfig,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    pub storage_location: String,
+    pub auto_git_exclude: bool,
+    pub max_file_bytes: u64,
+    pub max_line_chars: usize,
+    pub extra_ignore_globs: Vec<String>,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            storage_location: "local".to_string(),
+            auto_git_exclude: true,
+            max_file_bytes: 1_048_576,
+            max_line_chars: 8192,
+            extra_ignore_globs: vec!["**/fixtures/**".into(), "**/snapshots/**".into()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub debounce_ms: u64,
+    pub stale_banner_grace_secs: u64,
+    pub reconcile_threads: usize,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            debounce_ms: 1800,
+            stale_banner_grace_secs: 30,
+            reconcile_threads: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChunkingConfig {
+    pub min_non_ws_chars: usize,
+    pub target_non_ws_chars: usize,
+    pub max_non_ws_chars: usize,
+    pub fallback_overlap_lines: usize,
+}
+
+impl Default for ChunkingConfig {
+    fn default() -> Self {
+        Self {
+            min_non_ws_chars: 120,
+            target_non_ws_chars: 1400,
+            max_non_ws_chars: 2200,
+            fallback_overlap_lines: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingConfig {
+    /// "disabled" | "openai_compatible" | "ollama"
+    pub provider: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub model: String,
+    pub dimensions: usize,
+    /// "auto" | "mean" | "last_token"
+    pub pooling: String,
+    /// Optional instruction prefix prepended only to query embeddings (e.g. F2LLM-v2 / Qwen3).
+    pub query_prefix: String,
+    pub max_input_chars: usize,
+    pub sliding_window_overlap_ratio: f32,
+    pub max_batch_size: usize,
+    pub max_batch_chars: usize,
+    pub max_concurrency: usize,
+    pub timeout_secs: u64,
+    pub sanitize_secrets: bool,
+    /// How many query embeddings to keep in the client-side LRU. `0` disables caching.
+    ///
+    /// A query vector costs one model call (20-200 ms locally, one HTTP round-trip
+    /// remotely) and the same handful of questions get asked repeatedly -- a retry after a
+    /// tool error, a follow-up with a different `detail`, or two MCP tools in one turn.
+    /// 256 entries at 768 dimensions is ~750 KB, which is cheap next to re-embedding.
+    pub query_cache_entries: usize,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            provider: "disabled".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key_env: "LOCAL_ACE_API_KEY".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 0,
+            pooling: "auto".to_string(),
+            query_prefix: String::new(),
+            max_input_chars: 6000,
+            sliding_window_overlap_ratio: 0.15,
+            max_batch_size: 32,
+            max_batch_chars: 60_000,
+            max_concurrency: 4,
+            timeout_secs: 20,
+            sanitize_secrets: true,
+            query_cache_entries: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetrievalConfig {
+    pub rrf_k: f64,
+    pub default_top_k: usize,
+    pub max_chunks_per_file: usize,
+    pub default_peek_tokens: usize,
+    pub default_full_tokens: usize,
+    pub enable_path_compression: bool,
+    /// Phase 3 switches. Off by default: they cost latency and are only worth enabling once
+    /// `local-ace bench recall` shows a net gain on the target corpus.
+    pub enable_rerank: bool,
+    pub enable_query_decomposition: bool,
+    /// How many formatted search replies the MCP server keeps for replay. `0` disables the
+    /// cache entirely, which is what `local-ace bench` uses to measure a cold query.
+    pub search_cache_entries: usize,
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            rrf_k: 60.0,
+            default_top_k: 20,
+            max_chunks_per_file: 3,
+            default_peek_tokens: 600,
+            default_full_tokens: 4000,
+            enable_path_compression: true,
+            enable_rerank: true,
+            enable_query_decomposition: false,
+            search_cache_entries: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageTierConfig {
+    pub upgrade_chunk_threshold: usize,
+    pub downgrade_chunk_threshold: usize,
+    pub tier_b_partitions: usize,
+    pub tier_b_probe: usize,
+}
+
+impl Default for StorageTierConfig {
+    fn default() -> Self {
+        Self {
+            upgrade_chunk_threshold: 20_000,
+            downgrade_chunk_threshold: 15_000,
+            tier_b_partitions: 64,
+            tier_b_probe: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    pub enabled: bool,
+    pub max_commits_scan: usize,
+    pub max_files_per_cochange_commit: usize,
+    pub cochange_half_life_days: f64,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_commits_scan: 1000,
+            max_files_per_cochange_commit: 30,
+            cochange_half_life_days: 90.0,
+        }
+    }
+}
+
+pub fn validate_workspace_root(root: &Path, allow_unmarked: bool) -> AceResult<PathBuf> {
+    let canonical = root
+        .canonicalize()
+        .map_err(|e| AceError::ForbiddenRoot(format!("{} ({})", root.display(), e)))?;
+
+    let s = canonical.to_string_lossy();
+    let forbidden_unix = ["/", "/usr", "/etc", "/var", "/tmp", "/System", "/Applications"];
+    if forbidden_unix.iter().any(|f| s == *f) {
+        return Err(AceError::ForbiddenRoot(s.into_owned()));
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(home_c) = home.canonicalize() {
+            if canonical == home_c
+                || canonical == home_c.join("Desktop")
+                || canonical == home_c.join("Downloads")
+            {
+                return Err(AceError::ForbiddenRoot(s.into_owned()));
+            }
+        }
+    }
+
+    if !allow_unmarked {
+        let markers = [
+            ".git",
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            "pom.xml",
+            "CMakeLists.txt",
+            ".local-ace",
+            "local-ace.toml",
+            "config.toml",
+        ];
+        let has_marker = markers.iter().any(|m| canonical.join(m).exists());
+        if !has_marker {
+            return Err(AceError::ForbiddenRoot(format!(
+                "{} (no project marker found; pass --allow-unmarked-root to override)",
+                canonical.display()
+            )));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Where the index lives, honouring `workspace.storage_location`.
+///
+/// `"local"` keeps everything under `<repo>/.local-ace/` so the index travels with the
+/// checkout. `"cache"` puts it under the OS cache directory keyed by a hash of the
+/// workspace path -- for read-only checkouts, CI, and anyone who does not want a 300 MB
+/// database inside their repository.
+///
+/// Returns `(database path, tier-B index path)`; the caller creates the parent directory,
+/// because this function is also used to *report* paths (doctor) where creating them would
+/// be a side effect nobody asked for.
+pub fn resolve_index_paths(workspace_root: &Path, cfg: &AceConfig) -> (PathBuf, PathBuf) {
+    let dir = if cfg.workspace.storage_location.eq_ignore_ascii_case("cache") {
+        let key = blake3::hash(workspace_root.to_string_lossy().as_bytes())
+            .to_hex()
+            .to_string();
+        cache_root().join("local-ace").join(&key[..16])
+    } else {
+        workspace_root.join(".local-ace")
+    };
+    (dir.join("index.db"), dir.join("ann_tier_b.bin"))
+}
+
+/// OS cache directory, with `LOCAL_ACE_CACHE_DIR` as an explicit override for tests and CI.
+fn cache_root() -> PathBuf {
+    if let Ok(explicit) = std::env::var("LOCAL_ACE_CACHE_DIR") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn safe_resolve_path(workspace_root: &Path, rel_path: &str) -> AceResult<PathBuf> {
+    if rel_path.contains("..") {
+        return Err(AceError::PathTraversal(rel_path.to_string()));
+    }
+    let candidate = workspace_root.join(rel_path);
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| AceError::PathTraversal(rel_path.to_string()))?;
+    if !canonical.starts_with(workspace_root) {
+        return Err(AceError::PathTraversal(rel_path.to_string()));
+    }
+    Ok(canonical)
+}
+
+pub fn ensure_git_info_exclude(workspace_root: &Path) {
+    let exclude_path = workspace_root.join(".git").join("info").join("exclude");
+    if !exclude_path.exists() {
+        return;
+    }
+    if let Ok(content) = std::fs::read_to_string(&exclude_path) {
+        if !content.lines().any(|l| l.trim() == ".local-ace/" || l.trim() == ".local-ace") {
+            let sep = if content.ends_with('\n') || content.is_empty() { "" } else { "\n" };
+            let updated = format!("{}{}.local-ace/\n", content, sep);
+            let _ = std::fs::write(&exclude_path, updated);
+        }
+    }
+}
+
+/// Load the effective configuration (PRD §3.1, precedence high to low):
+///
+/// 1. CLI flags -- applied by the caller, which is why `--root` and `--no-embed` are not here.
+/// 2. `LOCAL_ACE_*` environment variables -- see [`apply_env_overrides`].
+/// 3. `<repo>/.local-ace/config.toml` (and `<repo>/local-ace.toml`, the name the PRD's config
+///    section is titled with).
+/// 4. `~/.config/local-ace/config.toml` (`%APPDATA%` on Windows).
+/// 5. Built-in defaults.
+///
+/// A layer that exists but fails to parse is reported and skipped rather than silently
+/// discarded: a typo in `config.toml` used to fall through to the next layer with no hint that
+/// the file was never read, which is indistinguishable from the settings being ignored.
+pub fn load_config(workspace_root: &Path) -> AceConfig {
+    let mut cfg = load_config_layers(workspace_root);
+    for warning in apply_env_overrides(&mut cfg) {
+        eprintln!("{}", warning);
+    }
+    cfg
+}
+
+fn load_config_layers(workspace_root: &Path) -> AceConfig {
+    for candidate in [
+        workspace_root.join(".local-ace").join("config.toml"),
+        workspace_root.join("local-ace.toml"),
+    ] {
+        let Ok(text) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        match toml::from_str::<AceConfig>(&text) {
+            Ok(cfg) => return cfg,
+            Err(e) => eprintln!("ignoring {}: {}", candidate.display(), e),
+        }
+    }
+    if let Some(cfg_dir) = dirs::config_dir() {
+        let global_cfg = cfg_dir.join("local-ace").join("config.toml");
+        if let Ok(text) = std::fs::read_to_string(&global_cfg) {
+            match toml::from_str::<AceConfig>(&text) {
+                Ok(cfg) => return cfg,
+                Err(e) => eprintln!("ignoring {}: {}", global_cfg.display(), e),
+            }
+        }
+    }
+    AceConfig::default()
+}
+
+/// Apply `LOCAL_ACE_*` environment variables over `cfg`, returning any rejected values.
+///
+/// Naming is `LOCAL_ACE_<SECTION>_<FIELD>`, e.g. `LOCAL_ACE_WORKSPACE_STORAGE_LOCATION`. The
+/// short form `LOCAL_ACE_<FIELD>` is accepted too, because the PRD's own example is
+/// `LOCAL_ACE_STORAGE_LOCATION`; it is unambiguous today since no field name appears in two
+/// sections, and `env_value` is the one place to change if that ever stops being true.
+///
+/// An empty value counts as unset, so `LOCAL_ACE_FOO=` in a shell profile cannot silently blank
+/// a setting. A value that does not parse is returned as a warning and the field keeps its
+/// previous value: exiting over one bad variable makes the tool unusable in CI, and swallowing
+/// it silently is exactly how a setting ends up looking applied while doing nothing.
+pub fn apply_env_overrides(cfg: &mut AceConfig) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+
+    macro_rules! set {
+        ($section:ident, $field:ident, $conv:expr) => {
+            if let Some((name, raw)) = env_value(stringify!($section), stringify!($field)) {
+                match $conv(&raw) {
+                    Ok(value) => cfg.$section.$field = value,
+                    Err(e) => warnings.push(format!("ignoring {}={:?}: {}", name, raw, e)),
+                }
+            }
+        };
+    }
+
+    set!(workspace, storage_location, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(workspace, auto_git_exclude, parse_bool);
+    set!(workspace, max_file_bytes, |s: &str| s
+        .parse::<u64>()
+        .map_err(|e| e.to_string()));
+    set!(workspace, max_line_chars, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(workspace, extra_ignore_globs, parse_list);
+
+    set!(sync, debounce_ms, |s: &str| s
+        .parse::<u64>()
+        .map_err(|e| e.to_string()));
+    set!(sync, stale_banner_grace_secs, |s: &str| s
+        .parse::<u64>()
+        .map_err(|e| e.to_string()));
+    set!(sync, reconcile_threads, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+
+    set!(chunking, min_non_ws_chars, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(chunking, target_non_ws_chars, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(chunking, max_non_ws_chars, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(chunking, fallback_overlap_lines, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+
+    set!(embedding, provider, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(embedding, base_url, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(embedding, api_key_env, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(embedding, model, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(embedding, pooling, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(embedding, query_prefix, |s: &str| Ok::<String, String>(
+        s.to_string()
+    ));
+    set!(embedding, dimensions, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, max_input_chars, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, sliding_window_overlap_ratio, |s: &str| s
+        .parse::<f32>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, max_batch_size, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, max_batch_chars, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, max_concurrency, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, timeout_secs, |s: &str| s
+        .parse::<u64>()
+        .map_err(|e| e.to_string()));
+    set!(embedding, sanitize_secrets, parse_bool);
+    set!(embedding, query_cache_entries, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+
+    set!(retrieval, rrf_k, |s: &str| s
+        .parse::<f64>()
+        .map_err(|e| e.to_string()));
+    set!(retrieval, default_top_k, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(retrieval, max_chunks_per_file, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(retrieval, default_peek_tokens, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(retrieval, default_full_tokens, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(retrieval, enable_path_compression, parse_bool);
+    set!(retrieval, enable_rerank, parse_bool);
+    set!(retrieval, enable_query_decomposition, parse_bool);
+    set!(retrieval, search_cache_entries, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+
+    set!(storage_tier, upgrade_chunk_threshold, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(storage_tier, downgrade_chunk_threshold, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(storage_tier, tier_b_partitions, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(storage_tier, tier_b_probe, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+
+    set!(git, enabled, parse_bool);
+    set!(git, max_commits_scan, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(git, max_files_per_cochange_commit, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(git, cochange_half_life_days, |s: &str| s
+        .parse::<f64>()
+        .map_err(|e| e.to_string()));
+
+    warnings
+}
+
+/// Look up `LOCAL_ACE_<SECTION>_<FIELD>`, then `LOCAL_ACE_<FIELD>`. Returns the name that
+/// matched so a warning can point at the variable the user actually set.
+fn env_value(section: &str, field: &str) -> Option<(String, String)> {
+    let long = format!(
+        "LOCAL_ACE_{}_{}",
+        section.to_ascii_uppercase(),
+        field.to_ascii_uppercase()
+    );
+    if let Some(value) = std::env::var(&long).ok().filter(|v| !v.is_empty()) {
+        return Some((long, value));
+    }
+    let short = format!("LOCAL_ACE_{}", field.to_ascii_uppercase());
+    std::env::var(&short)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|value| (short, value))
+}
+
+fn parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("expected a boolean, got {:?}", other)),
+    }
+}
+
+/// `;`-separated, because the values are globs and paths, and a comma is more likely to appear
+/// inside one than a semicolon.
+fn parse_list(raw: &str) -> Result<Vec<String>, String> {
+    let items: Vec<String> = raw
+        .split(';')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Err("expected a ';'-separated list".to_string());
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    /// Environment variables are process-global, so every test that sets one holds this lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+        let out = f();
+        for (k, _) in vars {
+            std::env::remove_var(k);
+        }
+        out
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ace_cfg_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_env_overrides_every_section() {
+        let vars = [
+            ("LOCAL_ACE_WORKSPACE_MAX_FILE_BYTES", "4096"),
+            ("LOCAL_ACE_SYNC_DEBOUNCE_MS", "50"),
+            ("LOCAL_ACE_CHUNKING_MIN_NON_WS_CHARS", "10"),
+            ("LOCAL_ACE_EMBEDDING_MODEL", "bge-m3"),
+            ("LOCAL_ACE_RETRIEVAL_RRF_K", "12.5"),
+            ("LOCAL_ACE_STORAGE_TIER_TIER_B_PROBE", "9"),
+            ("LOCAL_ACE_GIT_MAX_COMMITS_SCAN", "7"),
+        ];
+        let cfg = with_env(&vars, || {
+            let mut cfg = AceConfig::default();
+            assert!(apply_env_overrides(&mut cfg).is_empty());
+            cfg
+        });
+        assert_eq!(cfg.workspace.max_file_bytes, 4096);
+        assert_eq!(cfg.sync.debounce_ms, 50);
+        assert_eq!(cfg.chunking.min_non_ws_chars, 10);
+        assert_eq!(cfg.embedding.model, "bge-m3");
+        assert_eq!(cfg.retrieval.rrf_k, 12.5);
+        assert_eq!(cfg.storage_tier.tier_b_probe, 9);
+        assert_eq!(cfg.git.max_commits_scan, 7);
+    }
+
+    /// The PRD's own example is `LOCAL_ACE_STORAGE_LOCATION`, with no section prefix.
+    #[test]
+    fn test_env_short_form_matches_the_prd_example() {
+        let cfg = with_env(&[("LOCAL_ACE_STORAGE_LOCATION", "cache")], || {
+            let mut cfg = AceConfig::default();
+            apply_env_overrides(&mut cfg);
+            cfg
+        });
+        assert_eq!(cfg.workspace.storage_location, "cache");
+
+        // And it reaches the index path, which is the only reason anyone sets it.
+        let ws = std::env::temp_dir().join("ace_cfg_env_short");
+        let (db, _) = resolve_index_paths(&ws, &cfg);
+        assert!(!db.starts_with(&ws), "short form must take effect downstream");
+    }
+
+    #[test]
+    fn test_env_parses_bools_and_lists() {
+        let cfg = with_env(
+            &[
+                ("LOCAL_ACE_RETRIEVAL_ENABLE_RERANK", "true"),
+                ("LOCAL_ACE_RETRIEVAL_ENABLE_PATH_COMPRESSION", "0"),
+                ("LOCAL_ACE_WORKSPACE_EXTRA_IGNORE_GLOBS", "**/vendor/**; **/gen/**"),
+            ],
+            || {
+                let mut cfg = AceConfig::default();
+                assert!(apply_env_overrides(&mut cfg).is_empty());
+                cfg
+            },
+        );
+        assert!(cfg.retrieval.enable_rerank);
+        assert!(!cfg.retrieval.enable_path_compression);
+        assert_eq!(cfg.workspace.extra_ignore_globs, vec!["**/vendor/**", "**/gen/**"]);
+    }
+
+    /// A bad value must not take the setting down with it, and must not pass silently either.
+    #[test]
+    fn test_bad_env_value_is_reported_and_the_field_keeps_its_value() {
+        let (cfg, warnings) = with_env(
+            &[
+                ("LOCAL_ACE_SYNC_DEBOUNCE_MS", "soon"),
+                ("LOCAL_ACE_GIT_ENABLED", "maybe"),
+            ],
+            || {
+                let mut cfg = AceConfig::default();
+                let warnings = apply_env_overrides(&mut cfg);
+                (cfg, warnings)
+            },
+        );
+        assert_eq!(cfg.sync.debounce_ms, 1800, "default must survive a bad value");
+        assert!(cfg.git.enabled);
+        assert_eq!(warnings.len(), 2, "{:?}", warnings);
+        assert!(warnings[0].contains("LOCAL_ACE_SYNC_DEBOUNCE_MS"));
+        assert!(warnings[0].contains("soon"));
+    }
+
+    /// `LOCAL_ACE_X=` in a shell profile must not blank a setting.
+    #[test]
+    fn test_empty_env_value_is_treated_as_unset() {
+        let cfg = with_env(&[("LOCAL_ACE_EMBEDDING_MODEL", "")], || {
+            let mut cfg = AceConfig::default();
+            assert!(apply_env_overrides(&mut cfg).is_empty());
+            cfg
+        });
+        assert_eq!(cfg.embedding.model, "text-embedding-3-small");
+    }
+
+    /// PRD §3.1 item 2 sits above item 3, so the environment wins over the file.
+    #[test]
+    fn test_env_beats_the_repository_config_file() {
+        let dir = temp_dir("env_wins");
+        std::fs::create_dir_all(dir.join(".local-ace")).unwrap();
+        std::fs::write(
+            dir.join(".local-ace").join("config.toml"),
+            "[retrieval]\ndefault_top_k = 5\n",
+        )
+        .unwrap();
+
+        let cfg = with_env(&[("LOCAL_ACE_RETRIEVAL_DEFAULT_TOP_K", "9")], || {
+            load_config(&dir)
+        });
+        assert_eq!(cfg.retrieval.default_top_k, 9);
+        // Untouched keys still come from the file layer.
+        assert_eq!(cfg.retrieval.max_chunks_per_file, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `local-ace.toml` at the repository root is the name the PRD's config section uses.
+    #[test]
+    fn test_repository_config_is_read_from_either_location() {
+        let dir = temp_dir("cfg_location");
+        std::fs::write(
+            dir.join("local-ace.toml"),
+            "[chunking]\ntarget_non_ws_chars = 999\n",
+        )
+        .unwrap();
+        let cfg = load_config(&dir);
+        assert_eq!(cfg.chunking.target_non_ws_chars, 999);
+
+        // `.local-ace/config.toml` is the documented location, so it takes precedence.
+        std::fs::create_dir_all(dir.join(".local-ace")).unwrap();
+        std::fs::write(
+            dir.join(".local-ace").join("config.toml"),
+            "[chunking]\ntarget_non_ws_chars = 111\n",
+        )
+        .unwrap();
+        assert_eq!(load_config(&dir).chunking.target_non_ws_chars, 111);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_path_traversal_rejected() {
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        assert!(safe_resolve_path(&tmp, "../outside.txt").is_err());
+    }
+
+    #[test]
+    fn test_storage_location_local_keeps_the_index_in_the_checkout() {
+        let ws = std::env::temp_dir().join("ace_cfg_local");
+        let cfg = AceConfig::default();
+        let (db, ann) = resolve_index_paths(&ws, &cfg);
+        assert_eq!(db, ws.join(".local-ace").join("index.db"));
+        assert_eq!(ann, ws.join(".local-ace").join("ann_tier_b.bin"));
+    }
+
+    #[test]
+    fn test_storage_location_cache_is_keyed_by_the_workspace_path() {
+        let ws = std::env::temp_dir().join("ace_cfg_cache_ws");
+        let other = std::env::temp_dir().join("ace_cfg_cache_ws_other");
+        let mut cfg = AceConfig::default();
+        cfg.workspace.storage_location = "cache".to_string();
+
+        let (db, ann) = resolve_index_paths(&ws, &cfg);
+        assert!(db.ends_with("index.db"));
+        assert!(ann.ends_with("ann_tier_b.bin"));
+        // Same directory for both artefacts, and never inside the checkout.
+        assert_eq!(db.parent(), ann.parent());
+        assert!(
+            !db.starts_with(&ws),
+            "cache mode must not write into the repository: {}",
+            db.display()
+        );
+
+        // Stable for one workspace, distinct across workspaces.
+        assert_eq!(db, resolve_index_paths(&ws, &cfg).0);
+        assert_ne!(db, resolve_index_paths(&other, &cfg).0);
+
+        // The value is hand-written in TOML; accept any casing.
+        cfg.workspace.storage_location = "CACHE".to_string();
+        assert_eq!(db, resolve_index_paths(&ws, &cfg).0);
+
+        // Anything else -- including a typo -- falls back to the safe default.
+        cfg.workspace.storage_location = "cahce".to_string();
+        assert_eq!(
+            resolve_index_paths(&ws, &cfg).0,
+            ws.join(".local-ace").join("index.db")
+        );
+    }
+}

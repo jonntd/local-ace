@@ -1,0 +1,14 @@
+[package]
+name = "ace-core"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+blake3.workspace = true
+dirs.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true

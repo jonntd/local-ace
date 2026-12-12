@@ -1,0 +1,412 @@
+mod bench;
+mod hook;
+mod mcp_server;
+mod setup;
+
+use ace_core::config::{
+    ensure_git_info_exclude, load_config, resolve_index_paths, validate_workspace_root,
+};
+use ace_engine::embed::client::EmbeddingClient;
+use ace_engine::git::scanner::scan_git_history;
+use ace_engine::graph::scip_import::import_scip;
+use ace_engine::storage::ann_tier_b::VectorIndex;
+use ace_engine::storage::sqlite::SqliteStore;
+use ace_engine::sync::reconcile::reconcile_workspace;
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "local-ace", version, about = "Local Augment-class Context Engine (Rust v2.2)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Serve {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        allow_unmarked_root: bool,
+    },
+    Index {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        allow_unmarked_root: bool,
+        /// Discard the existing index and rebuild from scratch instead of reconciling.
+        #[arg(long)]
+        force: bool,
+        /// Build the structural index only; skip embedding generation.
+        #[arg(long)]
+        no_embed: bool,
+    },
+    Setup {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value = "all")]
+        client: String,
+        #[arg(long)]
+        enforce_tools: bool,
+        #[arg(long)]
+        uninstall: bool,
+    },
+    ImportScip {
+        file: PathBuf,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    Bench {
+        #[command(subcommand)]
+        suite: BenchSuite,
+    },
+    Hook {
+        #[command(subcommand)]
+        kind: HookCommands,
+    },
+    Doctor {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum BenchSuite {
+    /// Incremental vs cold rebuild equivalence, step by step.
+    Incremental,
+    /// Precision / Recall / F1 of the AST cascade against a SCIP truth dump.
+    Scip,
+    /// Bilingual (30 EN + 30 ZH) retrieval quality on an existing index.
+    Recall {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Phase 3: re-score candidates by lexical overlap with the query.
+        #[arg(long)]
+        rerank: bool,
+        /// Phase 3: split multi-clause queries and merge the result sets.
+        #[arg(long)]
+        decompose: bool,
+        /// Measure without the Chinese term glossary, i.e. the pre-Phase-3 baseline.
+        #[arg(long)]
+        no_glossary: bool,
+        /// Measure without the lexical fast path, i.e. the behaviour before it existed.
+        #[arg(long)]
+        no_fast_path: bool,
+    },
+    /// Hot-path microbenchmark: batched row fetch, lexical fast path, query LRU.
+    Hot {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value_t = 200)]
+        rounds: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCommands {
+    PreGrep,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter("info")
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Hook { kind } => match kind {
+            HookCommands::PreGrep => std::process::exit(hook::run_pre_grep_hook()),
+        },
+        Commands::Bench { suite } => match suite {
+            BenchSuite::Incremental => bench::run_incremental_bench()?,
+            BenchSuite::Scip => bench::run_scip_bench()?,
+            BenchSuite::Recall {
+                root,
+                rerank,
+                decompose,
+                no_glossary,
+                no_fast_path,
+            } => {
+                let ws = root.canonicalize()?;
+                let mut opts =
+                    ace_engine::retrieval::pipeline::SearchOptions::from_flags(rerank, decompose);
+                opts.glossary = !no_glossary;
+                opts.fast_path = !no_fast_path;
+                bench::run_recall_bench(&ws, opts)?;
+            }
+            BenchSuite::Hot { root, rounds } => {
+                let ws = root.canonicalize()?;
+                bench::run_hot_bench(&ws, rounds)?;
+            }
+        },
+        Commands::Serve {
+            root,
+            allow_unmarked_root,
+        } => {
+            let explicit_root = match root {
+                Some(r) => Some(validate_workspace_root(&r, allow_unmarked_root)?),
+                None => None,
+            };
+            mcp_server::run_stdio_server(explicit_root, allow_unmarked_root)?;
+        }
+        Commands::Index {
+            root,
+            allow_unmarked_root,
+            force,
+            no_embed,
+        } => {
+            let t0 = Instant::now();
+            let ws = validate_workspace_root(&root, allow_unmarked_root)?;
+            let cfg = load_config(&ws);
+            if cfg.workspace.auto_git_exclude {
+                ensure_git_info_exclude(&ws);
+            }
+            let (db_path, tier_b_path) = resolve_index_paths(&ws, &cfg);
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if force {
+                // A true full rebuild: dropping the file also drops the embedding cache and
+                // the FTS shadow tables, which an in-place reconcile would keep reusing.
+                for p in [&db_path, &tier_b_path] {
+                    if p.exists() {
+                        std::fs::remove_file(p)?;
+                    }
+                }
+                for suffix in ["-wal", "-shm"] {
+                    let p = PathBuf::from(format!("{}{}", db_path.to_string_lossy(), suffix));
+                    if p.exists() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+            let mut store = SqliteStore::open(&db_path)?;
+            store.set_meta("schema_version", "2")?;
+            store.set_meta("workspace_root", &ws.to_string_lossy())?;
+            // Lets a concurrently running `serve` answer ERR_INDEX_BUILDING instead of
+            // returning half-built results. Cleared below on both success and failure.
+            let started_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            store.set_meta(mcp_server::INDEX_BUILDING_KEY, &started_at.to_string())?;
+
+            let outcome = (|| -> Result<()> {
+                let report = reconcile_workspace(&mut store, &ws, &cfg)?;
+                let git_rep = scan_git_history(&mut store, &ws, &cfg.git).unwrap_or_default();
+
+                let mut embedded_new = 0usize;
+                if !no_embed {
+                    if let Ok(client) = EmbeddingClient::new(cfg.embedding.clone()) {
+                        let client = std::sync::Arc::new(client);
+                        if client.is_enabled() {
+                            let unembedded = store.get_unembedded_chunks(&cfg.embedding.model)?;
+                            if !unembedded.is_empty() {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()?;
+                                // Persist each finished batch immediately. A long embedding run
+                                // that is interrupted then resumes from where it stopped instead
+                                // of paying for every chunk again.
+                                let mut written = 0usize;
+                                rt.block_on(client.embed_chunks_streaming(&unembedded, &mut |part| {
+                                    written += store.insert_embeddings_batch(&cfg.embedding.model, &part)?;
+                                    Ok(())
+                                }))?;
+                                embedded_new = written;
+                            }
+                            // Whatever now has a vector leaves the queue; whatever does not
+                            // stays there for the next run to pick up.
+                            store.clear_embedded_outbox(&cfg.embedding.model)?;
+                            let mem_store = store.load_vector_store(&cfg.embedding.model)?;
+                            let _ = VectorIndex::build_with_hysteresis(
+                                mem_store,
+                                tier_b_path.exists(),
+                                &cfg.storage_tier,
+                                &tier_b_path,
+                            );
+                        }
+                    }
+                }
+                store.prune_outbox()?;
+
+                eprintln!(
+                    "Reconciled in {:.2}s: updated={}, deleted={}, unchanged={}, chunks={}, new_embeddings={}, git_decisions={}, cochange_pairs={} -> {}",
+                    t0.elapsed().as_secs_f32(),
+                    report.added_or_updated,
+                    report.deleted,
+                    report.unchanged,
+                    report.total_chunks,
+                    embedded_new,
+                    git_rep.decisions_recorded,
+                    git_rep.cochange_pairs,
+                    db_path.display()
+                );
+                Ok(())
+            })();
+            let _ = store.clear_meta(mcp_server::INDEX_BUILDING_KEY);
+            outcome?;
+        }
+        Commands::ImportScip { file, root } => {
+            let ws = validate_workspace_root(&root, true)?;
+            let cfg = load_config(&ws);
+            let (db_path, _) = resolve_index_paths(&ws, &cfg);
+            let mut store = SqliteStore::open(&db_path)?;
+            let report = import_scip(&mut store, &file)?;
+            eprintln!(
+                "Imported {} compiler-grade SCIP edges into {} ({} skipped: path not in index, {} collapsed: same call site)",
+                report.imported,
+                db_path.display(),
+                report.skipped,
+                report.duplicates
+            );
+        }
+        Commands::Setup {
+            root,
+            client,
+            enforce_tools,
+            uninstall,
+        } => {
+            let ws = root.canonicalize()?;
+            setup::run_setup(&ws, &client, enforce_tools, uninstall)?;
+        }
+        Commands::Doctor { root } => {
+            let ws = validate_workspace_root(&root, true)?;
+            let cfg = load_config(&ws);
+            let (db_path, _) = resolve_index_paths(&ws, &cfg);
+            // A diagnostic must not create the thing it is diagnosing. `open` ran the whole
+            // schema DDL and left an empty database behind on a repository that had never been
+            // indexed, and it needed write permission on a file it only ever reads.
+            let inspected = if db_path.exists() {
+                let store = SqliteStore::open_readonly(&db_path)?;
+                let integrity: String = store
+                    .conn()
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+                Some((
+                    integrity,
+                    store.stats(&ws.to_string_lossy(), &cfg.embedding.provider, 0)?,
+                ))
+            } else {
+                None
+            };
+
+            // §9.1 asks doctor for four things: integrity, embedding latency, hook state and
+            // directory permissions. Reporting only integrity left three of them unchecked.
+            let dir_writable = {
+                // Probe where the index actually lives: with storage_location = "cache" the
+                // workspace has no .local-ace directory at all, and probing there reported a
+                // permission failure that did not exist.
+                //
+                // If that directory does not exist yet, walk up to the nearest one that does
+                // and probe there. `create_dir_all` first would answer the same question, but
+                // it left an empty `.local-ace` behind on a repository that had never been
+                // indexed -- a diagnostic tool writing to the tree it was asked to inspect.
+                let mut probe_dir = db_path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| ws.clone());
+                while !probe_dir.exists() {
+                    match probe_dir.parent() {
+                        Some(parent) => probe_dir = parent.to_path_buf(),
+                        None => break,
+                    }
+                }
+                let probe = probe_dir.join(".doctor_write_probe");
+                let ok = std::fs::write(&probe, b"ok").is_ok();
+                let _ = std::fs::remove_file(&probe);
+                ok
+            };
+            let hook_installed = setup::is_pregrep_hook_installed(&ws);
+            let embedding_latency = if cfg.embedding.provider == "disabled" {
+                "skipped (provider disabled)".to_string()
+            } else {
+                let t_load = Instant::now();
+                match EmbeddingClient::new(cfg.embedding.clone()) {
+                    Ok(client) => {
+                        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        let t_cold = Instant::now();
+                        match rt.block_on(client.embed_single("local-ace doctor cold warmup probe")) {
+                            Ok(v_cold) => {
+                                let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+                                let t_warm = Instant::now();
+                                match rt.block_on(client.embed_single("local-ace doctor warm steady probe")) {
+                                    Ok(v_warm) => {
+                                        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+                                        format!(
+                                            "load {:.0} ms | cold {:.0} ms | warm {:.0} ms (dim {})",
+                                            load_ms,
+                                            cold_ms,
+                                            warm_ms,
+                                            v_warm.len()
+                                        )
+                                    }
+                                    Err(e) => format!(
+                                        "load {:.0} ms | cold {:.0} ms (dim {}) | warm FAILED: {:#}",
+                                        load_ms,
+                                        cold_ms,
+                                        v_cold.len(),
+                                        e
+                                    ),
+                                }
+                            }
+                            Err(e) => format!("load {:.0} ms | cold FAILED: {:#}", load_ms, e),
+                        }
+                    }
+                    Err(e) => format!(
+                        "FAILED (after {:.0} ms): {:#}",
+                        t_load.elapsed().as_secs_f64() * 1000.0,
+                        e
+                    ),
+                }
+            };
+
+            match &inspected {
+                Some((integrity, _)) => println!("SQLite integrity: {}", integrity),
+                None => println!(
+                    "SQLite integrity: not built ({} does not exist; run `local-ace index`)",
+                    db_path.display()
+                ),
+            }
+            println!("Directory writable: {}", if dir_writable { "ok" } else { "FAILED" });
+            println!(
+                "Grep hook: {}",
+                if hook_installed {
+                    "installed"
+                } else {
+                    "not installed (run `local-ace setup --enforce-tools`)"
+                }
+            );
+            println!("Embedding latency: {}", embedding_latency);
+            // The single "resolved / total" figure is misleading on its own: most edges are
+            // calls into `std` or an external crate, which have no definition in this
+            // workspace and never will. `Ok(..)` and `to_string()` are not failures. The
+            // meaningful number is resolved / resolvable -- bare calls whose name exists
+            // somewhere in the workspace.
+            let Some((_, stats)) = inspected else {
+                return Ok(());
+            };
+            let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { 100.0 * n as f64 / d as f64 };
+            println!(
+                "Edge resolution: {}/{} overall ({:.1}%) | bare calls {}/{} resolvable ({:.1}%) | method calls {}/{} ({:.1}%)",
+                stats.edges_resolved,
+                stats.total_edges,
+                pct(stats.edges_resolved, stats.total_edges),
+                stats.edges_bare_resolved,
+                stats.edges_bare_resolvable,
+                pct(stats.edges_bare_resolved, stats.edges_bare_resolvable),
+                stats.edges_method_resolved,
+                stats.edges_method,
+                pct(stats.edges_method_resolved, stats.edges_method),
+            );
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+    }
+    Ok(())
+}

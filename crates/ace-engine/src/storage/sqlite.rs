@@ -1,0 +1,1436 @@
+use crate::storage::simd::{decode_f16_bytes_to_u16, encode_f32_to_f16_bytes, MemoryVectorStore};
+use ace_core::error::{AceError, AceResult};
+use ace_core::model::{ChunkRecord, EdgeRecord, GitDecisionRecord, SymbolRecord, WorkspaceStats};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SCHEMA_DDL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+-- Both are from PRD §4.1. They matter more here than in a typical schema: resolution builds
+-- several temp tables per pass (`_edge_match`, `_edge_scope`, `_l5_pick`), and the default
+-- `temp_store` is FILE, so every one of those was written to disk and read back. `cache_size`
+-- is negative to mean KiB rather than pages, i.e. 16 MiB of page cache instead of the 2 MiB
+-- default.
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16000;
+
+CREATE TABLE IF NOT EXISTS meta_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT NOT NULL UNIQUE,
+    language TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    content_hash BLOB NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ready',
+    line_count INTEGER NOT NULL DEFAULT 0,
+    indexed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+
+CREATE TABLE IF NOT EXISTS symbols (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    parent_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    visibility TEXT NOT NULL DEFAULT 'unknown',
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    start_byte INTEGER NOT NULL,
+    end_byte INTEGER NOT NULL,
+    arity INTEGER,
+    scip_symbol TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
+CREATE INDEX IF NOT EXISTS idx_symbols_scip ON symbols(scip_symbol) WHERE scip_symbol IS NOT NULL;
+-- Both columns are foreign keys that point *at* a symbol, so SQLite needs them indexed to
+-- honour the cascade. Without an index, deleting one symbol scans all of `symbols` (for
+-- children) and all of `chunks` (for `ON DELETE SET NULL`) -- and `chunks.content` makes that
+-- a multi-megabyte scan per symbol. Editing a single file then cost 1.8 s of pure scanning.
+CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_symbol_id)
+    WHERE parent_symbol_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    primary_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+    rel_path TEXT NOT NULL,
+    symbol_name TEXT NOT NULL DEFAULT '',
+    chunk_hash BLOB NOT NULL,
+    content_only_hash BLOB NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    start_byte INTEGER NOT NULL,
+    end_byte INTEGER NOT NULL,
+    non_ws_chars INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    pretokenized TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_content_hash ON chunks(content_only_hash);
+-- `primary_symbol_id` is an `ON DELETE SET NULL` foreign key, so SQLite looks up every chunk
+-- that points at a symbol being deleted. Unindexed, that is a full scan of `chunks` -- the
+-- widest table in the schema -- once per deleted symbol.
+CREATE INDEX IF NOT EXISTS idx_chunks_primary_symbol ON chunks(primary_symbol_id)
+    WHERE primary_symbol_id IS NOT NULL;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    rel_path,
+    symbol_name,
+    pretokenized,
+    content='chunks',
+    content_rowid='id',
+    tokenize='unicode61 tokenchars ''_'''
+);
+
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, rel_path, symbol_name, pretokenized)
+    VALUES (new.id, new.rel_path, new.symbol_name, new.pretokenized);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, rel_path, symbol_name, pretokenized)
+    VALUES ('delete', old.id, old.rel_path, old.symbol_name, old.pretokenized);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, rel_path, symbol_name, pretokenized)
+    VALUES ('delete', old.id, old.rel_path, old.symbol_name, old.pretokenized);
+    INSERT INTO chunks_fts(rowid, rel_path, symbol_name, pretokenized)
+    VALUES (new.id, new.rel_path, new.symbol_name, new.pretokenized);
+END;
+
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    content_only_hash BLOB NOT NULL,
+    model_id TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector_f16 BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (content_only_hash, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS imports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    raw_specifier TEXT NOT NULL,
+    resolved_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    imported_name TEXT NOT NULL,
+    local_alias TEXT NOT NULL,
+    is_reexport INTEGER NOT NULL DEFAULT 0,
+    line INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
+CREATE INDEX IF NOT EXISTS idx_imports_alias ON imports(file_id, local_alias);
+CREATE INDEX IF NOT EXISTS idx_imports_resolved ON imports(resolved_file_id) WHERE resolved_file_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+    dst_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+    dst_name_hint TEXT NOT NULL,
+    receiver_hint TEXT,
+    call_arity INTEGER,
+    edge_kind TEXT NOT NULL,
+    call_line INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id);
+-- Every resolution pass starts from the unresolved tail; without this the cascade
+-- scans the whole edge table once per level.
+CREATE INDEX IF NOT EXISTS idx_edges_unresolved ON edges(dst_name_hint)
+    WHERE dst_symbol_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS git_decisions (
+    commit_hash TEXT PRIMARY KEY,
+    author_time INTEGER NOT NULL,
+    decision_type TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_excerpt TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS git_decision_files (
+    commit_hash TEXT NOT NULL REFERENCES git_decisions(commit_hash) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    PRIMARY KEY (commit_hash, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS git_cochange (
+    file_a TEXT NOT NULL,
+    file_b TEXT NOT NULL,
+    cochange_count INTEGER NOT NULL,
+    weight REAL NOT NULL,
+    PRIMARY KEY (file_a, file_b)
+);
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    chunk_id INTEGER NOT NULL,
+    op TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+-- Top-3 candidate set for every L5 (0.40) decision, so an ambiguous call is inspectable
+-- instead of collapsing silently onto one arbitrary definition.
+CREATE TABLE IF NOT EXISTS edge_candidates (
+    edge_id INTEGER NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    rank INTEGER NOT NULL,
+    symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    dir_depth INTEGER NOT NULL,
+    arity_match INTEGER NOT NULL,
+    is_public INTEGER NOT NULL,
+    PRIMARY KEY (edge_id, rank)
+);
+
+-- Parameter types, keyed by the function that declares them. A receiver call arrives as
+-- `store.fts_search()`, where `store` is a variable; without this table the type level can
+-- only match receivers that happen to be spelled like a type name.
+CREATE TABLE IF NOT EXISTS symbol_locals (
+    symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    type_name TEXT NOT NULL,
+    PRIMARY KEY (symbol_id, name)
+);
+"#;
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Returns `(exact_path, dir_like_pattern)` for a normalized repo-relative prefix.
+///
+/// Matches either the exact file `prefix` or any file inside the directory `prefix/`.
+/// Wildcards (`%`, `_`, `\`) are escaped so paths containing underscores match literally.
+fn path_prefix_filters(prefix: &str) -> (String, String) {
+    let trimmed = prefix.replace('\\', "/");
+    let trimmed = trimmed.trim_end_matches('/').to_string();
+    let dir_like = if trimmed.is_empty() {
+        "%".to_string()
+    } else {
+        format!("{}/%", escape_like_pattern(&trimmed))
+    };
+    (trimmed, dir_like)
+}
+
+pub struct SqliteStore {
+    conn: Connection,
+    /// `(fingerprint, stats)` for [`Self::stats`]. `status` is called on every client poll and
+    /// its seven `COUNT(*)` passes over `edges` cost ~55 ms on a 36k-chunk repository, all to
+    /// recompute numbers that only change when the index does. The fingerprint is four O(1)
+    /// lookups, so a hit costs ~0.3 ms.
+    stats_cache: std::cell::RefCell<Option<(String, WorkspaceStats)>>,
+}
+
+impl SqliteStore {
+    pub fn open(db_path: &Path) -> AceResult<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path).map_err(|e| AceError::Storage(e.to_string()))?;
+        conn.execute_batch(SCHEMA_DDL)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(Self {
+            conn,
+            stats_cache: std::cell::RefCell::new(None),
+        })
+    }
+
+    pub fn open_readonly(db_path: &Path) -> AceResult<Self> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| AceError::Storage(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )
+        .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(Self {
+            conn,
+            stats_cache: std::cell::RefCell::new(None),
+        })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> AceResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO meta_state(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> AceResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta_state WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
+    pub fn get_unembedded_chunks(&self, model_id: &str) -> AceResult<Vec<(Vec<u8>, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.content_only_hash, MIN(c.rel_path || '::' || c.symbol_name || '\n' || c.content)
+                 FROM chunks c
+                 LEFT JOIN embedding_cache ec
+                   ON ec.content_only_hash = c.content_only_hash AND ec.model_id = ?1
+                 WHERE ec.content_only_hash IS NULL
+                 GROUP BY c.content_only_hash",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![model_id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn locked_embedding_dim(&self, model_id: &str) -> AceResult<Option<usize>> {
+        let key = format!("embedding_dim:{}", model_id);
+        match self.get_meta(&key)? {
+            Some(v) => v
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|e| AceError::Storage(format!("Invalid locked embedding_dim {}: {}", v, e))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn insert_embeddings_batch(
+        &mut self,
+        model_id: &str,
+        items: &[(Vec<u8>, Vec<f32>)],
+    ) -> AceResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let dim_key = format!("embedding_dim:{}", model_id);
+        let mut locked_dim = self.locked_embedding_dim(model_id)?;
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut count = 0usize;
+        for (hash, vec) in items {
+            if vec.is_empty() {
+                continue;
+            }
+            if !vec.iter().all(|x| x.is_finite()) {
+                return Err(AceError::Storage(
+                    "Refusing to store embedding containing NaN or Inf".into(),
+                ));
+            }
+            let dim = vec.len();
+            match locked_dim {
+                Some(expected) if expected != dim => {
+                    return Err(AceError::Storage(format!(
+                        "Embedding dimension mismatch for model '{}': locked at {}, got {}. Switch model or run `local-ace index --force`.",
+                        model_id, expected, dim
+                    )));
+                }
+                None => {
+                    locked_dim = Some(dim);
+                    let dim_str = dim.to_string();
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta_state(key, value) VALUES (?1, ?2)",
+                        params![dim_key, dim_str],
+                    )
+                    .map_err(|e| AceError::Storage(e.to_string()))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta_state(key, value) VALUES ('embedding_dim', ?1)",
+                        params![dim_str],
+                    )
+                    .map_err(|e| AceError::Storage(e.to_string()))?;
+                }
+                _ => {}
+            }
+            let blob = encode_f32_to_f16_bytes(vec);
+            tx.execute(
+                "INSERT OR REPLACE INTO embedding_cache(content_only_hash, model_id, dim, vector_f16, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![hash.as_slice(), model_id, dim as i64, blob.as_slice(), now_ts],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+            count += 1;
+        }
+        tx.commit().map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(count)
+    }
+
+    pub fn load_vector_store(&self, model_id: &str) -> AceResult<MemoryVectorStore> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, ec.dim, ec.vector_f16
+                 FROM chunks c
+                 JOIN embedding_cache ec
+                   ON ec.content_only_hash = c.content_only_hash AND ec.model_id = ?1",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![model_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, Vec<u8>>(2)?))
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+
+        let mut store = MemoryVectorStore::new(0);
+        for r in rows {
+            let (cid, dim, blob) = r.map_err(|e| AceError::Storage(e.to_string()))?;
+            let bits = decode_f16_bytes_to_u16(&blob);
+            if bits.len() == dim {
+                store.upsert_f16_bits(cid, &bits);
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn fts_search(
+        &self,
+        fts_query: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> AceResult<Vec<(ChunkRecord, f64)>> {
+        if fts_query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        // One file may contribute at most a few chunks to the candidate pool.
+        //
+        // A long prose file is a natural magnet: it repeats the vocabulary of every query
+        // about the system, so it used to fill most of the top 40 and starve the rest of the
+        // corpus. Capping per file costs nothing for file-level recall -- the right file only
+        // needs one chunk in the pool -- and makes the ranking depend on the corpus rather
+        // than on whichever document happens to be largest.
+        // `bm25()` is an FTS5 auxiliary function: it is only callable where the FTS table is
+        // the primary FROM, and not from inside a window's ORDER BY. Hence the extra nesting
+        // level -- score first, then rank within each file, then filter.
+        //
+        // The inner `LIMIT` is a scan bound, not the result size: a broad query can match the
+        // whole corpus (a fifteen-term `OR` matched all 12,000 chunks of the scale fixture),
+        // and ranking every one of them to return forty is pure waste. Two hundred scored
+        // rows still leave enough distinct files after the per-file cap.
+        const MAX_CHUNKS_PER_FILE: i64 = 3;
+        const POOL_SCAN_LIMIT: i64 = 200;
+        // The scan reads up to `POOL_SCAN_LIMIT` rows to return at most `limit`. Selecting
+        // `content` and `pretokenized` for all of them pulled ~200 KB of text to use ~40
+        // rows' worth: on a 26k-chunk corpus that was 2.4 ms of a 6.7 ms query. The inner
+        // query now carries only what ranking and the per-file cap need, and the full
+        // records are fetched by id afterwards.
+        let sql = if path_prefix.is_some() {
+            "SELECT id, rank
+             FROM (
+                 SELECT scored.*,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY scored.file_id
+                            ORDER BY scored.rank ASC, scored.id ASC
+                        ) AS file_rank
+                 FROM (
+                     SELECT c.id AS id, c.file_id AS file_id,
+                            bm25(chunks_fts, 2.0, 3.0, 1.0) AS rank
+                     FROM chunks_fts
+                     JOIN chunks c ON c.id = chunks_fts.rowid
+                     WHERE chunks_fts MATCH ?1 AND (c.rel_path = ?2 OR c.rel_path LIKE ?6 ESCAPE '\\')
+                     ORDER BY rank ASC, id ASC
+                     LIMIT ?5
+                 ) AS scored
+             ) WHERE file_rank <= ?4
+             ORDER BY rank ASC, id ASC
+             LIMIT ?3"
+        } else {
+            "SELECT id, rank
+             FROM (
+                 SELECT scored.*,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY scored.file_id
+                            ORDER BY scored.rank ASC, scored.id ASC
+                        ) AS file_rank
+                 FROM (
+                     SELECT c.id AS id, c.file_id AS file_id,
+                            bm25(chunks_fts, 2.0, 3.0, 1.0) AS rank
+                     FROM chunks_fts
+                     JOIN chunks c ON c.id = chunks_fts.rowid
+                     WHERE chunks_fts MATCH ?1
+                     ORDER BY rank ASC, id ASC
+                     LIMIT ?4
+                 ) AS scored
+             ) WHERE file_rank <= ?3
+             ORDER BY rank ASC, id ASC
+             LIMIT ?2"
+        };
+
+        let mut stmt = self.conn.prepare(sql).map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut ranked: Vec<(i64, f64)> = Vec::new();
+        if let Some(prefix) = path_prefix {
+            let (exact, dir_like) = path_prefix_filters(prefix);
+            let rows = stmt
+                .query_map(params![fts_query, exact, limit as i64, MAX_CHUNKS_PER_FILE, POOL_SCAN_LIMIT, dir_like], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                })
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                ranked.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+            }
+        } else {
+            let rows = stmt
+                .query_map(params![fts_query, limit as i64, MAX_CHUNKS_PER_FILE, POOL_SCAN_LIMIT], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                })
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                ranked.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+            }
+        }
+
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
+        let mut chunks = self.get_chunks_by_ids(&ids)?;
+        let mut results = Vec::with_capacity(ranked.len());
+        // Iterating `ranked` rather than the map keeps BM25 order; a chunk deleted between
+        // the two statements is simply dropped instead of yielding a hole.
+        for (id, rank) in ranked {
+            if let Some(chunk) = chunks.remove(&id) {
+                results.push((chunk, rank));
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn regex_search(
+        &self,
+        pattern: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> AceResult<Vec<ChunkRecord>> {
+        let re = regex::Regex::new(pattern).map_err(|e| AceError::RegexInvalid(e.to_string()))?;
+        let sql = if path_prefix.is_some() {
+            "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
+                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+             FROM chunks WHERE rel_path = ?1 OR rel_path LIKE ?2 ESCAPE '\\'"
+        } else {
+            "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
+                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+             FROM chunks"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| AceError::Storage(e.to_string()))?;
+        let map_row = |row: &rusqlite::Row| -> rusqlite::Result<ChunkRecord> {
+            Ok(ChunkRecord {
+                id: row.get(0)?,
+                file_id: row.get(1)?,
+                primary_symbol_id: row.get(2)?,
+                rel_path: row.get(3)?,
+                symbol_name: row.get(4)?,
+                start_line: row.get(5)?,
+                end_line: row.get(6)?,
+                start_byte: row.get::<_, i64>(7)? as usize,
+                end_byte: row.get::<_, i64>(8)? as usize,
+                non_ws_chars: row.get::<_, i64>(9)? as usize,
+                content: row.get(10)?,
+                pretokenized: row.get(11)?,
+            })
+        };
+
+        let mut out = Vec::new();
+        if let Some(prefix) = path_prefix {
+            let (exact, dir_like) = path_prefix_filters(prefix);
+            let rows = stmt
+                .query_map(params![exact, dir_like], map_row)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                let c = r.map_err(|e| AceError::Storage(e.to_string()))?;
+                if re.is_match(&c.content) {
+                    out.push(c);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let rows = stmt
+                .query_map([], map_row)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                let c = r.map_err(|e| AceError::Storage(e.to_string()))?;
+                if re.is_match(&c.content) {
+                    out.push(c);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_chunk_ids_by_path_prefix(&self, path_prefix: &str) -> AceResult<HashSet<i64>> {
+        let (exact, dir_like) = path_prefix_filters(path_prefix);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id FROM chunks WHERE rel_path = ?1 OR rel_path LIKE ?2 ESCAPE '\\'",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![exact, dir_like], |r| r.get::<_, i64>(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = HashSet::new();
+        for r in rows {
+            out.insert(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_symbols_by_path(&self, rel_path_prefix: &str) -> AceResult<Vec<SymbolRecord>> {
+        let (exact, dir_like) = path_prefix_filters(rel_path_prefix);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.id, s.file_id, f.rel_path, s.parent_symbol_id, s.name, s.qualified_name,
+                        s.kind, s.signature, s.visibility, s.start_line, s.end_line,
+                        s.start_byte, s.end_byte, s.arity, s.scip_symbol
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE f.rel_path = ?1 OR f.rel_path LIKE ?2 ESCAPE '\\'
+                 ORDER BY f.rel_path ASC, s.start_line ASC",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![exact, dir_like], |row| {
+                Ok(SymbolRecord {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    parent_symbol_id: row.get(3)?,
+                    name: row.get(4)?,
+                    qualified_name: row.get(5)?,
+                    kind: row.get(6)?,
+                    signature: row.get(7)?,
+                    visibility: row.get(8)?,
+                    start_line: row.get(9)?,
+                    end_line: row.get(10)?,
+                    start_byte: row.get::<_, i64>(11)? as usize,
+                    end_byte: row.get::<_, i64>(12)? as usize,
+                    arity: row.get(13)?,
+                    scip_symbol: row.get(14)?,
+                })
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_chunk_by_id(&self, id: i64) -> AceResult<Option<ChunkRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
+                        start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                 FROM chunks WHERE id = ?1",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![id], |row| {
+                Ok(ChunkRecord {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    primary_symbol_id: row.get(2)?,
+                    rel_path: row.get(3)?,
+                    symbol_name: row.get(4)?,
+                    start_line: row.get(5)?,
+                    end_line: row.get(6)?,
+                    start_byte: row.get::<_, i64>(7)? as usize,
+                    end_byte: row.get::<_, i64>(8)? as usize,
+                    non_ws_chars: row.get::<_, i64>(9)? as usize,
+                    content: row.get(10)?,
+                    pretokenized: row.get(11)?,
+                })
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        if let Some(r) = rows.next() {
+            Ok(Some(r.map_err(|e| AceError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Fetch many chunks in one round trip.
+    ///
+    /// The semantic channel used to call [`Self::get_chunk_by_id`] once per vector hit: forty
+    /// prepared statements and forty row decodes for a single query, each carrying a full
+    /// chunk body. Batching turns that into one statement per 500 ids.
+    ///
+    /// Ids that no longer exist are simply absent from the map -- a chunk can be deleted by a
+    /// concurrent reconcile between the vector search and the row fetch, and that is a miss,
+    /// not an error.
+    pub fn get_chunks_by_ids(&self, ids: &[i64]) -> AceResult<HashMap<i64, ChunkRecord>> {
+        let mut out: HashMap<i64, ChunkRecord> = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        // Modern SQLite allows 32766 bound variables, but older bundled builds allow 999.
+        // 500 keeps this portable and bounds the statement's own size.
+        const MAX_PARAMS: usize = 500;
+        for batch in ids.chunks(MAX_PARAMS) {
+            let placeholders = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
+                        start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                 FROM chunks WHERE id IN ({})",
+                placeholders
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(batch.iter().copied()), |row| {
+                    Ok(ChunkRecord {
+                        id: row.get(0)?,
+                        file_id: row.get(1)?,
+                        primary_symbol_id: row.get(2)?,
+                        rel_path: row.get(3)?,
+                        symbol_name: row.get(4)?,
+                        start_line: row.get(5)?,
+                        end_line: row.get(6)?,
+                        start_byte: row.get::<_, i64>(7)? as usize,
+                        end_byte: row.get::<_, i64>(8)? as usize,
+                        non_ws_chars: row.get::<_, i64>(9)? as usize,
+                        content: row.get(10)?,
+                        pretokenized: row.get(11)?,
+                    })
+                })
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for row in rows {
+                let chunk = row.map_err(|e| AceError::Storage(e.to_string()))?;
+                out.insert(chunk.id, chunk);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch counterpart of [`Self::get_symbol_by_id`], for `ace_symbol_outline(symbol_ids=[...])`.
+    pub fn get_symbols_by_ids(&self, ids: &[i64]) -> AceResult<HashMap<i64, SymbolRecord>> {
+        let mut out: HashMap<i64, SymbolRecord> = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        const MAX_PARAMS: usize = 500;
+        for batch in ids.chunks(MAX_PARAMS) {
+            let placeholders = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT s.id, s.file_id, f.rel_path, s.parent_symbol_id, s.name, s.qualified_name,
+                        s.kind, s.signature, s.visibility, s.start_line, s.end_line,
+                        s.start_byte, s.end_byte, s.arity, s.scip_symbol
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.id IN ({})",
+                placeholders
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(batch.iter().copied()), |row| {
+                    Ok(SymbolRecord {
+                        id: row.get(0)?,
+                        file_id: row.get(1)?,
+                        rel_path: row.get(2)?,
+                        parent_symbol_id: row.get(3)?,
+                        name: row.get(4)?,
+                        qualified_name: row.get(5)?,
+                        kind: row.get(6)?,
+                        signature: row.get(7)?,
+                        visibility: row.get(8)?,
+                        start_line: row.get(9)?,
+                        end_line: row.get(10)?,
+                        start_byte: row.get::<_, i64>(11)? as usize,
+                        end_byte: row.get::<_, i64>(12)? as usize,
+                        arity: row.get(13)?,
+                        scip_symbol: row.get(14)?,
+                    })
+                })
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for row in rows {
+                let symbol = row.map_err(|e| AceError::Storage(e.to_string()))?;
+                out.insert(symbol.id, symbol);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_symbol_by_id(&self, id: i64) -> AceResult<Option<SymbolRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.id, s.file_id, f.rel_path, s.parent_symbol_id, s.name, s.qualified_name,
+                        s.kind, s.signature, s.visibility, s.start_line, s.end_line,
+                        s.start_byte, s.end_byte, s.arity, s.scip_symbol
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.id = ?1",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![id], |row| {
+                Ok(SymbolRecord {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    parent_symbol_id: row.get(3)?,
+                    name: row.get(4)?,
+                    qualified_name: row.get(5)?,
+                    kind: row.get(6)?,
+                    signature: row.get(7)?,
+                    visibility: row.get(8)?,
+                    start_line: row.get(9)?,
+                    end_line: row.get(10)?,
+                    start_byte: row.get::<_, i64>(11)? as usize,
+                    end_byte: row.get::<_, i64>(12)? as usize,
+                    arity: row.get(13)?,
+                    scip_symbol: row.get(14)?,
+                })
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        if let Some(r) = rows.next() {
+            Ok(Some(r.map_err(|e| AceError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Chunks of `file_id` whose line span overlaps `[start_line, end_line]`.
+    ///
+    /// Used as the `[STALE FALLBACK]` source when the on-disk file no longer matches the
+    /// byte offsets recorded at index time: the cached chunk text is stale, but it is the
+    /// text the index was actually built from, which is what the caller asked about.
+    pub fn get_chunks_for_file_range(
+        &self,
+        file_id: i64,
+        start_line: u32,
+        end_line: u32,
+    ) -> AceResult<Vec<ChunkRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
+                        start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                 FROM chunks
+                 WHERE file_id = ?1 AND end_line >= ?2 AND start_line <= ?3
+                 ORDER BY start_line ASC",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![file_id, start_line, end_line], |row| {
+                Ok(ChunkRecord {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    primary_symbol_id: row.get(2)?,
+                    rel_path: row.get(3)?,
+                    symbol_name: row.get(4)?,
+                    start_line: row.get(5)?,
+                    end_line: row.get(6)?,
+                    start_byte: row.get::<_, i64>(7)? as usize,
+                    end_byte: row.get::<_, i64>(8)? as usize,
+                    non_ws_chars: row.get::<_, i64>(9)? as usize,
+                    content: row.get(10)?,
+                    pretokenized: row.get(11)?,
+                })
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_meta(&self, key: &str) -> AceResult<()> {
+        self.conn
+            .execute("DELETE FROM meta_state WHERE key = ?1", params![key])
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- embedding outbox -------------------------------------------------
+    // The outbox is the durable record of "this chunk still needs a vector". Rows are
+    // written when a chunk is created and removed once the chunk's content hash is present
+    // in `embedding_cache`, so a run that crashes mid-embedding leaves the remaining work
+    // queued instead of losing it.
+
+    pub fn outbox_pending_count(&self) -> AceResult<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbox_events", [], |r| r.get(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(n as usize)
+    }
+
+    /// Next queued chunks: `(chunk_id, content_only_hash, content)`.
+    pub fn take_outbox_batch(&self, limit: usize) -> AceResult<Vec<(i64, Vec<u8>, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, c.content_only_hash, c.content
+                   FROM outbox_events o
+                   JOIN chunks c ON c.id = o.chunk_id
+                  ORDER BY o.seq ASC
+                  LIMIT ?1",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?))
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Drop events whose chunk has a cached vector for `model_id`. Returns rows removed.
+    pub fn clear_embedded_outbox(&self, model_id: &str) -> AceResult<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM outbox_events WHERE chunk_id IN (
+                     SELECT c.id FROM chunks c
+                     JOIN embedding_cache e ON e.content_only_hash = c.content_only_hash
+                     WHERE e.model_id = ?1
+                 )",
+                params![model_id],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
+    /// Drop events whose chunk no longer exists (file deleted or re-chunked).
+    pub fn prune_outbox(&self) -> AceResult<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM outbox_events
+                  WHERE chunk_id NOT IN (SELECT id FROM chunks)",
+                [],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
+    /// Callers of `symbol_name`. When `file_hint` is given, only callers of the definition
+    /// that lives in that file are returned -- without it, a name defined in several files
+    /// merges every definition's call sites into one indistinguishable list.
+    pub fn find_callers(&self, symbol_name: &str, file_hint: Option<&str>) -> AceResult<Vec<EdgeRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT sf.rel_path, ss.name, df.rel_path, e.dst_name_hint,
+                        e.edge_kind, e.call_line, e.confidence, e.source
+                 FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
+                 LEFT JOIN files df ON df.id = e.dst_file_id
+                 LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
+                 WHERE (e.dst_name_hint = ?1 OR ds.name = ?1 OR ds.qualified_name = ?1)
+                   AND (?2 IS NULL OR df.rel_path = ?2)
+                 ORDER BY e.confidence DESC, sf.rel_path ASC
+                 LIMIT 50",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![symbol_name, file_hint], |row| {
+                Ok(EdgeRecord {
+                    src_file_path: row.get(0)?,
+                    src_symbol_name: row.get(1)?,
+                    dst_file_path: row.get(2)?,
+                    dst_symbol_name: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    call_line: row.get(5)?,
+                    confidence: row.get(6)?,
+                    source: row.get(7)?,
+                })
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Callees of `symbol_name`. `file_hint` restricts to the definition in that file.
+    pub fn find_callees(&self, symbol_name: &str, file_hint: Option<&str>) -> AceResult<Vec<EdgeRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT sf.rel_path, ss.name, df.rel_path, e.dst_name_hint,
+                        e.edge_kind, e.call_line, e.confidence, e.source
+                 FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 JOIN symbols ss ON ss.id = e.src_symbol_id
+                 LEFT JOIN files df ON df.id = e.dst_file_id
+                 WHERE (ss.name = ?1 OR ss.qualified_name = ?1)
+                   AND (?2 IS NULL OR sf.rel_path = ?2)
+                 ORDER BY e.confidence DESC, e.call_line ASC
+                 LIMIT 50",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![symbol_name, file_hint], |row| {
+                Ok(EdgeRecord {
+                    src_file_path: row.get(0)?,
+                    src_symbol_name: row.get(1)?,
+                    dst_file_path: row.get(2)?,
+                    dst_symbol_name: row.get(3)?,
+                    edge_kind: row.get(4)?,
+                    call_line: row.get(5)?,
+                    confidence: row.get(6)?,
+                    source: row.get(7)?,
+                })
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_git_decisions_for_files(&self, paths: &[String], limit: usize) -> AceResult<Vec<GitDecisionRecord>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT d.commit_hash, d.author_time, d.decision_type, d.subject, f.rel_path
+                 FROM git_decisions d
+                 JOIN git_decision_files f ON f.commit_hash = d.commit_hash
+                 WHERE f.rel_path = ?1
+                 ORDER BY d.author_time DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for p in paths {
+            let rows = stmt
+                .query_map(params![p, limit as i64], |r| {
+                    Ok(GitDecisionRecord {
+                        commit_hash: r.get(0)?,
+                        author_time: r.get(1)?,
+                        decision_type: r.get(2)?,
+                        subject: r.get(3)?,
+                        rel_path: r.get(4)?,
+                    })
+                })
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// True when nothing has been indexed yet.
+    ///
+    /// `stats()` answers the same question but runs seven counting queries, several of them
+    /// full scans of `edges`. It was being called on *every* tool invocation just to ask
+    /// "is this empty?", which cost ~124 ms per search on a 450k-edge graph.
+    pub fn is_empty(&self) -> AceResult<bool> {
+        let has_chunk: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM chunks LIMIT 1", [], |r| r.get(0))
+            .ok();
+        Ok(has_chunk.is_none())
+    }
+
+    /// Fingerprint of everything [`Self::compute_stats`] reads.
+    ///
+    /// Four O(1) lookups: the file count and newest `indexed_at` catch a reconcile, the edge
+    /// count and newest edge id catch an edge-only change (a SCIP import rewrites `edges`
+    /// without touching `files`). Counting `edges` is a covering scan of one integer column,
+    /// which is why it is affordable here but not a substitute for the cached answer.
+    fn stats_fingerprint(&self) -> AceResult<String> {
+        self.conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM files) || ':' ||
+                        (SELECT COALESCE(MAX(indexed_at), 0) FROM files) || ':' ||
+                        (SELECT COUNT(*) FROM edges) || ':' ||
+                        (SELECT COALESCE(MAX(id), 0) FROM edges)",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
+    /// Workspace counters, memoised on [`Self::stats_fingerprint`].
+    ///
+    /// `status` is a polling tool -- an agent may ask for it after every edit -- and the
+    /// underlying seven `COUNT(*)` passes cost ~55 ms on a 36k-chunk repository while the
+    /// answer only changes when the index does. The per-call arguments are re-applied on a
+    /// hit, so a cached entry never reports another workspace's root or a stale dirty count.
+    pub fn stats(&self, workspace_root: &str, embedding_provider: &str, dirty_files: usize) -> AceResult<WorkspaceStats> {
+        let fingerprint = self.stats_fingerprint()?;
+        if let Some((cached_fingerprint, cached)) = self.stats_cache.borrow().as_ref() {
+            if *cached_fingerprint == fingerprint {
+                let mut hit = cached.clone();
+                hit.workspace_root = workspace_root.to_string();
+                hit.embedding_provider = embedding_provider.to_string();
+                hit.dirty_files = dirty_files;
+                return Ok(hit);
+            }
+        }
+        let computed = self.compute_stats(workspace_root, embedding_provider, dirty_files)?;
+        *self.stats_cache.borrow_mut() = Some((fingerprint, computed.clone()));
+        Ok(computed)
+    }
+
+    fn compute_stats(&self, workspace_root: &str, embedding_provider: &str, dirty_files: usize) -> AceResult<WorkspaceStats> {
+        let count = |table: &str| -> usize {
+            self.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0) as usize
+        };
+        let scip_edges = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM edges WHERE source = 'scip'", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        let scalar = |sql: &str| -> usize {
+            self.conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0) as usize
+        };
+        // Split by call shape. `to_string()` has no definition in this workspace and never
+        // will, so counting it as an unresolved edge understates the graph by a wide
+        // margin: on this repo the headline rate is 17% while bare calls -- the ones that
+        // *can* resolve locally -- are at 58%.
+        let edges_resolved = scalar("SELECT COUNT(*) FROM edges WHERE dst_symbol_id IS NOT NULL");
+        let edges_bare = scalar("SELECT COUNT(*) FROM edges WHERE receiver_hint IS NULL");
+        let edges_bare_resolvable = scalar(
+            "SELECT COUNT(*) FROM edges e WHERE e.receiver_hint IS NULL
+             AND EXISTS (SELECT 1 FROM symbols s WHERE s.name = e.dst_name_hint)",
+        );
+        let edges_bare_resolved = scalar(
+            "SELECT COUNT(*) FROM edges WHERE receiver_hint IS NULL AND dst_symbol_id IS NOT NULL",
+        );
+        let edges_method = scalar("SELECT COUNT(*) FROM edges WHERE receiver_hint IS NOT NULL");
+        let edges_method_resolved = scalar(
+            "SELECT COUNT(*) FROM edges WHERE receiver_hint IS NOT NULL AND dst_symbol_id IS NOT NULL",
+        );
+        let total_chunks = count("chunks");
+        let tier = if total_chunks >= 20_000 {
+            "tier_b_partitioned_ann"
+        } else {
+            "tier_a_sqlite_simd"
+        };
+        Ok(WorkspaceStats {
+            workspace_root: workspace_root.to_string(),
+            storage_tier: tier.to_string(),
+            total_files: count("files"),
+            total_symbols: count("symbols"),
+            total_chunks,
+            cached_embeddings: count("embedding_cache"),
+            total_edges: count("edges"),
+            scip_edges,
+            edges_resolved,
+            edges_bare,
+            edges_bare_resolvable,
+            edges_bare_resolved,
+            edges_method,
+            edges_method_resolved,
+            git_decisions: count("git_decisions"),
+            embedding_provider: embedding_provider.to_string(),
+            dirty_files,
+            outbox_pending: count("outbox_events"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> (SqliteStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ace_sqlite_{}_{}", name, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        (store, dir)
+    }
+
+
+    /// PRD §4.1 pins six pragmas. Two of them were missing -- `temp_store = MEMORY` and
+    /// `cache_size = -16000` -- and nobody noticed because a missing pragma does not fail,
+    /// it just quietly does the slow thing. With `temp_store` left at its FILE default, every
+    /// resolution pass wrote its temp table (`_edge_match`, `_edge_scope`, `_l5_pick`) to disk
+    /// and read it back: cold start was 50% slower on both synthetic scales.
+    #[test]
+    fn test_pragma_baseline_matches_the_storage_contract() {
+        let (store, dir) = temp_store("pragmas");
+        let pragma = |sql: &str| -> String {
+            store
+                .conn()
+                .query_row(sql, [], |r| r.get::<_, rusqlite::types::Value>(0))
+                .map(|v| format!("{:?}", v))
+                .unwrap_or_else(|e| format!("error: {}", e))
+        };
+        assert_eq!(pragma("PRAGMA journal_mode"), "Text(\"wal\")");
+        assert_eq!(pragma("PRAGMA synchronous"), "Integer(1)", "NORMAL");
+        assert_eq!(pragma("PRAGMA foreign_keys"), "Integer(1)");
+        assert_eq!(pragma("PRAGMA temp_store"), "Integer(2)", "MEMORY");
+        assert_eq!(pragma("PRAGMA cache_size"), "Integer(-16000)");
+        assert_eq!(pragma("PRAGMA busy_timeout"), "Integer(5000)");
+
+        // The read-only connection has to set its own copy: pragmas are per-connection.
+        drop(store);
+        let reader = SqliteStore::open_readonly(&dir.join("index.db")).unwrap();
+        let ro = |sql: &str| -> String {
+            reader
+                .conn()
+                .query_row(sql, [], |r| r.get::<_, rusqlite::types::Value>(0))
+                .map(|v| format!("{:?}", v))
+                .unwrap_or_else(|e| format!("error: {}", e))
+        };
+        assert_eq!(ro("PRAGMA query_only"), "Integer(1)");
+        assert_eq!(ro("PRAGMA temp_store"), "Integer(2)");
+        assert_eq!(ro("PRAGMA cache_size"), "Integer(-16000)");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every foreign key that points *at* a table needs an index on the referencing column.
+    ///
+    /// SQLite enforces `ON DELETE CASCADE` / `SET NULL` by looking up the child rows, and
+    /// without an index that lookup is a full table scan of the child table. Deleting one
+    /// symbol scanned all 70k `chunks` rows (for `primary_symbol_id ... SET NULL`) and all
+    /// 32k `symbols` rows (for `parent_symbol_id ... CASCADE`), which made a single-file
+    /// reconcile take 1.9 s -- 99% of it inside one `DELETE FROM files`.
+    #[test]
+    fn test_foreign_key_targets_are_indexed() {
+        let (store, dir) = temp_store("fkidx");
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .unwrap();
+        let indexes: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        for required in [
+            "idx_chunks_primary_symbol",
+            "idx_symbols_parent",
+            // Pre-existing ones, listed so a schema edit cannot quietly drop them either.
+            "idx_chunks_file",
+            "idx_symbols_file",
+            "idx_edges_src_sym",
+            "idx_edges_dst_sym",
+            "idx_edges_src_file",
+            "idx_edges_dst_file",
+        ] {
+            assert!(
+                indexes.iter().any(|i| i == required),
+                "missing index {} -- a cascade on that column will scan the whole table",
+                required
+            );
+        }
+        drop(stmt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_embedding_dimension_locks_and_rejects_mismatch() {
+        let (mut store, dir) = temp_store("embed_dim_lock");
+        let model = "text-embedding-3-small";
+
+        assert_eq!(store.locked_embedding_dim(model).unwrap(), None);
+        let n = store
+            .insert_embeddings_batch(model, &[(vec![1, 2, 3], vec![1.0, 0.0, 0.0, 0.0])])
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(store.locked_embedding_dim(model).unwrap(), Some(4));
+        assert_eq!(store.get_meta("embedding_dim").unwrap().as_deref(), Some("4"));
+
+        // A mismatched vector dimension for the same model must be rejected.
+        let err = store
+            .insert_embeddings_batch(model, &[(vec![4, 5, 6], vec![1.0, 0.0])])
+            .unwrap_err();
+        assert!(err.to_string().contains("dimension mismatch"), "got {}", err);
+
+        // Non-finite values must also be rejected.
+        let err_nan = store
+            .insert_embeddings_batch(model, &[(vec![7, 8, 9], vec![f32::NAN, 0.0, 0.0, 0.0])])
+            .unwrap_err();
+        assert!(err_nan.to_string().contains("NaN or Inf"), "got {}", err_nan);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_path_prefix_escapes_wildcards_and_respects_directory_boundary() {
+        let (store, dir) = temp_store("path_prefix_boundary");
+        store.conn().execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at) VALUES
+               (1, 'crates/ace/lib.rs', 'rust', 10, 1, X'01', 1),
+               (2, 'crates/ace-cli/lib.rs', 'rust', 10, 1, X'02', 1),
+               (3, 'src/a_b/mod.rs', 'rust', 10, 1, X'03', 1),
+               (4, 'src/axb/mod.rs', 'rust', 10, 1, X'04', 1);
+             INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized) VALUES
+               (10, 1, 'crates/ace/lib.rs', 'alpha', X'10', X'10', 1, 1, 0, 5, 5, 'alpha', 'alpha'),
+               (20, 2, 'crates/ace-cli/lib.rs', 'alpha', X'20', X'20', 1, 1, 0, 5, 5, 'alpha', 'alpha'),
+               (30, 3, 'src/a_b/mod.rs', 'beta', X'30', X'30', 1, 1, 0, 4, 4, 'beta', 'beta'),
+               (40, 4, 'src/axb/mod.rs', 'beta', X'40', X'40', 1, 1, 0, 4, 4, 'beta', 'beta');"
+        ).unwrap();
+
+        let fts_ace = store.fts_search("\"alpha\"", Some("crates/ace"), 10).unwrap();
+        assert_eq!(fts_ace.len(), 1);
+        assert_eq!(fts_ace[0].0.rel_path, "crates/ace/lib.rs");
+
+        let ids_underscore = store.get_chunk_ids_by_path_prefix("src/a_b").unwrap();
+        assert!(ids_underscore.contains(&30));
+        assert!(!ids_underscore.contains(&40));
+
+        let rx = store.regex_search("beta", Some("src/a_b"), 10).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].rel_path, "src/a_b/mod.rs");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The batched fetch must be a drop-in replacement for the per-id one: same rows, same
+    /// fields, and a missing id is a miss rather than an error (a concurrent reconcile can
+    /// delete a chunk between the vector search and the row fetch).
+    #[test]
+    fn test_batched_fetch_matches_per_id_and_tolerates_missing_ids() {
+        let (store, dir) = temp_store("batch_fetch");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at) VALUES
+                   (1, 'src/a.rs', 'rust', 30, 1, X'01', 1);
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized) VALUES
+                   (10, 1, 'src/a.rs', 'alpha', X'02', X'02', 1, 2, 0, 12, 9, 'fn alpha() {}', 'fn alpha'),
+                   (11, 1, 'src/a.rs', 'beta',  X'03', X'03', 4, 5, 13, 25, 8, 'fn beta() {}',  'fn beta');
+                 INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte) VALUES
+                   (100, 1, 'alpha', 'alpha', 'function', 'fn alpha()', 'public', 1, 2, 0, 12);",
+            )
+            .unwrap();
+
+        assert!(store.get_chunks_by_ids(&[]).unwrap().is_empty());
+        assert!(store.get_symbols_by_ids(&[]).unwrap().is_empty());
+
+        let all = store.get_chunks_by_ids(&[10, 11, 999]).unwrap();
+        assert_eq!(all.len(), 2, "an id that no longer exists is absent, not an error");
+        for id in [10i64, 11] {
+            let single = store.get_chunk_by_id(id).unwrap().unwrap();
+            let batched = &all[&id];
+            assert_eq!(batched.content, single.content);
+            assert_eq!(batched.rel_path, single.rel_path);
+            assert_eq!(batched.symbol_name, single.symbol_name);
+            assert_eq!(batched.start_line, single.start_line);
+            assert_eq!(batched.end_line, single.end_line);
+        }
+
+        let symbols = store.get_symbols_by_ids(&[100, 999]).unwrap();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[&100].name, "alpha");
+        assert_eq!(symbols[&100].rel_path, "src/a.rs");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// More ids than one statement's parameter cap must still come back complete.
+    #[test]
+    fn test_batched_fetch_spans_parameter_batches() {
+        let (store, dir) = temp_store("batch_fetch_split");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/big.rs', 'rust', 10, 1, X'01', 1);",
+            )
+            .unwrap();
+        let mut stmt = store
+            .conn()
+            .prepare(
+                "INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash,
+                                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized)
+                 VALUES (?1, 1, 'src/big.rs', 'sym', X'02', X'02', ?1, ?1, 0, 1, 1, 'x', 'x')",
+            )
+            .unwrap();
+        let ids: Vec<i64> = (1..=1_200).collect();
+        for id in &ids {
+            stmt.execute(params![id]).unwrap();
+        }
+        drop(stmt);
+
+        let fetched = store.get_chunks_by_ids(&ids).unwrap();
+        assert_eq!(fetched.len(), ids.len(), "1200 ids exceed the 500-per-statement cap");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
