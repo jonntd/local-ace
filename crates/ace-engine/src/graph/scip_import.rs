@@ -201,11 +201,17 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> AceResult<u64> {
 
 fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> AceResult<&'a [u8]> {
     let len = read_varint(buf, pos)? as usize;
-    if *pos + len > buf.len() {
+    // `checked_add`, not `*pos + len`: a malformed varint makes `len` as large as
+    // `usize::MAX`, the unchecked add wraps to a small number, the bounds check passes, and
+    // the slice below panics. A corrupt `.scip` file must produce an error, not a crash.
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| AceError::Internal("Length-delimited field overflows in SCIP protobuf".into()))?;
+    if end > buf.len() {
         return Err(AceError::Internal("Truncated length-delimited field in SCIP protobuf".into()));
     }
-    let slice = &buf[*pos..*pos + len];
-    *pos += len;
+    let slice = &buf[*pos..end];
+    *pos = end;
     Ok(slice)
 }
 
@@ -363,7 +369,7 @@ pub fn decode_scip_protobuf_edges(bytes: &[u8]) -> AceResult<Vec<ScipEdgeItem>> 
             if let Some(dst_path) = defs.get(&occ.symbol) {
                 edges.push(ScipEdgeItem {
                     src_path: doc.relative_path.clone(),
-                    src_line: occ.start_line + 1,
+                    src_line: occ.start_line.saturating_add(1),
                     dst_path: dst_path.clone(),
                     dst_symbol: occ.symbol.clone(),
                 });
@@ -602,4 +608,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Nine continuation bytes then a terminator decode to `u64::MAX`, so the field claims to
+    /// be larger than the address space. `*pos + len` wrapped to a small number, passed the
+    /// bounds check, and panicked on the slice -- a crash instead of an error message.
+    #[test]
+    fn test_a_length_field_larger_than_the_buffer_is_an_error_not_a_panic() {
+        let mut buf = vec![0xFFu8; 9];
+        buf.push(0x7F);
+        let mut pos = 0usize;
+        let err = read_bytes(&buf, &mut pos).unwrap_err().to_string();
+        assert!(err.contains("SCIP protobuf"), "got {err}");
+    }
+
+    /// The plain truncated case must keep working after the checked_add.
+    #[test]
+    fn test_a_truncated_field_is_reported() {
+        // Length 100, but only three bytes follow.
+        let buf = vec![100u8, 1, 2, 3];
+        let mut pos = 0usize;
+        let err = read_bytes(&buf, &mut pos).unwrap_err().to_string();
+        assert!(err.contains("Truncated"), "got {err}");
+    }
+
 }

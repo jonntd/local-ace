@@ -231,8 +231,19 @@ fn escape_like_pattern(input: &str) -> String {
 /// Matches either the exact file `prefix` or any file inside the directory `prefix/`.
 /// Wildcards (`%`, `_`, `\`) are escaped so paths containing underscores match literally.
 fn path_prefix_filters(prefix: &str) -> (String, String) {
-    let trimmed = prefix.replace('\\', "/");
-    let trimmed = trimmed.trim_end_matches('/').to_string();
+    // Normalise the spellings a caller plausibly supplies. `./src/main.rs` and `/src/main.rs`
+    // used to be compared verbatim against `rel_path`, which never carries either prefix, so
+    // both matched nothing: an ordinary request returned an empty result with no explanation.
+    // Only leading/trailing separators are touched -- a `..` inside a file name is legitimate
+    // and the callers that care reject `..` as a path component separately.
+    let mut normalised = prefix.replace('\\', "/");
+    while normalised.starts_with("./") {
+        normalised.replace_range(..2, "");
+    }
+    let trimmed = normalised
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string();
     let dir_like = if trimmed.is_empty() {
         "%".to_string()
     } else {
@@ -812,6 +823,12 @@ impl SqliteStore {
         path_prefix: Option<&str>,
         limit: usize,
     ) -> AceResult<Vec<ChunkRecord>> {
+        // `limit == 0` must mean zero results. Both loops below push first and then compare
+        // `out.len() >= limit`, so a limit of 0 returned exactly one record -- reachable from
+        // `retrieval.default_top_k = 0` or an explicit `max_results: 0`.
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let re = regex::Regex::new(pattern).map_err(|e| AceError::RegexInvalid(e.to_string()))?;
         let sql = if path_prefix.is_some() {
             "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
@@ -1317,7 +1334,7 @@ impl SqliteStore {
     }
 
     pub fn get_git_decisions_for_files(&self, paths: &[String], limit: usize) -> AceResult<Vec<GitDecisionRecord>> {
-        if paths.is_empty() {
+        if paths.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -1505,6 +1522,85 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = SqliteStore::open(&dir.join("index.db")).unwrap();
         (store, dir)
+    }
+
+    /// `./src/main.rs` and `/src/main.rs` were compared verbatim against `rel_path`, which
+    /// carries neither prefix, so both silently matched nothing.
+    #[test]
+    fn test_path_prefix_tolerates_the_forms_a_caller_actually_passes() {
+        assert_eq!(path_prefix_filters("./src/main.rs").0, "src/main.rs");
+        assert_eq!(path_prefix_filters("/src").0, "src");
+        assert_eq!(path_prefix_filters("src/").0, "src");
+        assert_eq!(path_prefix_filters("./src/").0, "src");
+        assert_eq!(path_prefix_filters(".\\src").0, "src");
+        // A bare root means the whole repository, which is what the LIKE fallback does.
+        assert_eq!(path_prefix_filters("/"), ("".to_string(), "%".to_string()));
+    }
+
+    #[test]
+    fn test_dot_slash_prefix_still_finds_the_chunk() {
+        let (mut store, dir) = temp_store("dot_slash");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        let mut cfg = ace_core::config::AceConfig::default();
+        cfg.embedding.provider = "openai".to_string();
+        crate::sync::reconcile::reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        for prefix in ["src/a.rs", "./src/a.rs", "/src/a.rs"] {
+            assert!(
+                !store.regex_search("alpha", Some(prefix), 10).unwrap().is_empty(),
+                "path_prefix {prefix:?} must find the file"
+            );
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both loops push before comparing `out.len() >= limit`, so `limit == 0` yielded one
+    /// record instead of none. Reachable via `retrieval.default_top_k = 0`.
+    #[test]
+    fn test_a_limit_of_zero_returns_no_rows() {
+        let (store, dir) = temp_store("limit_zero");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        let mut cfg = ace_core::config::AceConfig::default();
+        cfg.embedding.provider = "openai".to_string();
+        let mut store = store;
+        crate::sync::reconcile::reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        assert!(
+            !store.regex_search("alpha", None, 10).unwrap().is_empty(),
+            "fixture must match something"
+        );
+        assert!(
+            store.regex_search("alpha", None, 0).unwrap().is_empty(),
+            "limit 0 must return nothing, not the first match"
+        );
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO git_decisions(commit_hash, author_time, decision_type, subject, body_excerpt)
+                 VALUES ('h', 1, 'commit', 's', '')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO git_decision_files(commit_hash, rel_path) VALUES ('h', 'src/a.rs')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_git_decisions_for_files(&["src/a.rs".to_string()], 0).unwrap().len(),
+            0,
+            "limit 0 must return no git decisions"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `open_readonly` skipped the version check entirely, so `doctor` -- which opens read-only

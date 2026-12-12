@@ -456,6 +456,34 @@ fn prepare_file(
     cfg: &AceConfig,
     existing: &HashMap<String, (i64, i64, Vec<u8>)>,
 ) -> Prepared {
+    // Enforce `max_file_bytes` *before* reading. It used to be checked only after
+    // `std::fs::read` had already pulled the whole file into memory, which made the setting
+    // inert: a 2 GB file was read, hashed, then discarded. With PREPARE_BATCH files in flight
+    // across up to eight threads, peak memory was set by the largest file in the repository
+    // rather than by this config value.
+    //
+    // No content hash is available without reading, and not reading is the point. Size and
+    // mtime are what the walker already compared to decide this file changed, so they identify
+    // the version well enough for a row that carries no chunks -- and hashing them keeps the
+    // change-detection loop stable, so an oversized file is not rewritten on every run.
+    if c.size as u64 > cfg.workspace.max_file_bytes {
+        let mut h = blake3::Hasher::new();
+        h.update(b"skipped_large\0");
+        h.update(c.rel.as_bytes());
+        h.update(&c.size.to_le_bytes());
+        h.update(&c.mtime.to_le_bytes());
+        return Prepared::Changed(Box::new(ChangedFile {
+            rel: c.rel.clone(),
+            lang: detect_language(&c.rel),
+            size: c.size,
+            mtime: c.mtime,
+            hash: *h.finalize().as_bytes(),
+            status: "skipped_large",
+            line_count: 0,
+            ast: AstExtractResult::default(),
+            chunks: Vec::new(),
+        }));
+    }
     let bytes = match std::fs::read(&c.path) {
         Ok(b) => b,
         Err(_) => return Prepared::Nothing,
@@ -847,6 +875,68 @@ mod tests {
 
     fn store_for(dir: &Path) -> SqliteStore {
         SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap()
+    }
+
+    /// `max_file_bytes` used to be checked only after `std::fs::read` had already loaded the
+    /// whole file, so it did not prevent the read it exists to prevent. The discriminator here
+    /// is an oversized file the process cannot open at all: if the preparer tried to read it,
+    /// it would get an error and record nothing; because the size is checked first, the file
+    /// still gets its `skipped_large` row.
+    #[cfg(unix)]
+    #[test]
+    fn test_oversized_file_is_never_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_workspace("oversized");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        let big = dir.join("src/big.txt");
+        std::fs::write(&big, "x".repeat(4096)).unwrap();
+
+        let mut perms = std::fs::metadata(&big).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&big, perms).unwrap();
+        if std::fs::read(&big).is_ok() {
+            // Privileged enough to ignore the mode bits, so the discriminator proves nothing.
+            let mut p = std::fs::metadata(&big).unwrap().permissions();
+            p.set_mode(0o644);
+            let _ = std::fs::set_permissions(&big, p);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut cfg = AceConfig::default();
+        cfg.workspace.max_file_bytes = 1024; // big.txt is 4096
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let status: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT status FROM files WHERE rel_path = 'src/big.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(
+            status.as_deref(),
+            Some("skipped_large"),
+            "an oversized file must be recorded without being read"
+        );
+        let chunks: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE rel_path = 'src/big.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunks, 0, "an oversized file must contribute no chunks");
+
+        // Restore so the temporary directory can be removed.
+        let mut p = std::fs::metadata(&big).unwrap().permissions();
+        p.set_mode(0o644);
+        let _ = std::fs::set_permissions(&big, p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
