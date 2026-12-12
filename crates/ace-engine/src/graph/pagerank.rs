@@ -72,7 +72,11 @@ pub fn personalized_pagerank(
         .into_iter()
         .enumerate()
         .map(|(i, score)| (rev_nodes[i].clone(), score))
-        .filter(|(name, _)| !seeds.contains(name))
+        // A score of zero means the random walk never reached the node -- the seed file is
+        // isolated, or its component is disconnected from the rest. Returning those as
+        // "related files" gave `ace_related_files` an arbitrary ten entries whenever the seed
+        // was a leaf, complete with their exported symbols and git history.
+        .filter(|(name, score)| !seeds.contains(name) && *score > 0.0)
         .collect();
 
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));

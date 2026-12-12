@@ -213,6 +213,41 @@ fn pack_batches(
     batches
 }
 
+/// `true` only when the URL's *host* is a loopback address.
+///
+/// This decides whether `sanitize_for_remote` runs before source code leaves the process, so it
+/// has to be a host check rather than a substring check. The previous
+/// `u.contains("localhost")` classified `https://localhost.example.com/v1` -- and any proxy
+/// whose path merely mentioned `localhost` -- as local, skipping redaction and shipping
+/// unredacted source to a remote host.
+///
+/// An unparseable URL counts as remote: the cost of being wrong that way is a redundant
+/// redaction, not a leak.
+fn url_is_loopback(base_url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+    else {
+        return false;
+    };
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    // Covers 127.0.0.0/8 and ::1, plus the bracketed form a URL host may carry.
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Longest wait a provider may ask for through `Retry-After`.
+///
+/// The MCP server is single-threaded and sleeps via `rt.block_on`, so `Retry-After: 86400` used
+/// to park every tool call for a day. Past this ceiling the request is left to the outbox, which
+/// retries on the next run -- a delayed embedding beats a hung server.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
 impl EmbeddingClient {
     pub fn new(cfg: EmbeddingConfig) -> AceResult<Self> {
         let backend = if cfg.provider.eq_ignore_ascii_case("local") {
@@ -279,8 +314,7 @@ impl EmbeddingClient {
         if matches!(self.backend, EmbedBackend::Local(_)) {
             return false;
         }
-        let u = self.cfg.base_url.to_ascii_lowercase();
-        !(u.contains("127.0.0.1") || u.contains("localhost") || u.contains("::1"))
+        !url_is_loopback(&self.cfg.base_url)
     }
 
     pub fn split_sliding_windows(&self, text: &str) -> Vec<String> {
@@ -430,7 +464,9 @@ impl EmbeddingClient {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
+                // Clamped: the sleep is a `rt.block_on` on the single MCP thread, so an
+                // upstream `Retry-After: 86400` would stall every tool call for a day.
+                .map(|secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
             return Err(EmbedFailure {
                 retryable: is_retryable_status(status.as_u16()),
                 retry_after,
@@ -795,4 +831,30 @@ mod tests {
         assert_eq!(client.query_cache_len(), 1);
         assert!(client.cached_query("other query").is_none());
     }
+    /// The check gates `sanitize_for_remote`, so a substring match was a data-exposure bug:
+    /// `https://localhost.example.com/v1` contains "localhost" and was therefore treated as a
+    /// local server, sending unredacted source to a remote host.
+    #[test]
+    fn test_only_a_loopback_host_counts_as_local() {
+        for local in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8080/v1",
+            "http://api.localhost/v1",
+            "https://LOCALHOST/v1",
+        ] {
+            assert!(url_is_loopback(local), "{local} is loopback");
+        }
+        for remote in [
+            "https://localhost.example.com/v1",
+            "https://api.openai.com/v1",
+            "http://10.0.0.5:8080/v1",
+            "http://proxy.internal/localhost/v1",
+            "not a url",
+            "",
+        ] {
+            assert!(!url_is_loopback(remote), "{remote} must be treated as remote");
+        }
+    }
+
 }
