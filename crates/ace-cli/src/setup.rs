@@ -9,6 +9,101 @@ const RULE_BLOCK: &str = r#"<!-- local-ace:start -->
 - When you already know the exact file path and line range, use native `Read` directly.
 <!-- local-ace:end -->"#;
 
+/// The model this project's retrieval quality was measured with.
+///
+/// `bench recall` on this repository scores Hit@5 0.879 with it against 0.793 for
+/// lexical-only. Kept as a constant so the guidance printed here, the config written here and
+/// the numbers in the docs cannot drift apart.
+const SEMANTIC_MODEL: &str = "onnx-community/F2LLM-v2-0.6B-ONNX";
+
+/// Write the embedding configuration into the *global* config file.
+///
+/// Global rather than per-repository because the index is the only per-repository artifact;
+/// pointing every workspace at the same model is what lets one download serve all of them.
+/// The trade-off is that a repository-level `local-ace.toml` shadows this file entirely, so
+/// that case is reported instead of silently ignored.
+pub fn configure_semantic(workspace_root: &Path, mode: &str) -> Result<()> {
+    let enable = match mode {
+        "on" | "local" => true,
+        "off" | "disabled" => false,
+        other => anyhow::bail!("--semantic expects `on` or `off`, got {other:?}"),
+    };
+
+    let Some(cfg_dir) = dirs::config_dir() else {
+        anyhow::bail!("this platform reports no config directory; set the model via LOCAL_ACE_EMBEDDING_* instead");
+    };
+    let path = cfg_dir.join("local-ace").join("config.toml");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    write_semantic_config(&path, enable)?;
+
+    if enable {
+        eprintln!(
+            "Semantic search enabled: provider=local, model={} -> {}\n  \
+             The first `local-ace index` downloads the model (~600 MB) and embeds every chunk;\n  \
+             measured on this repository that is ~4 min for 900 chunks, then ~55 ms per query.",
+            SEMANTIC_MODEL,
+            path.display()
+        );
+    } else {
+        eprintln!(
+            "Semantic search disabled (lexical + symbol graph only) -> {}",
+            path.display()
+        );
+    }
+
+    for shadow in [
+        workspace_root.join("local-ace.toml"),
+        workspace_root.join(".local-ace").join("config.toml"),
+    ] {
+        if shadow.exists() {
+            eprintln!(
+                "warning: {} takes precedence over {}, so this change has no effect here",
+                shadow.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Merge the embedding settings into the config at `path`.
+///
+/// A file that exists but does not parse is an error, not an empty document: falling back to
+/// an empty one silently rewrote a hand-edited config down to the two keys written here, which
+/// loses every unrelated setting the user had. Refusing to touch it is the only safe answer.
+fn write_semantic_config(path: &Path, enable: bool) -> Result<()> {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc = if raw.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
+            anyhow::anyhow!(
+                "refusing to rewrite {}: it does not parse ({e}). Fix or remove it first.",
+                path.display()
+            )
+        })?
+    };
+    if !doc.contains_key("embedding") {
+        doc["embedding"] = toml_edit::table();
+    }
+    if enable {
+        doc["embedding"]["provider"] = toml_edit::value("local");
+        doc["embedding"]["model"] = toml_edit::value(SEMANTIC_MODEL);
+        if !doc.contains_key("retrieval") {
+            doc["retrieval"] = toml_edit::table();
+        }
+        // Measured ceiling; see RetrievalConfig::max_semantic_weight.
+        doc["retrieval"]["max_semantic_weight"] = toml_edit::value(0.2);
+    } else {
+        doc["embedding"]["provider"] = toml_edit::value("disabled");
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
+}
+
 pub fn run_setup(workspace_root: &Path, client: &str, enforce_tools: bool, uninstall: bool) -> Result<()> {
     let target_claude = matches!(client, "all" | "claude");
     let target_cursor = matches!(client, "all" | "cursor");
@@ -341,5 +436,72 @@ mod tests {
         let path = tmp_settings("missing");
         assert!(remove_pregrep_hook(&path).is_ok());
         assert!(!path.exists());
+    }
+
+    fn tmp_cfg(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_setup_cfg_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    fn read_doc(path: &std::path::Path) -> toml_edit::DocumentMut {
+        std::fs::read_to_string(path).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn test_semantic_on_writes_the_measured_model_and_ceiling() {
+        let path = tmp_cfg("on");
+        write_semantic_config(&path, true).unwrap();
+
+        let doc = read_doc(&path);
+        assert_eq!(doc["embedding"]["provider"].as_str(), Some("local"));
+        assert_eq!(doc["embedding"]["model"].as_str(), Some(SEMANTIC_MODEL));
+        assert_eq!(doc["retrieval"]["max_semantic_weight"].as_float(), Some(0.2));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_semantic_off_keeps_unrelated_settings() {
+        let path = tmp_cfg("merge");
+        std::fs::write(
+            &path,
+            "[retrieval]\ndefault_top_k = 7\n\n[embedding]\nprovider = \"local\"\nmodel = \"x\"\n",
+        )
+        .unwrap();
+
+        write_semantic_config(&path, false).unwrap();
+
+        let doc = read_doc(&path);
+        assert_eq!(doc["embedding"]["provider"].as_str(), Some("disabled"));
+        assert_eq!(doc["embedding"]["model"].as_str(), Some("x"), "unrelated key must survive");
+        assert_eq!(doc["retrieval"]["default_top_k"].as_integer(), Some(7), "unrelated section must survive");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The first implementation parsed a broken file into an empty document and wrote that
+    /// back, silently reducing a hand-edited config to the two keys it manages.
+    #[test]
+    fn test_unparseable_config_is_refused_not_overwritten() {
+        let path = tmp_cfg("broken");
+        let original = "[retrieval]\ndefault_top_k = 7\n[retrieval]\ndefault_top_k = 9\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = write_semantic_config(&path, false).unwrap_err().to_string();
+
+        assert!(err.contains("does not parse"), "got {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the file must be left byte-identical when it cannot be parsed"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

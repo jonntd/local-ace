@@ -53,6 +53,12 @@ enum Commands {
         enforce_tools: bool,
         #[arg(long)]
         uninstall: bool,
+        /// Configure semantic embeddings: `on` selects the measured local model, `off` disables.
+        ///
+        /// Kept explicit rather than defaulting to on: enabling it downloads a ~600 MB model
+        /// on the next `index`, which is not something a first run should do unasked.
+        #[arg(long, value_name = "on|off")]
+        semantic: Option<String>,
     },
     ImportScip {
         file: PathBuf,
@@ -250,6 +256,13 @@ fn main() -> Result<()> {
             })();
             let _ = store.clear_meta(mcp_server::INDEX_BUILDING_KEY);
             outcome?;
+            if cfg.embedding.provider == "disabled" {
+                eprintln!(
+                    "hint: semantic search is off, so retrieval is lexical + symbol graph only. \
+                     `local-ace setup --semantic on` enables it (the project's 58-query benchmark \
+                     gains +0.086 Hit@5; your corpus may differ)."
+                );
+            }
         }
         Commands::ImportScip { file, root } => {
             let ws = validate_workspace_root(&root, true)?;
@@ -270,9 +283,13 @@ fn main() -> Result<()> {
             client,
             enforce_tools,
             uninstall,
+            semantic,
         } => {
             let ws = root.canonicalize()?;
             setup::run_setup(&ws, &client, enforce_tools, uninstall)?;
+            if let Some(mode) = semantic {
+                setup::configure_semantic(&ws, &mode)?;
+            }
         }
         Commands::Doctor { root } => {
             let ws = validate_workspace_root(&root, true)?;
@@ -384,6 +401,24 @@ fn main() -> Result<()> {
                 }
             );
             println!("Embedding latency: {}", embedding_latency);
+            // The tool ships with semantic search off, and nothing said so. A user reading
+            // "SQLite integrity: ok" had no way to learn that half the retrieval stack was
+            // idle and that turning it on is worth +0.086 Hit@5 on this corpus.
+            println!(
+                "Semantic search: {}",
+                if cfg.embedding.provider == "disabled" {
+                    "off (lexical + symbol graph only). On the project's own 58-query benchmark \
+                     this scores Hit@5 0.793 vs 0.879 with it on: `local-ace setup --semantic on`"
+                        .to_string()
+                } else {
+                    format!(
+                        "{} / {} (semantic weight ceiling {:.2})",
+                        cfg.embedding.provider,
+                        cfg.embedding.model,
+                        cfg.retrieval.max_semantic_weight
+                    )
+                }
+            );
             // The single "resolved / total" figure is misleading on its own: most edges are
             // calls into `std` or an external crate, which have no definition in this
             // workspace and never will. `Ok(..)` and `to_string()` are not failures. The
