@@ -1,187 +1,125 @@
 # AGENTS.md
 
-Orientation for coding agents working in this repository. Read it before editing: most of it is
-constraint, not description — each rule below exists because breaking it produced a real bug or a
-wrong measurement.
+本文件面向在本仓库工作的编码 agent。动手前先读：这里大部分是**约束**而非介绍——下面每一条都对应一次真实踩过的 bug，或一次错误的测量结论。
 
-## What this is
+## 这是什么
 
-`local-ace` is a local code-context engine. It indexes a repository into SQLite and serves five MCP
-tools that an AI coding assistant calls instead of grepping the tree. One Rust binary, no daemon, no
-telemetry, no network access unless an embedding provider is explicitly configured.
+`local-ace` 是一个本地代码上下文引擎。它把一个仓库索引进 SQLite，并通过五个 MCP 工具对外提供服务，让 AI 编码助手用它代替 grep 去检索代码。单个 Rust 二进制，无常驻进程，无遥测；除非显式配置了 embedding provider，否则不访问网络。
 
-Rust 2021, 3 crates, ~12k lines of production code, 189 tests, 6 test targets.
+Rust 2021，3 个 crate，约 1.2 万行生产代码，189 个测试，6 个测试 target。
 
-## Layout
+## 目录布局
 
-| path | contents |
+| 路径 | 内容 |
 |---|---|
-| `crates/ace-core/` | Config (layered load, env overrides), error types, shared structs, path safety, secret sanitising. Reads config files; does no other I/O. |
-| `crates/ace-engine/parse/` | tree-sitter front ends, chunker, tokenizer, the 6-level edge resolver (`resolver.rs`, the densest file here), Chinese→code glossary. |
-| `crates/ace-engine/storage/` | `sqlite.rs` (schema, FTS5, all queries), `ann_tier_b.rs` (on-disk vector index above 20k chunks), `simd.rs`. |
-| `crates/ace-engine/retrieval/` | `pipeline.rs` (channel fusion, weights, rerank, fast path), `packer.rs` (token-budgeted peek/full rendering). |
-| `crates/ace-engine/sync/` | `reconcile.rs` (the whole indexing pass), `watcher.rs` (debounced fs events). |
-| `crates/ace-engine/{embed,git,graph}/` | Embedding clients (local + OpenAI-compatible), git history/co-change scan, PageRank, SCIP import. |
-| `crates/ace-cli/src/` | `main.rs` (subcommands), `mcp_server.rs` (stdio JSON-RPC, largest CLI file), `setup.rs` (client wiring + `doctor`), `hook.rs` (pre-grep hook), `bench.rs`. |
-| `crates/ace-cli/tests/*_surface.rs` | Integration tests that drive the built binary the way a user does. |
-| `docs/` | Chinese setup guides for the local ONNX/CUDA backends. Not build inputs. |
+| `crates/ace-core/` | 配置（分层加载、环境变量覆盖）、错误类型、共享结构体、路径安全、敏感信息脱敏。除读取配置文件外不做任何 I/O。 |
+| `crates/ace-engine/parse/` | tree-sitter 前端、分块器、分词器、6 级边解析（`resolver.rs`，本目录最密的一个文件）、中文→代码术语表。 |
+| `crates/ace-engine/storage/` | `sqlite.rs`（schema、FTS5、全部查询）、`ann_tier_b.rs`（chunk 超过 2 万时启用的磁盘向量索引）、`simd.rs`。 |
+| `crates/ace-engine/retrieval/` | `pipeline.rs`（多通道融合、权重、rerank、快路径）、`packer.rs`（按 token 预算渲染 peek/full）。 |
+| `crates/ace-engine/sync/` | `reconcile.rs`（完整索引流程）、`watcher.rs`（去抖的文件系统事件）。 |
+| `crates/ace-engine/{embed,git,graph}/` | 嵌入客户端（本地 + OpenAI 兼容）、git 历史与共变扫描、PageRank、SCIP 导入。 |
+| `crates/ace-cli/src/` | `main.rs`（子命令）、`mcp_server.rs`（stdio JSON-RPC，CLI 侧最大的文件）、`setup.rs`（客户端接线 + `doctor`）、`hook.rs`（pre-grep 钩子）、`bench.rs`。 |
+| `crates/ace-cli/tests/*_surface.rs` | 以用户视角驱动已编译二进制的集成测试。 |
+| `docs/` | 本地 ONNX/CUDA 后端的中文配置指南。不参与构建。 |
 
-## Commands
+## 常用命令
 
 ```bash
-cargo build                                # dev
-cargo build --release                      # default = pure-Rust RTen embedding, self-contained
-cargo test --workspace                     # 189 tests; ~3 s once warm
-cargo clippy --workspace --all-targets     # must stay warning-free; this is the bar, not a goal
+cargo build                                # 开发构建
+cargo build --release                      # 默认特性 = 纯 Rust 的 RTen 嵌入后端，自包含
+cargo test --workspace                     # 189 个测试；热态约 3 秒
+cargo clippy --workspace --all-targets     # 必须零警告；这是底线，不是目标
 ```
 
 ```bash
-cargo run -- index --root .            # reconcile; --force drops the DB and rebuilds
-cargo run -- serve                     # MCP over stdio (this is how clients launch it)
-cargo run -- doctor                    # integrity, writability, hook, embedding latency
+cargo run -- index --root .            # 增量 reconcile；--force 会删库重建
+cargo run -- serve                     # stdio 上的 MCP 服务（客户端就是这样启动它的）
+cargo run -- doctor                    # 完整性、目录可写、钩子、嵌入延迟
 cargo run -- setup --client all --semantic on
-cargo run -- bench recall --root .     # Hit@5 / MRR / nDCG@10 over 30 targets × EN+ZH
-cargo run -- bench hot --root .        # row-fetch, fast-path, LRU microbench
+cargo run -- bench recall --root .     # 30 个目标 × 中英各一句的 Hit@5 / MRR / nDCG@10
+cargo run -- bench hot --root .        # 回表、快路径、查询 LRU 的微基准
 cargo run -- import-scip <dump.scip> --root .
 ```
 
-Embedding backends are feature-gated and mutually exclusive by priority
-`local-candle` > `local-onnx` > `local-rten` (the default): `local-onnx` needs an onnxruntime
-shared library via `ORT_DYLIB_PATH`, `local-onnx-cuda` / `local-onnx-coreml` add an accelerator.
-`--no-default-features` strips local inference entirely. See `docs/local-onnx-guide.md`.
+嵌入后端由 feature 控制，按优先级互斥生效：`local-candle` > `local-onnx` > `local-rten`（默认）。`local-onnx` 需要经 `ORT_DYLIB_PATH` 指定 onnxruntime 动态库，`local-onnx-cuda` / `local-onnx-coreml` 在此基础上加加速器。`--no-default-features` 会彻底剥离本地推理。详见 `docs/local-onnx-guide.md`。
 
-## How a query flows
+## 一次查询的流转
 
 ```
-index:  walk (ignore crate) → tree-sitter parse → chunk (char-budgeted, symbol-aligned)
-        → resolve call edges (L0 SCIP 1.00 → L1 import 0.95 → L2 same-file 0.90
-          → L3 receiver/type 0.85 → L4 global-unique 0.75 → L5 disambiguated 0.40)
-        → SQLite (chunks, chunks_fts, edges, embedding_cache) → outbox → embeddings
+索引侧：walk（ignore crate）→ tree-sitter 解析 → 分块（按字符预算，对齐符号边界）
+        → 解析调用边（L0 SCIP 1.00 → L1 import 0.95 → L2 同文件 0.90
+          → L3 接收者/类型 0.85 → L4 全局唯一 0.75 → L5 消歧 0.40）
+        → SQLite（chunks、chunks_fts、edges、embedding_cache）→ outbox → 嵌入
 
-serve:  MCP tool call → WorkspaceSession (one per workspace)
-        → sync_if_revision_changed (watcher bumped the revision?)
-        → search: FTS5 + symbol graph (+ vector index if a provider is configured)
-        → RRF fusion with shape-based weights, semantic share capped
-        → packer renders peek (≤600 tok) or full (≤4000 tok)
+服务侧：MCP 工具调用 → WorkspaceSession（每个工作区一个）
+        → sync_if_revision_changed（watcher 是否 bump 过 revision？）
+        → 检索：FTS5 + 符号图（配置了 provider 时再加向量索引）
+        → 按查询形状选权重的 RRF 融合，语义占比受上限约束
+        → packer 渲染 peek（≤600 token）或 full（≤4000 token）
 ```
 
-A background watcher thread reconciles on file change and bumps a revision counter. Every
-revision-keyed cache (search replies, related-files graph, vector index) hangs off that counter.
+后台 watcher 线程在文件变化时执行 reconcile 并 bump 一个 revision 计数器。所有以 revision 为键的缓存（搜索回复、related-files 图、向量索引）都挂在这个计数器上。
 
-## Invariants
+## 不变式
 
-1. **Every index mutation bumps the revision.** Any code path that changes the DB must call
-   `dirty.bump_revision()` — including `sync_now`, which historically cleared caches without
-   bumping and therefore kept serving stale results after an explicit sync.
-   Pinned by `test_cached_reply_is_dropped_when_the_file_changes` and
-   `test_sync_now_advances_synced_revision_without_triggering_redundant_refresh`.
-2. **Cache keys use the caller's raw `mode`, never the normalised one.** An unknown mode falls back
-   to hybrid and prefixes the reply with `@note: unknown mode …`; keying on the normalised value
-   files that note under `hybrid` and replays it to legitimate hybrid queries.
-   Pinned by `test_unknown_search_mode_is_reported_and_falls_back`.
-3. **Never cache a reply while the index is dirty.** The stale banner is time-dependent and cannot
-   be replayed; a cached banner is a lie that outlives its truth.
-4. **A config file that exists but does not parse is reported and left byte-identical.** Do not
-   `unwrap_or_default()` a broken document and write it back — that silently erases every setting
-   the user had. Pinned by `test_unparseable_config_is_refused_not_overwritten`.
-5. **Embedding input is produced by `format_chunk_for_embedding` on both paths** — cold indexing
-   and incremental outbox draining. If the two disagree, vectors from the two paths live in
-   different spaces and similarity becomes noise. Pinned by
-   `test_unembedded_and_outbox_emit_identical_embedding_text`.
-6. **DDL changes require bumping `CURRENT_SCHEMA_VERSION`.** A mismatch is a hard error telling the
-   user to run `index --force`; silently reading an old layout corrupts answers instead of failing.
-7. **Diagnostics must not create state.** `doctor` opens the DB read-only and probes the nearest
-   existing directory rather than `create_dir_all` — it must not leave an empty `.local-ace/` in a
-   repository it was only asked to inspect.
-8. **Caching and fast paths must be score-neutral.** A speed change that moves Hit@5 is a retrieval
-   change wearing a performance costume; re-run `bench recall` and expect bit-identical metrics.
-9. **Workspace roots are validated.** `/`, `/usr`, `~`, `~/Desktop`, `~/Downloads` are refused, and
-   an unmarked directory needs `--allow-unmarked-root`. Keep it that way: this binary writes a
-   database next to whatever it is pointed at.
+1. **任何改动索引的路径都必须 bump revision。** 包括 `sync_now`——它历史上清了缓存却没 bump，导致显式同步之后依然返回旧索引的结果。由 `test_cached_reply_is_dropped_when_the_file_changes` 和 `test_sync_now_advances_synced_revision_without_triggering_redundant_refresh` 钉住。
+2. **缓存键用调用方传入的原始 `mode`，不能用规范化后的值。** 未知 mode 会回退到 hybrid 并在回复前加 `@note: unknown mode …`；若用规范化值做键，这条提示会被存进 `hybrid` 槽位，再被合法的 hybrid 查询复读出来。由 `test_unknown_search_mode_is_reported_and_falls_back` 钉住。
+3. **索引脏（`dirty` 非空）时不得缓存回复。** 陈旧横幅与时间相关，无法重放；被缓存的横幅会比事实活得更久。
+4. **存在但解析失败的配置文件：报错并保持字节不变。** 不要 `unwrap_or_default()` 之后写回——那会静默抹掉用户原有的全部设置。由 `test_unparseable_config_is_refused_not_overwritten` 钉住。
+5. **两条嵌入路径都必须走 `format_chunk_for_embedding`**：冷启动索引与增量 outbox 抽取。两者不一致时，两批向量落在不同空间，相似度就退化成噪声。由 `test_unembedded_and_outbox_emit_identical_embedding_text` 钉住。
+6. **改 DDL 必须 bump `CURRENT_SCHEMA_VERSION`。** 版本不匹配是硬错误，提示用户 `index --force`；静默按旧布局读取只会产出错误答案，而不是失败。
+7. **诊断工具不得产生状态。** `doctor` 以只读方式打开数据库，并向上找到最近的已存在目录做写探测，而不是 `create_dir_all`——它不能在只被要求“看一眼”的仓库里留下一个空 `.local-ace/`。
+8. **缓存与快路径必须是分数中性的。** 一个把 Hit@5 挪动了的性能改动，本质是检索改动披了件性能的外衣；跑 `bench recall`，期望指标逐位一致。
+9. **工作区根必须校验。** `/`、`/usr`、`~`、`~/Desktop`、`~/Downloads` 一律拒绝，无标记目录需要 `--allow-unmarked-root`。别放宽：这个二进制会在它被指向的任何位置旁边写一个数据库。
 
-## Measuring before you change retrieval
+## 改检索之前先测量
 
-- **Corpus choice dominates the result.** A corpus of duplicated copies (e.g. the same tree ×40)
-  inflates every term's document frequency and overstates FTS cost by ~3×. Use many *distinct*
-  files. Numbers from a synthetic duplicate corpus are not evidence.
-- **Separate cold from warm.** The search cache is on by default (32 entries); set
-  `LOCAL_ACE_RETRIEVAL_SEARCH_CACHE_ENTRIES=0` to measure a genuinely cold query. Quoting a warm
-  number as the query cost is the easiest way to claim a 100× win that does not exist.
-- **Know where FTS time goes** (measured, diverse 26k-chunk corpus): bm25 scoring ~73% of the
-  query, JOINs and wide-column reads ~35% each. `LIMIT 200` without `ORDER BY rank` costs 0.10 ms —
-  scoring every matching row is the expense, not matching them. Fetch `id`/`rank` first and batch
-  the wide columns back by id.
-- **Do not resurrect "AND first, fall back to OR".** It was measured: 7-term AND returns 0–40 rows
-  and still falls back, costing +0.3 ms for no recall.
-- **A weight sweep across two models is two experiments.** The same semantic weight that rescues a
-  0.6B model destroys a 384-dim one; conclude about the configuration, not about "semantics".
+- **语料选择比实现细节更能左右结论。** 由重复副本构成的语料（例如同一棵树复制 40 份）会放大每个词项的 df，把 FTS 成本高估约 3×。要用大量**互不相同**的文件。重复语料上得到的数字不算证据。
+- **冷、热必须分开测。** 搜索缓存默认开启（32 条）；要测真正的冷查询，设 `LOCAL_ACE_RETRIEVAL_SEARCH_CACHE_ENTRIES=0`。把热态数字当作单次查询成本，是最容易“测出”一个并不存在的 100× 的方法。
+- **知道 FTS 的时间花在哪**（实测，2.6 万 chunk 的多样语料）：bm25 打分约占单次查询的 73%，JOIN 与宽列读取各约 35%。`LIMIT 200` 不带 `ORDER BY rank` 只要 0.10 ms——贵的是给每一行匹配打分，不是匹配本身。所以先取 `id`/`rank`，再按 id 批量回表取宽列。
+- **别复活“AND 优先，失败再回退 OR”。** 已经测过：7 词 AND 只返回 0–40 行（其中 40 行还是同一份 README 的副本），必然回退，白付 +0.3 ms。
+- **跨模型扫权重等于做了两个实验。** 能救 0.6B 模型的语义权重，会毁掉一个 384 维模型；结论要对“配置”下，不要对“语义有没有用”下。
 
-## Tests
+## 测试
 
-- Name tests as sentences stating the rule: `test_a_single_cjk_character_is_not_a_query`,
-  `test_broken_repo_config_does_not_discard_global_layer`. The name is the assertion's reason.
-- Comment the bug a test pins, not what the code does.
-- Unit tests live in a `#[cfg(test)] mod tests` at the bottom of the file under test. Anything that
-  needs the real binary, a real MCP handshake, or the real filesystem goes in
-  `crates/ace-cli/tests/*_surface.rs`.
-- Environment variables are process-global: tests that set them hold the `ENV_LOCK` mutex (see
-  `config.rs`) and restore the previous value.
-- Use `std::env::temp_dir()` with the pid in the name, and `remove_dir_all` at the end.
+- 测试名写成一句话，直接陈述被守护的规则：`test_a_single_cjk_character_is_not_a_query`、`test_broken_repo_config_does_not_discard_global_layer`。名字本身就是断言的理由。
+- 注释写“这条测试钉住了哪个 bug”，不要复述代码在做什么。
+- 单元测试放在被测文件底部的 `#[cfg(test)] mod tests` 里。任何需要真实二进制、真实 MCP 握手或真实文件系统的，放到 `crates/ace-cli/tests/*_surface.rs`。
+- 环境变量是进程级的：设置它的测试要持有 `ENV_LOCK` 互斥量（见 `config.rs`），并在结束时恢复原值。
+- 临时目录用 `std::env::temp_dir()` 加进程号命名，结束时 `remove_dir_all`。
 
-## Style
+## 代码风格
 
-- **Comments explain why.** The house style is a comment above any non-obvious decision recording
-  the bug it fixes or the measurement that justified the number. Do not replace those with
-  restatements of the code.
-- **Error strings name the next command.** `"…run \`local-ace index --force\` to rebuild."` A user
-  reading an error should not have to search the source to act on it.
-- MCP replies are plain text with two conventions: `[ERR_SOMETHING]` as the first token on failure,
-  and `@key: value` metadata lines (`@mode`, `@target`, `@callers`, `@note`) that a caller can parse.
-- Production paths return `AceResult` / `anyhow::Result`. `unwrap()` belongs in tests.
-- Prefer editing an existing function to adding a parallel one; the pipeline and the MCP dispatcher
-  are both already large.
+- **注释解释“为什么”。** 本仓库的既定风格是：任何非显然的决策，上方都要有一条注释记录它修掉的 bug 或支撑这个数字的测量。不要把这类注释改成对代码的复述。
+- **错误信息要给出下一条命令。** 例如 `"…run \`local-ace index --force\` to rebuild."`。用户读到报错时，不该还要翻源码才知道下一步做什么。
+- MCP 回复是纯文本，只有两个约定：失败时首个 token 是 `[ERR_SOMETHING]`；元数据行是 `@key: value`（`@mode`、`@target`、`@callers`、`@note`），供调用方解析。
+- 生产路径返回 `AceResult` / `anyhow::Result`。`unwrap()` 属于测试。
+- 优先改既有函数而不是新增一个平行实现：pipeline 与 MCP dispatcher 都已经够大了。
 
-## MCP surface
+## MCP 工具面
 
-| tool | purpose | required args |
+| 工具 | 用途 | 必填参数 |
 |---|---|---|
-| `ace_codebase_search` | natural language / identifier / regex search; `detail=peek` default | `query` |
-| `ace_symbol_outline` | signatures for a path, or exact bodies for `symbol_ids` | `path` or `symbol_ids` |
-| `ace_find_references` | callers / callees with confidence + git decisions | `symbol` |
-| `ace_related_files` | structurally coupled files via personalised PageRank + co-change | `paths` |
-| `ace_workspace_status` | freshness, SCIP coverage, embedding mode, `sync_now` | — |
+| `ace_codebase_search` | 自然语言 / 标识符 / 正则检索，`detail=peek` 为默认 | `query` |
+| `ace_symbol_outline` | 列出某路径的符号签名，或按 `symbol_ids` 取精确函数体 | `path` 或 `symbol_ids` |
+| `ace_find_references` | 调用方 / 被调用方，带置信度与 git 决策历史 | `symbol` |
+| `ace_related_files` | 基于符号图个性化 PageRank + 共变历史找结构耦合文件 | `paths` |
+| `ace_workspace_status` | 新鲜度、SCIP 覆盖、嵌入模式，或 `sync_now` | — |
 
-Schemas live in `static_tool_schemas()` in `mcp_server.rs`; `missing_required()` enforces them, and
-both are tested. Add a tool by adding to both, plus a `mcp_surface.rs` test.
+schema 定义在 `mcp_server.rs` 的 `static_tool_schemas()`，参数校验在 `missing_required()`，两者都有测试。新增工具要同时改这两处，并在 `mcp_surface.rs` 补一条测试。
 
-## Configuration
+## 配置
 
-Layers, lowest to highest: built-in defaults → global config
-(`~/Library/Application Support/local-ace/config.toml` on macOS) → `<repo>/local-ace.toml` →
-`<repo>/.local-ace/config.toml` → `LOCAL_ACE_*` environment variables. Layers are deep-merged at the
-TOML key level, so a repo file setting `[retrieval]` no longer erases a globally configured
-`[embedding]`.
+分层，由低到高：内置默认值 → 全局配置（macOS 为 `~/Library/Application Support/local-ace/config.toml`）→ `<repo>/local-ace.toml` → `<repo>/.local-ace/config.toml` → `LOCAL_ACE_*` 环境变量。各层按 TOML 键**深合并**，所以仓库里的文件只写 `[retrieval]` 不会再把全局配置的 `[embedding]` 整体抹掉。
 
-Every field has an env override named `LOCAL_ACE_<SECTION>_<FIELD>` (the short `LOCAL_ACE_<FIELD>`
-form is also accepted). Empty means unset; an unparseable value warns and keeps the previous value.
+每个字段都有环境变量覆盖，命名为 `LOCAL_ACE_<SECTION>_<FIELD>`（也接受短形式 `LOCAL_ACE_<FIELD>`）。空值视为未设置；无法解析的值会告警并保留原值。
 
-Knobs worth knowing: `embedding.provider` (`disabled` by default), `retrieval.max_semantic_weight`
-(0.2), `retrieval.search_cache_entries` (32, `0` disables), `embedding.query_cache_entries` (256),
-`retrieval.enable_rerank` (true), `workspace.storage_location` (`local` | `cache`).
+值得记住的几项：`embedding.provider`（默认 `disabled`）、`retrieval.max_semantic_weight`（0.2）、`retrieval.search_cache_entries`（32，`0` 为关闭）、`embedding.query_cache_entries`（256）、`retrieval.enable_rerank`（true）、`workspace.storage_location`（`local` | `cache`）。
 
-## Known gaps
+## 已知缺口
 
-- **Semantic search ships off.** `embedding.provider = "disabled"`, so the vector channel and its
-  ~2.7k lines never run out of the box; `doctor` and `index` print a hint. Enabling it is measured
-  at +0.086 Hit@5 on this corpus, but it downloads a model, which is why it is opt-in.
-- **`bench recall`'s `--rerank` default is `false` while production defaults to `true`.** Quoted
-  benchmark numbers are therefore not the shipped configuration. Unifying them is open work.
-- **Mixed line endings.** Several files are committed with CRLF (`main.rs`, `reconcile.rs`,
-  `packer.rs`, `chunker.rs`, `compression.rs`, and the TOMLs). A whole-file rewrite shows up as a
-  447-line diff. Use `git diff --ignore-cr-at-eol` before concluding a diff is real, and do not
-  "fix" endings in a change that is about something else.
-- **`tools/ace_playground.py` is excluded via `.git/info/exclude`** and is not versioned; it will
-  not survive a fresh clone.
-- **Unresolved call edges are still rows in `edges`** with `dst_symbol_id IS NULL`; roughly 85% of
-  rows on this repo. Deleting them was measured as a 7.4× win on the edge-count queries but needs
-  `doctor`'s `edges_bare_resolvable` to become a reconcile-time counter first.
+- **语义检索默认关闭。** `embedding.provider = "disabled"`，所以向量通道及其约 2700 行代码开箱不运行；`doctor` 与 `index` 会各打一行提示。开启后在本仓库实测 +0.086 Hit@5，但它要下载模型，所以保持显式 opt-in。
+- **`bench recall` 的 `--rerank` 默认是 `false`，而生产默认 `true`。** 因此对外引用的基准数字并非发布配置的数字。统一两者是待办。
+- **行尾混用。** 若干文件在 git 里是 CRLF（`main.rs`、`reconcile.rs`、`packer.rs`、`chunker.rs`、`compression.rs` 以及几个 TOML）。整文件重写会显示成 447 行 diff。判断 diff 真伪请用 `git diff --ignore-cr-at-eol`；也不要在与行尾无关的改动里顺手“修”行尾。
+- **`tools/ace_playground.py` 被 `.git/info/exclude` 排除**，未纳入版本控制，换机器或重新 clone 会丢。
+- **未解析的调用边仍是 `edges` 表里的行**（`dst_symbol_id IS NULL`），本仓库约占 85%。删掉它们实测能让 6 个 COUNT 查询从 0.85 ms 降到 0.11 ms（7.4×），但前提是先把 `doctor` 的 `edges_bare_resolvable` 改成 reconcile 期计数器。
