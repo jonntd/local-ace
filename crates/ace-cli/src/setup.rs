@@ -202,22 +202,46 @@ pub fn run_setup(workspace_root: &Path, client: &str, enforce_tools: bool, unins
 }
 
 fn update_mcp_json(path: &Path, exe_path: &str, workspace_root: &Path, uninstall: bool) -> Result<()> {
+    // Uninstall must not create the file it is removing an entry from: `.mcp.json`,
+    // `.cursor/mcp.json` and the Windsurf config are all paths this function used to touch
+    // unconditionally, leaving an empty `{}` behind in a client the user never installed.
+    if uninstall && !path.exists() {
+        return Ok(());
+    }
+    // `unwrap_or_else(|_| json!({}))` here meant one trailing comma in a hand-edited
+    // `.mcp.json` replaced every other MCP server the user had configured. See `read_settings`.
     let mut val: Value = if path.exists() {
-        serde_json::from_str(&std::fs::read_to_string(path)?).unwrap_or_else(|_| json!({}))
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|e| {
+            anyhow::anyhow!(
+                "{} is not valid JSON ({}). Fix or remove it, then re-run `local-ace setup`.",
+                path.display(),
+                e
+            )
+        })?
     } else {
         json!({})
     };
     if uninstall {
-        if let Some(servers) = val.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-            servers.remove("local-ace");
+        let removed = val
+            .get_mut("mcpServers")
+            .and_then(|v| v.as_object_mut())
+            .map(|servers| servers.remove("local-ace").is_some())
+            .unwrap_or(false);
+        // Rewriting a file we did not change only reformats the user's JSON.
+        if !removed {
+            return Ok(());
         }
     } else {
-        let servers = val
-            .as_object_mut()
-            .unwrap()
-            .entry("mcpServers")
-            .or_insert_with(|| json!({}));
-        servers.as_object_mut().unwrap().insert(
+        let root = root_object(&mut val, path)?;
+        let servers = root.entry("mcpServers").or_insert_with(|| json!({}));
+        let servers = servers.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: `mcpServers` is not a JSON object; refusing to overwrite it.",
+                path.display()
+            )
+        })?;
+        servers.insert(
             "local-ace".to_string(),
             json!({
                 "command": exe_path,
@@ -230,11 +254,16 @@ fn update_mcp_json(path: &Path, exe_path: &str, workspace_root: &Path, uninstall
 }
 
 fn strip_rule_block(content: &str) -> String {
-    if let (Some(start), Some(end)) = (
-        content.find("<!-- local-ace:start -->"),
-        content.find("<!-- local-ace:end -->"),
-    ) {
-        let after = end + "<!-- local-ace:end -->".len();
+    const START: &str = "<!-- local-ace:start -->";
+    const END: &str = "<!-- local-ace:end -->";
+    if let (Some(start), Some(end)) = (content.find(START), content.find(END)) {
+        // An end marker before the start marker would make `content[after..]` re-emit the text
+        // between them a second time. Leave a document in that state alone rather than
+        // duplicating it.
+        if end < start {
+            return content.to_string();
+        }
+        let after = end + END.len();
         format!("{}{}", content[..start].trim_end(), &content[after..])
     } else {
         content.to_string()
@@ -256,7 +285,11 @@ fn hook_entry(exe_path: &str) -> Value {
 
 /// Whether the `PreToolUse` Grep hook is currently installed for this workspace.
 pub fn is_pregrep_hook_installed(workspace_root: &Path) -> bool {
-    let settings = read_settings(&workspace_root.join(".claude").join("settings.json"));
+    // A settings file that does not parse means we cannot tell, so report "not installed":
+    // this is a status probe and must not turn `doctor` into an error.
+    let Ok(settings) = read_settings(&workspace_root.join(".claude").join("settings.json")) else {
+        return false;
+    };
     settings
         .get("hooks")
         .and_then(|h| h.get("PreToolUse"))
@@ -280,37 +313,55 @@ fn is_local_ace_hook(entry: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn read_settings(path: &Path) -> Value {
-    if path.exists() {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
+/// Read a JSON settings file, refusing one that does not parse.
+///
+/// This used to be `...ok().unwrap_or_else(|| json!({}))`, which turned a trailing comma -- or
+/// a `//` comment, both common in hand-edited JSON -- into an empty object that the caller then
+/// wrote back over the original. Every other MCP server and every other hook in that file
+/// disappeared, and `setup` reported success. Same rule as the TOML layer (invariant #4):
+/// report the file, leave its bytes alone.
+fn read_settings(path: &Path) -> Result<Value> {
+    if !path.exists() {
+        return Ok(json!({}));
     }
+    let raw = std::fs::read_to_string(path)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        anyhow::anyhow!(
+            "{} is not valid JSON ({}). Fix or remove it, then re-run `local-ace setup`.",
+            path.display(),
+            e
+        )
+    })
+}
+
+/// The JSON object at the root of `path`, or an error naming the file.
+fn root_object<'a>(val: &'a mut Value, path: &Path) -> Result<&'a mut serde_json::Map<String, Value>> {
+    val.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} does not hold a JSON object at its root; refusing to overwrite it.",
+            path.display()
+        )
+    })
 }
 
 /// Add the Grep hook without disturbing hooks the user already configured.
 fn install_pregrep_hook(path: &Path, exe_path: &str) -> Result<()> {
-    let mut settings = read_settings(path);
-    if !settings.is_object() {
-        settings = json!({});
-    }
-    let root = settings.as_object_mut().unwrap();
+    let mut settings = read_settings(path)?;
+    let root = root_object(&mut settings, path)?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
-    if !hooks.is_object() {
-        *hooks = json!({});
-    }
-    let pre = hooks
-        .as_object_mut()
-        .unwrap()
-        .entry("PreToolUse")
-        .or_insert_with(|| json!([]));
-    if !pre.is_array() {
-        *pre = json!([]);
-    }
-    let arr = pre.as_array_mut().unwrap();
+    let hooks = hooks.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}: `hooks` is not a JSON object; refusing to overwrite it.",
+            path.display()
+        )
+    })?;
+    let pre = hooks.entry("PreToolUse").or_insert_with(|| json!([]));
+    let arr = pre.as_array_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}: `hooks.PreToolUse` is not a JSON array; refusing to overwrite it.",
+            path.display()
+        )
+    })?;
     // Idempotent: drop any previous local-ace entry before adding the current one.
     arr.retain(|e| !is_local_ace_hook(e));
     arr.push(hook_entry(exe_path));
@@ -322,17 +373,20 @@ fn remove_pregrep_hook(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let mut settings = read_settings(path);
+    let mut settings = read_settings(path)?;
     if !settings.is_object() {
         return Ok(());
     }
+    let mut removed = false;
     {
         let Some(hooks) = settings.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
             return Ok(());
         };
         let mut empty = false;
         if let Some(pre) = hooks.get_mut("PreToolUse").and_then(|v| v.as_array_mut()) {
+            let before = pre.len();
             pre.retain(|e| !is_local_ace_hook(e));
+            removed = pre.len() != before;
             empty = pre.is_empty();
         }
         if empty {
@@ -345,7 +399,11 @@ fn remove_pregrep_hook(path: &Path) -> Result<()> {
         .map(|h| h.is_empty())
         .unwrap_or(false);
     if drop_hooks {
-        settings.as_object_mut().unwrap().remove("hooks");
+        root_object(&mut settings, path)?.remove("hooks");
+    }
+    // Nothing of ours was in the file: rewriting it would only reformat the user's JSON.
+    if !removed {
+        return Ok(());
     }
     std::fs::write(path, serde_json::to_string_pretty(&settings)?)?;
     Ok(())
@@ -371,6 +429,7 @@ mod tests {
 
     fn pre_tool_use(path: &Path) -> Vec<Value> {
         read_settings(path)
+            .unwrap()
             .get("hooks")
             .and_then(|h| h.get("PreToolUse"))
             .and_then(|v| v.as_array())
@@ -436,7 +495,7 @@ mod tests {
         let path = tmp_settings("empty");
         install_pregrep_hook(&path, "a.exe").unwrap();
         remove_pregrep_hook(&path).unwrap();
-        let settings = read_settings(&path);
+        let settings = read_settings(&path).unwrap();
         assert!(settings.get("hooks").is_none(), "got {:?}", settings);
     }
 
@@ -513,4 +572,96 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+    /// A hand-edited `.mcp.json` with a trailing comma used to be replaced by `{}` plus our
+    /// entry, deleting every other MCP server the user had configured -- and `setup` printed
+    /// success. Same rule as the TOML layer: refuse, and leave the bytes alone.
+    #[test]
+    fn test_mcp_json_that_does_not_parse_is_refused_not_replaced() {
+        let path = tmp_settings("mcp_broken");
+        let original = "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"x\" },\n  }\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = update_mcp_json(&path, "/bin/local-ace", Path::new("/ws"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not valid JSON"), "got {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the file must be byte-identical after a refused write"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `val.as_object_mut().unwrap()` panicked on a root that is not an object. A panic in the
+    /// installer is worse than an error message, and the message can name the file.
+    #[test]
+    fn test_mcp_json_with_a_non_object_root_errors_instead_of_panicking() {
+        let path = tmp_settings("mcp_array");
+        let original = "[1, 2, 3]";
+        std::fs::write(&path, original).unwrap();
+
+        let err = update_mcp_json(&path, "/bin/local-ace", Path::new("/ws"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not hold a JSON object"), "got {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `mcpServers` being a string rather than an object hit the same `unwrap()`.
+    #[test]
+    fn test_mcp_json_with_a_non_object_mcpservers_errors_instead_of_panicking() {
+        let path = tmp_settings("mcp_servers_str");
+        let original = "{\"mcpServers\": \"nope\"}";
+        std::fs::write(&path, original).unwrap();
+
+        let err = update_mcp_json(&path, "/bin/local-ace", Path::new("/ws"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mcpServers"), "got {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Uninstall used to create `.cursor/mcp.json` (and the Windsurf config) in environments
+    /// where that client was never installed, leaving an empty `{}` behind.
+    #[test]
+    fn test_uninstall_does_not_create_a_client_config_that_was_never_there() {
+        let path = tmp_settings("mcp_absent");
+        assert!(!path.exists());
+
+        update_mcp_json(&path, "/bin/local-ace", Path::new("/ws"), true).unwrap();
+
+        assert!(!path.exists(), "uninstall must not create the file it removes from");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// An end marker before the start marker made `content[after..]` re-emit the text between
+    /// them, duplicating the document instead of stripping a block.
+    #[test]
+    fn test_strip_rule_block_leaves_reversed_markers_alone() {
+        let reversed = "<!-- local-ace:end -->\nkeep me\n<!-- local-ace:start -->\n";
+        assert_eq!(strip_rule_block(reversed), reversed);
+
+        let normal = "before\n<!-- local-ace:start -->\nours\n<!-- local-ace:end -->\nafter";
+        assert_eq!(strip_rule_block(normal), "before\nafter");
+    }
+
+    /// The hook installer shared the same swallow-the-parse-error path, so a `.claude/settings.json`
+    /// with a `//` comment lost every other hook the user had.
+    #[test]
+    fn test_hook_install_refuses_a_settings_file_that_does_not_parse() {
+        let path = tmp_settings("hook_broken");
+        let original = "{\n  // my notes\n  \"hooks\": {}\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = install_pregrep_hook(&path, "/bin/local-ace")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not valid JSON"), "got {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
 }
