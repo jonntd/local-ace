@@ -320,8 +320,55 @@ pub fn safe_resolve_path(workspace_root: &Path, rel_path: &str) -> AceResult<Pat
     Ok(canonical)
 }
 
+/// Add `.local-ace/` to `.git/info/exclude` when the repository has one.
+///
+/// `.git` is a directory in an ordinary checkout but a *file* in a worktree or a submodule,
+/// containing `gitdir: <path>`. Joining `info/exclude` onto it therefore produced a path that
+/// never exists, and the function returned silently -- leaving the index database, which is
+/// routinely hundreds of megabytes, un-ignored in exactly the checkouts people copy around.
+///
+/// For a worktree the gitdir is `.git/worktrees/<name>`, whose own `info/` is not the shared
+/// one; `commondir` points at the main `.git`, and that is where the effective exclude lives.
 pub fn ensure_git_info_exclude(workspace_root: &Path) {
-    let exclude_path = workspace_root.join(".git").join("info").join("exclude");
+    let dot_git = workspace_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
+            return;
+        };
+        let Some(target) = pointer
+            .lines()
+            .next()
+            .and_then(|l| l.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        let target = PathBuf::from(target);
+        if target.is_absolute() {
+            target
+        } else {
+            workspace_root.join(target)
+        }
+    };
+
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let p = PathBuf::from(p);
+            if p.is_absolute() {
+                p
+            } else {
+                git_dir.join(p)
+            }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+
+    let exclude_path = common_dir.join("info").join("exclude");
     if !exclude_path.exists() {
         return;
     }
@@ -1007,6 +1054,51 @@ mod tests {
         assert!(!has_parent_dir_component("a..b.rs"));
         assert!(!has_parent_dir_component("src/v1..v2/mod.rs"));
         assert!(!has_parent_dir_component("src/main.rs"));
+    }
+
+    /// `.git` is a file in a worktree and in a submodule. Joining `info/exclude` onto it gave a
+    /// path that never exists, so the function returned without excluding the index database.
+    #[test]
+    fn test_git_exclude_is_written_when_dot_git_is_a_file() {
+        let root = temp_dir("worktree_exclude");
+        let repo = root.join("repo");
+        let real_git = root.join("main-git");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(real_git.join("info")).unwrap();
+        std::fs::write(real_git.join("info").join("exclude"), "# keep\n").unwrap();
+        // A worktree's `.git` file points at the per-worktree gitdir, whose `commondir`
+        // names the shared one where `info/exclude` actually lives.
+        let worktree_git = real_git.join("worktrees").join("wt");
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            repo.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        ensure_git_info_exclude(&repo);
+
+        let exclude = std::fs::read_to_string(real_git.join("info").join("exclude")).unwrap();
+        assert!(
+            exclude.contains(".local-ace/"),
+            "the shared exclude file must gain the entry, got {exclude:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The ordinary layout must keep working.
+    #[test]
+    fn test_git_exclude_is_written_when_dot_git_is_a_directory() {
+        let root = temp_dir("dir_exclude");
+        std::fs::create_dir_all(root.join(".git").join("info")).unwrap();
+        std::fs::write(root.join(".git").join("info").join("exclude"), "").unwrap();
+
+        ensure_git_info_exclude(&root);
+
+        let exclude = std::fs::read_to_string(root.join(".git").join("info").join("exclude")).unwrap();
+        assert!(exclude.contains(".local-ace/"), "got {exclude:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

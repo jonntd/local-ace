@@ -488,7 +488,10 @@ fn prepare_file(
         Ok(b) => b,
         Err(_) => return Prepared::Nothing,
     };
-    if bytes.iter().take(4096).any(|&b| b == 0) {
+    // The whole buffer, not the first 4 KB: a binary file whose NUL bytes all sit past the
+    // probe window was admitted as text and went through `from_utf8_lossy` into the index.
+    // Scanning every byte costs nothing extra -- `blake3` below already reads all of them.
+    if bytes.contains(&0) {
         return Prepared::Nothing;
     }
 
@@ -875,6 +878,33 @@ mod tests {
 
     fn store_for(dir: &Path) -> SqliteStore {
         SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap()
+    }
+
+    /// The binary probe looked at the first 4 KB only, so a file whose NUL bytes all sat past
+    /// that window was admitted as text and chunked.
+    #[test]
+    fn test_a_nul_byte_past_the_first_four_kilobytes_still_marks_a_file_binary() {
+        let dir = temp_workspace("binary_tail");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        let mut blob = vec![b'a'; 8192];
+        blob[8000] = 0;
+        std::fs::write(dir.join("src/blob.bin"), &blob).unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let rows: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE rel_path = 'src/blob.bin'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "a binary file must not enter the index at all");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `max_file_bytes` used to be checked only after `std::fs::read` had already loaded the
