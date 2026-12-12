@@ -58,9 +58,18 @@ pub fn configure_semantic(workspace_root: &Path, mode: &str) -> Result<()> {
         workspace_root.join("local-ace.toml"),
         workspace_root.join(".local-ace").join("config.toml"),
     ] {
-        if shadow.exists() {
+        let Ok(raw) = std::fs::read_to_string(&shadow) else {
+            continue;
+        };
+        let overrides_embedding = raw
+            .parse::<toml_edit::DocumentMut>()
+            .ok()
+            .and_then(|doc| doc.get("embedding").and_then(|v| v.as_table()).cloned())
+            .map(|tbl| tbl.contains_key("provider") || tbl.contains_key("model"))
+            .unwrap_or(false);
+        if overrides_embedding {
             eprintln!(
-                "warning: {} takes precedence over {}, so this change has no effect here",
+                "warning: {} sets [embedding] keys that override {}",
                 shadow.display(),
                 path.display()
             );

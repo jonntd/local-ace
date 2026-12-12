@@ -344,29 +344,65 @@ pub fn load_config(workspace_root: &Path) -> AceConfig {
     cfg
 }
 
+fn merge_toml_value(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_tbl), toml::Value::Table(overlay_tbl)) => {
+            for (k, v) in overlay_tbl {
+                if let Some(existing) = base_tbl.get_mut(&k) {
+                    merge_toml_value(existing, v);
+                } else {
+                    base_tbl.insert(k, v);
+                }
+            }
+        }
+        (slot, val) => *slot = val,
+    }
+}
+
 fn load_config_layers(workspace_root: &Path) -> AceConfig {
-    for candidate in [
-        workspace_root.join(".local-ace").join("config.toml"),
-        workspace_root.join("local-ace.toml"),
-    ] {
+    let global_cfg = dirs::config_dir().map(|d| d.join("local-ace").join("config.toml"));
+    load_config_layers_with_global(workspace_root, global_cfg.as_deref())
+}
+
+/// Merge configuration files from lowest to highest precedence:
+/// built-in defaults -> global config -> `<repo>/local-ace.toml` -> `<repo>/.local-ace/config.toml`.
+/// Each layer is merged at the TOML key level so setting one section in a repository file
+/// does not erase unrelated settings (such as `[embedding]`) configured globally.
+fn load_config_layers_with_global(workspace_root: &Path, global_cfg: Option<&Path>) -> AceConfig {
+    let mut merged = toml::Value::try_from(AceConfig::default())
+        .unwrap_or_else(|_| toml::Value::Table(Default::default()));
+    let mut effective = AceConfig::default();
+
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Some(g) = global_cfg {
+        candidates.push(g.to_path_buf());
+    }
+    candidates.push(workspace_root.join("local-ace.toml"));
+    candidates.push(workspace_root.join(".local-ace").join("config.toml"));
+
+    for candidate in candidates {
         let Ok(text) = std::fs::read_to_string(&candidate) else {
             continue;
         };
-        match toml::from_str::<AceConfig>(&text) {
-            Ok(cfg) => return cfg,
+        let overlay = match toml::from_str::<toml::Value>(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ignoring {}: {}", candidate.display(), e);
+                continue;
+            }
+        };
+        let mut trial = merged.clone();
+        merge_toml_value(&mut trial, overlay);
+        match trial.clone().try_into::<AceConfig>() {
+            Ok(cfg) => {
+                merged = trial;
+                effective = cfg;
+            }
             Err(e) => eprintln!("ignoring {}: {}", candidate.display(), e),
         }
     }
-    if let Some(cfg_dir) = dirs::config_dir() {
-        let global_cfg = cfg_dir.join("local-ace").join("config.toml");
-        if let Ok(text) = std::fs::read_to_string(&global_cfg) {
-            match toml::from_str::<AceConfig>(&text) {
-                Ok(cfg) => return cfg,
-                Err(e) => eprintln!("ignoring {}: {}", global_cfg.display(), e),
-            }
-        }
-    }
-    AceConfig::default()
+
+    effective
 }
 
 /// Apply `LOCAL_ACE_*` environment variables over `cfg`, returning any rejected values.
@@ -774,5 +810,56 @@ mod tests {
             resolve_index_paths(&ws, &cfg).0,
             ws.join(".local-ace").join("index.db")
         );
+    }
+
+    #[test]
+    fn test_config_layers_deep_merge_global_and_repo_files() {
+        let root = temp_dir("layered_merge");
+        let global_path = root.join("global.toml");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".local-ace")).unwrap();
+
+        std::fs::write(
+            &global_path,
+            "[embedding]\nprovider = \"local\"\nmodel = \"onnx-community/F2LLM-v2-0.6B-ONNX\"\n\n[retrieval]\nmax_semantic_weight = 0.25\ndefault_top_k = 15\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("local-ace.toml"),
+            "[workspace]\nextra_ignore_globs = [\"**/generated/**\"]\n\n[retrieval]\ndefault_top_k = 12\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".local-ace").join("config.toml"),
+            "[retrieval]\nenable_rerank = false\n",
+        )
+        .unwrap();
+
+        let cfg = load_config_layers_with_global(&repo, Some(&global_path));
+        assert_eq!(cfg.embedding.provider, "local");
+        assert_eq!(cfg.embedding.model, "onnx-community/F2LLM-v2-0.6B-ONNX");
+        assert_eq!(cfg.retrieval.max_semantic_weight, 0.25);
+        assert_eq!(cfg.retrieval.default_top_k, 12);
+        assert_eq!(cfg.workspace.extra_ignore_globs, vec!["**/generated/**"]);
+        assert!(!cfg.retrieval.enable_rerank);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_broken_repo_config_does_not_discard_global_layer() {
+        let root = temp_dir("layered_broken");
+        let global_path = root.join("global.toml");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        std::fs::write(&global_path, "[embedding]\nprovider = \"local\"\n").unwrap();
+        std::fs::write(repo.join("local-ace.toml"), "[retrieval]\ndefault_top_k = \"not-a-number\"\n").unwrap();
+
+        let cfg = load_config_layers_with_global(&repo, Some(&global_path));
+        assert_eq!(cfg.embedding.provider, "local");
+        assert_eq!(cfg.retrieval.default_top_k, AceConfig::default().retrieval.default_top_k);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
