@@ -241,6 +241,21 @@ fn path_prefix_filters(prefix: &str) -> (String, String) {
     (trimmed, dir_like)
 }
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+/// One row of [`SqliteStore::dump_edge_snapshots`], the comparable form used by the
+/// incremental-vs-cold equivalence check:
+/// `(src_path, dst_name_hint, call_line, dst_file_path, dst_symbol, confidence_milli)`.
+/// `confidence_milli` is `confidence * 1000` rounded, so snapshots compare exactly as integers
+/// instead of drifting on float formatting.
+pub type EdgeSnapshot = (String, String, u32, String, String, i64);
+
+/// Canonical text representation fed into embedding models for both cold indexing and
+/// incremental outbox draining, so vectors from both paths live in the exact same space.
+pub fn format_chunk_for_embedding(rel_path: &str, symbol_name: &str, content: &str) -> String {
+    format!("{}::{}\n{}", rel_path, symbol_name, content)
+}
+
 pub struct SqliteStore {
     conn: Connection,
     /// `(fingerprint, stats)` for [`Self::stats`]. `status` is called on every client poll and
@@ -258,10 +273,12 @@ impl SqliteStore {
         let conn = Connection::open(db_path).map_err(|e| AceError::Storage(e.to_string()))?;
         conn.execute_batch(SCHEMA_DDL)
             .map_err(|e| AceError::Storage(e.to_string()))?;
-        Ok(Self {
+        let store = Self {
             conn,
             stats_cache: std::cell::RefCell::new(None),
-        })
+        };
+        store.ensure_schema_version()?;
+        Ok(store)
     }
 
     pub fn open_readonly(db_path: &Path) -> AceResult<Self> {
@@ -283,12 +300,198 @@ impl SqliteStore {
         })
     }
 
-    pub fn conn(&self) -> &Connection {
+    pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
 
-    pub fn conn_mut(&mut self) -> &mut Connection {
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Run SQLite `PRAGMA integrity_check` and return the database health string (`"ok"` when clean).
+    pub fn check_integrity(&self) -> AceResult<String> {
+        self.conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
+    pub fn chunk_count(&self) -> AceResult<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(n as usize)
+    }
+
+    pub fn cached_embedding_count(&self) -> AceResult<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(n as usize)
+    }
+
+    /// Return the first repo-relative file path that defines a symbol with `symbol_name`.
+    pub fn find_symbol_file(&self, symbol_name: &str) -> AceResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT f.rel_path FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 LIMIT 1",
+                params![symbol_name],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
+    pub fn list_chunk_ids(&self, limit: usize) -> AceResult<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM chunks ORDER BY id LIMIT ?1")
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get::<_, i64>(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_distinct_chunk_symbol_names(&self, limit: usize) -> AceResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT symbol_name FROM chunks
+                  WHERE primary_symbol_id IS NOT NULL AND symbol_name <> ''
+                  LIMIT ?1",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Weighted inter-file coupling graph combining AST/SCIP edges and Git co-change pairs.
+    pub fn load_weighted_file_graph(&self) -> AceResult<Vec<(String, String, f64)>> {
+        let mut edges_vec: Vec<(String, String, f64)> = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare(
+                // PRD §7.3 edge weights: implements/extends 1.4, reexports 1.2, calls 1.0,
+                // imports 0.7, references 0.6, each scaled by the edge's confidence.
+                "SELECT sf.rel_path, df.rel_path,
+                        SUM(e.confidence * CASE e.edge_kind
+                              WHEN 'implements' THEN 1.4
+                              WHEN 'extends'    THEN 1.4
+                              WHEN 'reexports'  THEN 1.2
+                              WHEN 'calls'      THEN 1.0
+                              WHEN 'imports'    THEN 0.7
+                              WHEN 'references' THEN 0.6
+                              ELSE 0.6 END)
+                 FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 JOIN files df ON df.id = e.dst_file_id
+                 WHERE e.src_file_id != e.dst_file_id
+                 GROUP BY sf.rel_path, df.rel_path",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for r in rows {
+            edges_vec.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+
+        let mut co_stmt = self
+            .conn
+            .prepare("SELECT file_a, file_b, weight FROM git_cochange")
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let co_rows = co_stmt
+            .query_map([], |r| {
+                // PRD §7.3: normalised Git co-change weight enters with coefficient 0.35.
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)? * 0.35,
+                ))
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for r in co_rows {
+            edges_vec.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(edges_vec)
+    }
+
+    /// Snapshot of every edge for incremental-vs-cold equivalence verification.
+    pub fn dump_edge_snapshots(&self) -> AceResult<Vec<EdgeSnapshot>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT sf.rel_path, e.dst_name_hint, e.call_line,
+                        COALESCE(tf.rel_path, ''), COALESCE(ts.qualified_name, ''),
+                        e.confidence
+                 FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 LEFT JOIN files tf ON tf.id = e.dst_file_id
+                 LEFT JOIN symbols ts ON ts.id = e.dst_symbol_id",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    (r.get::<_, f64>(5)? * 1000.0).round() as i64,
+                ))
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Resolved `(src_path, call_line, dst_name_hint)` tuples for SCIP precision/recall evaluation.
+    pub fn dump_resolved_edge_keys(&self) -> AceResult<Vec<(String, u32, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT sf.rel_path, e.call_line, e.dst_name_hint
+                 FROM edges e JOIN files sf ON sf.id = e.src_file_id
+                 WHERE e.dst_symbol_id IS NOT NULL",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> AceResult<()> {
@@ -313,20 +516,58 @@ impl SqliteStore {
             .map_err(|e| AceError::Storage(e.to_string()))
     }
 
+    fn ensure_schema_version(&self) -> AceResult<()> {
+        match self.get_meta("schema_version")? {
+            None => self.set_meta("schema_version", &CURRENT_SCHEMA_VERSION.to_string()),
+            Some(raw) => {
+                let found = raw.trim().parse::<u32>().map_err(|_| {
+                    AceError::Storage(format!(
+                        "Invalid schema_version {:?} in meta_state; run `local-ace index --force` to rebuild.",
+                        raw
+                    ))
+                })?;
+                if found == CURRENT_SCHEMA_VERSION {
+                    Ok(())
+                } else if found > CURRENT_SCHEMA_VERSION {
+                    Err(AceError::Storage(format!(
+                        "Index schema_version {} is newer than supported version {}; upgrade local-ace or run `local-ace index --force`.",
+                        found, CURRENT_SCHEMA_VERSION
+                    )))
+                } else {
+                    Err(AceError::Storage(format!(
+                        "Index schema_version {} is older than required version {}; run `local-ace index --force` to rebuild.",
+                        found, CURRENT_SCHEMA_VERSION
+                    )))
+                }
+            }
+        }
+    }
+
     pub fn get_unembedded_chunks(&self, model_id: &str) -> AceResult<Vec<(Vec<u8>, String)>> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT c.content_only_hash, MIN(c.rel_path || '::' || c.symbol_name || '\n' || c.content)
+                "SELECT c.content_only_hash, c.rel_path, c.symbol_name, c.content
                  FROM chunks c
-                 LEFT JOIN embedding_cache ec
-                   ON ec.content_only_hash = c.content_only_hash AND ec.model_id = ?1
-                 WHERE ec.content_only_hash IS NULL
-                 GROUP BY c.content_only_hash",
+                 JOIN (
+                     SELECT MIN(c2.id) AS rep_id
+                     FROM chunks c2
+                     LEFT JOIN embedding_cache ec
+                       ON ec.content_only_hash = c2.content_only_hash AND ec.model_id = ?1
+                     WHERE ec.content_only_hash IS NULL
+                     GROUP BY c2.content_only_hash
+                 ) rep ON rep.rep_id = c.id
+                 ORDER BY c.id ASC",
             )
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![model_id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)))
+            .query_map(params![model_id], |r| {
+                let hash: Vec<u8> = r.get(0)?;
+                let rel_path: String = r.get(1)?;
+                let symbol_name: String = r.get(2)?;
+                let content: String = r.get(3)?;
+                Ok((hash, format_chunk_for_embedding(&rel_path, &symbol_name, &content)))
+            })
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -927,12 +1168,12 @@ impl SqliteStore {
         Ok(n as usize)
     }
 
-    /// Next queued chunks: `(chunk_id, content_only_hash, content)`.
+    /// Next queued chunks: `(chunk_id, content_only_hash, formatted_embedding_input)`.
     pub fn take_outbox_batch(&self, limit: usize) -> AceResult<Vec<(i64, Vec<u8>, String)>> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT c.id, c.content_only_hash, c.content
+                "SELECT c.id, c.content_only_hash, c.rel_path, c.symbol_name, c.content
                    FROM outbox_events o
                    JOIN chunks c ON c.id = o.chunk_id
                   ORDER BY o.seq ASC
@@ -941,7 +1182,12 @@ impl SqliteStore {
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![limit as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?))
+                let id: i64 = r.get(0)?;
+                let hash: Vec<u8> = r.get(1)?;
+                let rel_path: String = r.get(2)?;
+                let symbol_name: String = r.get(3)?;
+                let content: String = r.get(4)?;
+                Ok((id, hash, format_chunk_for_embedding(&rel_path, &symbol_name, &content)))
             })
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let mut out = Vec::new();
@@ -1431,6 +1677,64 @@ mod tests {
         assert_eq!(fetched.len(), ids.len(), "1200 ids exceed the 500-per-statement cap");
 
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_unembedded_and_outbox_emit_identical_embedding_text() {
+        let (store, dir) = temp_store("embed_text_parity");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/auth.rs', 'rust', 32, 1, X'01', 1);
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash,
+                                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 'src/auth.rs', 'verify_token', X'AA', X'BB', 1, 3, 0, 24, 18,
+                           'fn verify_token() {}', 'fn verify token');
+                 INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (10, 'upsert', 1);",
+            )
+            .unwrap();
+
+        let unembedded = store.get_unembedded_chunks("test-model").unwrap();
+        let outbox = store.take_outbox_batch(10).unwrap();
+        assert_eq!(unembedded.len(), 1);
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(unembedded[0].0, outbox[0].1);
+        assert_eq!(unembedded[0].1, outbox[0].2);
+        assert_eq!(
+            unembedded[0].1,
+            format_chunk_for_embedding("src/auth.rs", "verify_token", "fn verify_token() {}")
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_open_validates_and_initializes_schema_version() {
+        let (store, dir) = temp_store("schema_version_check");
+        let db_path = dir.join("index.db");
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
+
+        store.set_meta("schema_version", "1").unwrap();
+        drop(store);
+        let err_old = SqliteStore::open(&db_path).err().unwrap().to_string();
+        assert!(err_old.contains("older than required"), "got {err_old}");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta_state SET value = '99' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let err_new = SqliteStore::open(&db_path).err().unwrap().to_string();
+        assert!(err_new.contains("newer than supported"), "got {err_new}");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

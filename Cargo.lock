@@ -13,7 +13,6 @@ dependencies = [
  "clap",
  "dirs",
  "ignore",
- "rusqlite",
  "serde",
  "serde_json",
  "tokio",

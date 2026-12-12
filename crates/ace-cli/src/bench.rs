@@ -102,32 +102,7 @@ fn verify_step(
 }
 
 fn dump_edges(store: &SqliteStore) -> Result<BTreeSet<EdgeKey>> {
-    let mut set = BTreeSet::new();
-    // Compare the *resolved target*, not just the name hint. Comparing hints alone let the
-    // incremental and cold builds drift to different dst symbols without the bench noticing.
-    let mut stmt = store.conn().prepare(
-        "SELECT sf.rel_path, e.dst_name_hint, e.call_line,
-                COALESCE(tf.rel_path, ''), COALESCE(ts.qualified_name, ''),
-                e.confidence
-         FROM edges e
-         JOIN files sf ON sf.id = e.src_file_id
-         LEFT JOIN files tf ON tf.id = e.dst_file_id
-         LEFT JOIN symbols ts ON ts.id = e.dst_symbol_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, u32>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            (r.get::<_, f64>(5)? * 1000.0).round() as i64,
-        ))
-    })?;
-    for r in rows {
-        set.insert(r?);
-    }
-    Ok(set)
+    Ok(store.dump_edge_snapshots()?.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -244,23 +219,7 @@ fn read_truth(path: &Path) -> Result<BTreeSet<TruthEdge>> {
 }
 
 fn dump_resolved(store: &SqliteStore) -> Result<BTreeSet<TruthEdge>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT sf.rel_path, e.call_line, e.dst_name_hint
-         FROM edges e JOIN files sf ON sf.id = e.src_file_id
-         WHERE e.dst_symbol_id IS NOT NULL",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, u32>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut out = BTreeSet::new();
-    for r in rows {
-        out.insert(r?);
-    }
-    Ok(out)
+    Ok(store.dump_resolved_edge_keys()?.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -449,9 +408,7 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
         );
     }
     let store = SqliteStore::open(&db_path)?;
-    let chunks: i64 = store
-        .conn()
-        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+    let chunks = store.chunk_count()?;
     if chunks == 0 {
         anyhow::bail!("the index holds 0 chunks; run `local-ace index` first");
     }
@@ -611,9 +568,7 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
     let hit5_rate = hit5 as f64 / scored as f64;
     let en_rate = ratio(per_lang_hit[0], per_lang[0]);
     let zh_rate = ratio(per_lang_hit[1], per_lang[1]);
-    let cached_embeddings: i64 = store
-        .conn()
-        .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))?;
+    let cached_embeddings = store.cached_embedding_count()?;
 
     if cached_embeddings == 0 {
         // Without vectors the only cross-lingual bridge is the glossary, which translates
@@ -675,12 +630,7 @@ fn dcg_at(hits: &[SearchHit], expected: &str, k: usize) -> f64 {
 }
 
 fn symbol_file(store: &SqliteStore, symbol: &str) -> Result<Option<String>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT f.rel_path FROM symbols s JOIN files f ON f.id = s.file_id
-         WHERE s.name = ?1 LIMIT 1",
-    )?;
-    let mut rows = stmt.query_map([symbol], |r| r.get::<_, String>(0))?;
-    Ok(rows.next().and_then(|r| r.ok()))
+    Ok(store.find_symbol_file(symbol)?)
 }
 
 /// Memoises file text so the verbatim-match checks do not re-read the corpus per query.
@@ -726,18 +676,11 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
     }
     let store = SqliteStore::open_readonly(&db_path)?;
     let rounds = rounds.max(1);
-    let total_chunks: i64 =
-        store.conn().query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))?;
+    let total_chunks = store.chunk_count()?;
     println!("index: {} ({} chunks, {} rounds)", db_path.display(), total_chunks, rounds);
 
     // ---- 1. Row fetch: one statement per id vs one per batch -------------------------
-    let ids: Vec<i64> = {
-        let mut stmt = store
-            .conn()
-            .prepare("SELECT id FROM chunks ORDER BY id LIMIT 40")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        rows.flatten().collect()
-    };
+    let ids: Vec<i64> = store.list_chunk_ids(40)?;
     anyhow::ensure!(!ids.is_empty(), "index has no chunks to fetch");
 
     // Warm the page cache so the first iteration does not pay for reading the database.
@@ -784,15 +727,7 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
     );
 
     // ---- 2. Fast path: does an exact symbol query skip the embedding call? ------------
-    let symbol_names: Vec<String> = {
-        let mut stmt = store.conn().prepare(
-            "SELECT DISTINCT symbol_name FROM chunks
-              WHERE primary_symbol_id IS NOT NULL AND symbol_name <> ''
-              LIMIT 2000",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.flatten().collect()
-    };
+    let symbol_names: Vec<String> = store.list_distinct_chunk_symbol_names(2000)?;
     let looks_like_identifier = |s: &str| {
         s.chars().count() >= 3
             && s.chars()

@@ -10,7 +10,7 @@ use ace_engine::embed::client::EmbeddingClient;
 use ace_engine::git::scanner::scan_git_history;
 use ace_engine::graph::scip_import::import_scip;
 use ace_engine::storage::ann_tier_b::VectorIndex;
-use ace_engine::storage::sqlite::SqliteStore;
+use ace_engine::storage::sqlite::{SqliteStore, CURRENT_SCHEMA_VERSION};
 use ace_engine::sync::reconcile::reconcile_workspace;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -191,7 +191,7 @@ fn main() -> Result<()> {
                 }
             }
             let mut store = SqliteStore::open(&db_path)?;
-            store.set_meta("schema_version", "2")?;
+            store.set_meta("schema_version", &CURRENT_SCHEMA_VERSION.to_string())?;
             store.set_meta("workspace_root", &ws.to_string_lossy())?;
             // Lets a concurrently running `serve` answer ERR_INDEX_BUILDING instead of
             // returning half-built results. Cleared below on both success and failure.
@@ -300,9 +300,7 @@ fn main() -> Result<()> {
             // indexed, and it needed write permission on a file it only ever reads.
             let inspected = if db_path.exists() {
                 let store = SqliteStore::open_readonly(&db_path)?;
-                let integrity: String = store
-                    .conn()
-                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+                let integrity = store.check_integrity()?;
                 Some((
                     integrity,
                     store.stats(&ws.to_string_lossy(), &cfg.embedding.provider, 0)?,

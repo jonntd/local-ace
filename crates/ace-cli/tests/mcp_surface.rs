@@ -246,27 +246,22 @@ fn test_index_building_flag_blocks_search_until_cleared() {
 
     // Simulate a concurrent `local-ace index` by writing the flag it sets at startup.
     let db = dir.join(".local-ace").join("index.db");
-    let conn = rusqlite::Connection::open(&db).unwrap();
+    let store = ace_engine::storage::sqlite::SqliteStore::open(&db).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    conn.execute(
-        "INSERT OR REPLACE INTO meta_state(key, value) VALUES ('index_building', ?1)",
-        [now.to_string()],
-    )
-    .unwrap();
-    drop(conn);
+    store.set_meta("index_building", &now.to_string()).unwrap();
+    drop(store);
 
     let (text, is_error) = s.call("ace_codebase_search", json!({ "query": "alpha" }));
     assert!(is_error, "got {text}");
     assert!(text.contains("ERR_INDEX_BUILDING"), "got {text}");
 
     // Clearing the flag must restore normal behaviour.
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute("DELETE FROM meta_state WHERE key = 'index_building'", [])
-        .unwrap();
-    drop(conn);
+    let store = ace_engine::storage::sqlite::SqliteStore::open(&db).unwrap();
+    store.clear_meta("index_building").unwrap();
+    drop(store);
 
     let (text, is_error) = s.call("ace_codebase_search", json!({ "query": "alpha" }));
     assert!(!is_error, "search must recover once the build finishes: {text}");

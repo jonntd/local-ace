@@ -489,46 +489,8 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                 }
 
                 let (text, is_error) = if let Some(sess) = session.as_mut() {
-                    let cur_rev = sess.dirty.revision();
-                    if cur_rev != sess.synced_revision {
-                        sess.synced_revision = cur_rev;
-                        sess.related_graph_cache = None;
-                        if let Some(client) = sess.embed_client.as_ref() {
-                            if let Err(e) = drain_outbox(&mut sess.write_store, client, &sess.cfg, &rt, usize::MAX) {
-                                eprintln!("[ERR_OUTBOX] watcher outbox drain failed: {:#}", e);
-                            }
-                            if let Ok(mem_store) = sess.read_store.load_vector_store(&sess.cfg.embedding.model) {
-                                if mem_store.is_empty() {
-                                    sess.vec_index = None;
-                                } else {
-                                    let was_b = matches!(sess.vec_index, Some(VectorIndex::TierB(_)));
-                                    sess.vec_index = Some(VectorIndex::build_with_hysteresis(
-                                        mem_store,
-                                        was_b,
-                                        &sess.cfg.storage_tier,
-                                        &sess.tier_b_path,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    dispatch_tool(
-                        name,
-                        &args,
-                        &sess.workspace_root,
-                        &sess.read_store,
-                        &mut sess.write_store,
-                        &sess.cfg,
-                        &sess.dirty,
-                        &rt,
-                        sess.embed_client.as_ref(),
-                        &mut sess.vec_index,
-                        &mut sess.related_graph_cache,
-                        &mut sess.search_cache,
-                        sess.synced_revision,
-                        &sess.tier_b_path,
-                        sess.startup_error.as_deref(),
-                    )
+                    sess.sync_if_revision_changed(&rt);
+                    sess.dispatch_tool(name, &args, &rt)
                 } else {
                     (
                         root_error
@@ -603,24 +565,49 @@ fn drain_outbox(
     Ok(total)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_tool(
-    name: &str,
-    args: &Value,
-    workspace_root: &std::path::Path,
-    store: &SqliteStore,
-    write_store: &mut SqliteStore,
-    cfg: &AceConfig,
-    dirty: &DirtyTracker,
-    rt: &tokio::runtime::Runtime,
-    embed_client: Option<&Arc<EmbeddingClient>>,
-    vec_index: &mut Option<VectorIndex>,
-    related_graph_cache: &mut Option<RelatedGraphCache>,
-    search_cache: &mut SearchCache,
-    synced_revision: u64,
-    tier_b_path: &std::path::Path,
-    startup_error: Option<&str>,
-) -> (String, bool) {
+impl WorkspaceSession {
+    /// Refresh derived in-memory structures (related graph cache, outbox vectors, vector index)
+    /// when the background watcher has committed a newer index revision. Returns `true` if a
+    /// refresh actually ran.
+    fn sync_if_revision_changed(&mut self, rt: &tokio::runtime::Runtime) -> bool {
+        let cur_rev = self.dirty.revision();
+        if cur_rev == self.synced_revision {
+            return false;
+        }
+        self.synced_revision = cur_rev;
+        self.refresh_derived_state(rt);
+        true
+    }
+
+    fn refresh_derived_state(&mut self, rt: &tokio::runtime::Runtime) {
+        self.related_graph_cache = None;
+        if let Some(client) = self.embed_client.as_ref() {
+            if let Err(e) = drain_outbox(&mut self.write_store, client, &self.cfg, rt, usize::MAX) {
+                eprintln!("[ERR_OUTBOX] outbox drain failed: {:#}", e);
+            }
+            if let Ok(mem_store) = self.read_store.load_vector_store(&self.cfg.embedding.model) {
+                if mem_store.is_empty() {
+                    self.vec_index = None;
+                } else {
+                    let was_b = matches!(self.vec_index, Some(VectorIndex::TierB(_)));
+                    self.vec_index = Some(VectorIndex::build_with_hysteresis(
+                        mem_store,
+                        was_b,
+                        &self.cfg.storage_tier,
+                        &self.tier_b_path,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn dispatch_tool(&mut self, name: &str, args: &Value, rt: &tokio::runtime::Runtime) -> (String, bool) {
+        let workspace_root = &self.workspace_root;
+        let store = &self.read_store;
+        let cfg = &self.cfg;
+        let dirty = &self.dirty;
+        let embed_client = self.embed_client.as_ref();
+        let startup_error = self.startup_error.as_deref();
     // Startup reconciliation failed and there is nothing indexed: the search-family tools
     // would return empty results that read as "no matches". Report the real cause instead.
     // `ace_workspace_status` stays available -- it is the tool used to diagnose this.
@@ -725,14 +712,14 @@ fn dispatch_tool(
             );
             let cacheable = dirty.is_empty();
             if cacheable {
-                if let Some(hit) = search_cache.get(synced_revision, &cache_key) {
+                if let Some(hit) = self.search_cache.get(self.synced_revision, &cache_key) {
                     return (hit, false);
                 }
             }
 
             match search_codebase_with_embedder(
                 store,
-                vec_index.as_ref(),
+                self.vec_index.as_ref(),
                 query,
                 mode,
                 path_prefix,
@@ -781,7 +768,7 @@ fn dispatch_tool(
                         formatted = format!("{}{}", mode_note, formatted);
                     }
                     if cacheable && banner.is_none() {
-                        search_cache.insert(synced_revision, cache_key, formatted.clone());
+                        self.search_cache.insert(self.synced_revision, cache_key, formatted.clone());
                     }
                     (formatted, false)
                 }
@@ -997,51 +984,15 @@ fn dispatch_tool(
             let include_repo_map = args.get("include_repo_map").and_then(|v| v.as_bool()).unwrap_or(true);
             let include_history = args.get("include_history").and_then(|v| v.as_bool()).unwrap_or(false);
 
-            let edges_slice: &[(String, String, f64)] = match related_graph_cache {
-                Some(cache) if cache.revision == synced_revision => &cache.edges,
+            let edges_slice: &[(String, String, f64)] = match &self.related_graph_cache {
+                Some(cache) if cache.revision == self.synced_revision => &cache.edges,
                 _ => {
-                    let mut edges_vec: Vec<(String, String, f64)> = Vec::new();
-                    if let Ok(mut stmt) = store.conn().prepare(
-                        // PRD §7.3 edge weights: implements/extends 1.4, reexports 1.2, calls 1.0,
-                        // imports 0.7, references 0.6, each scaled by the edge's confidence.
-                        "SELECT sf.rel_path, df.rel_path,
-                                SUM(e.confidence * CASE e.edge_kind
-                                      WHEN 'implements' THEN 1.4
-                                      WHEN 'extends'    THEN 1.4
-                                      WHEN 'reexports'  THEN 1.2
-                                      WHEN 'calls'      THEN 1.0
-                                      WHEN 'imports'    THEN 0.7
-                                      WHEN 'references' THEN 0.6
-                                      ELSE 0.6 END)
-                         FROM edges e
-                         JOIN files sf ON sf.id = e.src_file_id
-                         JOIN files df ON df.id = e.dst_file_id
-                         WHERE e.src_file_id != e.dst_file_id
-                         GROUP BY sf.rel_path, df.rel_path",
-                    ) {
-                        if let Ok(rows) = stmt.query_map([], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
-                        }) {
-                            for r in rows.flatten() {
-                                edges_vec.push(r);
-                            }
-                        }
-                    }
-                    if let Ok(mut stmt) = store.conn().prepare("SELECT file_a, file_b, weight FROM git_cochange") {
-                        if let Ok(rows) = stmt.query_map([], |r| {
-                            // PRD §7.3: normalised Git co-change weight enters with coefficient 0.35.
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)? * 0.35))
-                        }) {
-                            for r in rows.flatten() {
-                                edges_vec.push(r);
-                            }
-                        }
-                    }
-                    *related_graph_cache = Some(RelatedGraphCache {
-                        revision: synced_revision,
+                    let edges_vec = store.load_weighted_file_graph().unwrap_or_default();
+                    self.related_graph_cache = Some(RelatedGraphCache {
+                        revision: self.synced_revision,
                         edges: edges_vec,
                     });
-                    &related_graph_cache.as_ref().unwrap().edges
+                    &self.related_graph_cache.as_ref().unwrap().edges
                 }
             };
             let ranked = personalized_pagerank(edges_slice, &paths, limit);
@@ -1089,43 +1040,29 @@ fn dispatch_tool(
         "ace_workspace_status" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
             if action == "sync_now" {
-                // Bumping the revision on a real change is what tells every revision-keyed
-                // cache to drop its entries -- the search reply cache and the related-files
-                // graph both key on it. The watcher thread already does this; an explicit
-                // `sync_now` used to reconcile without saying so, leaving callers with
-                // answers computed from the pre-sync index.
-                match reconcile_workspace(write_store, workspace_root, cfg) {
+                // Bumping the revision invalidates every revision-keyed cache (SearchCache,
+                // RelatedGraphCache). Updating `self.synced_revision` immediately afterwards
+                // ensures we do not trigger a redundant second outbox drain + vector rebuild
+                // on the very next tool call.
+                match reconcile_workspace(&mut self.write_store, &self.workspace_root, &self.cfg) {
                     Ok(report) => {
                         if report.added_or_updated > 0 || report.deleted > 0 {
-                            dirty.bump_revision();
+                            self.dirty.bump_revision();
+                            self.synced_revision = self.dirty.revision();
                         }
                     }
                     Err(e) => return (e.to_string(), true),
                 }
-                *related_graph_cache = None;
-                if let Some(client) = embed_client {
-                    if let Err(e) = drain_outbox(write_store, client, cfg, rt, usize::MAX) {
-                        eprintln!("[ERR_OUTBOX] outbox drain failed: {:#}", e);
-                    }
-                    if let Ok(mem_store) = store.load_vector_store(&cfg.embedding.model) {
-                        if mem_store.is_empty() {
-                            *vec_index = None;
-                        } else {
-                            let was_b = matches!(vec_index, Some(VectorIndex::TierB(_)));
-                            *vec_index = Some(VectorIndex::build_with_hysteresis(
-                                mem_store,
-                                was_b,
-                                &cfg.storage_tier,
-                                tier_b_path,
-                            ));
-                        }
-                    }
-                }
+                self.refresh_derived_state(rt);
             }
-            match store.stats(&workspace_root.to_string_lossy(), &cfg.embedding.provider, dirty.len()) {
+            match self.read_store.stats(
+                &self.workspace_root.to_string_lossy(),
+                &self.cfg.embedding.provider,
+                self.dirty.len(),
+            ) {
                 Ok(st) => {
                     let mut v = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
-                    if let (Some(err), Some(obj)) = (startup_error, v.as_object_mut()) {
+                    if let (Some(err), Some(obj)) = (self.startup_error.as_deref(), v.as_object_mut()) {
                         obj.insert("startup_error".to_string(), json!(err));
                     }
                     (serde_json::to_string_pretty(&v).unwrap_or_default(), false)
@@ -1134,6 +1071,7 @@ fn dispatch_tool(
             }
         }
         _ => (format!("[ERR_UNKNOWN_TOOL] Unknown tool: {}", name), true),
+    }
     }
 }
 
@@ -1686,5 +1624,63 @@ mod tests {
         cache.insert(1, "a".into(), "A".into());
         assert_eq!(cache.len(), 0, "capacity 0 must not retain anything");
         assert_eq!(cache.get(1, "a"), None, "a disabled cache must always miss");
+    }
+
+    #[test]
+    fn test_sync_now_advances_synced_revision_without_triggering_redundant_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_mcp_sync_rev_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), r#"[package]
+name = "probe"
+"#).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}
+").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+        let initial_rev = sess.synced_revision;
+
+        let (_, err) = sess.dispatch_tool(
+            "ace_codebase_search",
+            &json!({ "query": "alpha", "mode": "lexical" }),
+            &rt,
+        );
+        assert!(!err);
+        assert_eq!(sess.search_cache.len(), 1);
+
+        std::fs::write(dir.join("src/b.rs"), "pub fn beta_added() {}
+").unwrap();
+        let (_, err) = sess.dispatch_tool(
+            "ace_workspace_status",
+            &json!({ "action": "sync_now" }),
+            &rt,
+        );
+        assert!(!err);
+        assert_eq!(sess.synced_revision, sess.dirty.revision());
+        assert!(sess.synced_revision > initial_rev);
+
+        // Next call must NOT see a stale revision mismatch and redundantly rebuild.
+        assert!(!sess.sync_if_revision_changed(&rt));
+
+        let (text, err) = sess.dispatch_tool(
+            "ace_codebase_search",
+            &json!({ "query": "beta_added", "mode": "lexical" }),
+            &rt,
+        );
+        assert!(!err);
+        assert!(text.contains("beta_added"), "got {text}");
+
+        drop(sess);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
