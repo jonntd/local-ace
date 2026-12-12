@@ -912,7 +912,7 @@ impl WorkspaceSession {
 
             if direction == "callers" || direction == "both" {
                 match collect_callers(store, symbol, file_hint, depth) {
-                    Ok(edges) => {
+                    Ok((edges, truncated)) => {
                         // Separate real references from call sites that merely use the same
                         // name but whose target could not be resolved. Mixing them made
                         // `is_empty` look like it had 49 callers when only one was known to
@@ -925,6 +925,15 @@ impl WorkspaceSession {
                             out.push_str(&format!(
                                 ", {} unresolved name matches",
                                 unresolved.len()
+                            ));
+                        }
+                        if truncated {
+                            // The query stops at `NEIGHBOUR_QUERY_LIMIT` rows. Presenting that
+                            // as a complete list is how a widely used symbol looked like it had
+                            // exactly 50 callers.
+                            out.push_str(&format!(
+                                ", truncated at {} per symbol",
+                                ace_engine::storage::sqlite::NEIGHBOUR_QUERY_LIMIT
                             ));
                         }
                         out.push('\n');
@@ -1388,20 +1397,41 @@ fn collect_callers(
     symbol: &str,
     file_hint: Option<&str>,
     depth: usize,
-) -> Result<Vec<(usize, ace_core::model::EdgeRecord)>> {
+) -> Result<(Vec<(usize, ace_core::model::EdgeRecord)>, bool)> {
     let mut out: Vec<(usize, ace_core::model::EdgeRecord)> = Vec::new();
-    let mut seen: HashSet<(String, u32)> = HashSet::new();
+    // Keyed on the callee too, not just the call site: two different calls written on one line
+    // (`a(); b();`) share a `call_line`, and the old key silently dropped the second one.
+    let mut seen: HashSet<(String, u32, Option<String>, String, String, String)> = HashSet::new();
+    let mut truncated = false;
     let mut frontier: Vec<(String, Option<String>)> = vec![(symbol.to_string(), file_hint.map(str::to_string))];
 
     for level in 1..=depth {
         let mut next: Vec<(String, Option<String>)> = Vec::new();
         for (name, hint) in frontier {
-            for edge in store.find_callers(&name, hint.as_deref())? {
-                if !seen.insert((edge.src_file_path.clone(), edge.call_line)) {
+            let callers = store.find_callers(&name, hint.as_deref())?;
+            if callers.len() >= ace_engine::storage::sqlite::NEIGHBOUR_QUERY_LIMIT {
+                truncated = true;
+            }
+            for edge in callers {
+                let key = (
+                    edge.src_file_path.clone(),
+                    edge.call_line,
+                    edge.dst_file_path.clone(),
+                    edge.dst_symbol_name.clone(),
+                    edge.edge_kind.clone(),
+                    edge.source.clone(),
+                );
+                if !seen.insert(key) {
                     continue;
                 }
-                if let Some(caller) = edge.src_symbol_name.clone() {
-                    next.push((caller, Some(edge.src_file_path.clone())));
+                // Only a resolved caller is evidence that *its* callers are relevant. An
+                // unresolved name match is a guess, and pushing it onto the frontier turned
+                // one guessed call site into a whole two-hop subtree of unrelated symbols
+                // presented at the same confidence as a real chain.
+                if edge.confidence > 0.0 {
+                    if let Some(caller) = edge.src_symbol_name.clone() {
+                        next.push((caller, Some(edge.src_file_path.clone())));
+                    }
                 }
                 out.push((level, edge));
             }
@@ -1411,7 +1441,7 @@ fn collect_callers(
         }
         frontier = next;
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 pub fn static_tool_schemas() -> Value {

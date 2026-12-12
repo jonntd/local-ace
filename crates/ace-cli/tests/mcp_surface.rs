@@ -623,3 +623,38 @@ fn test_string_symbol_ids_produce_an_explained_error() {
     assert!(text.starts_with("[ERR_"), "got {text:?}");
 }
 
+/// A depth-2 walk must only continue through callers whose edge actually resolved. The old
+/// loop pushed every level-1 caller onto the frontier, including sites that merely *named*
+/// the target without resolving to it -- so an unrelated symbol's real callers showed up as
+/// depth-2 callers of the original symbol, at full confidence.
+#[test]
+fn test_unresolved_name_matches_do_not_extend_the_two_hop_walk() {
+    let dir = workspace("hop");
+    // `leaf` is private, so the globally-unique-public-name level cannot bind it from another
+    // file; `mid` still reaches it through the same-file level. That asymmetry is what leaves
+    // `other`'s call site unresolved while a real caller exists.
+    std::fs::write(dir.join("src/a.rs"), "fn leaf() {}\n\npub fn mid() {\n    leaf();\n}\n")
+        .unwrap();
+    // `other` mentions `leaf` through an unknown receiver, so the edge cannot resolve.
+    std::fs::write(
+        dir.join("src/c.rs"),
+        "pub fn other() {\n    unknown_receiver.leaf();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/b.rs"), "pub fn top() {\n    other();\n}\n").unwrap();
+    index(&dir);
+    let mut s = Server::start(&dir);
+
+    let (text, is_error) = s.call(
+        "ace_find_references",
+        json!({ "symbol": "leaf", "direction": "callers", "depth": 2 }),
+    );
+    assert!(!is_error, "got {text}");
+
+    assert!(text.contains("mid"), "the real caller must still be reported: {text}");
+    assert!(
+        !text.contains("(depth 2)"),
+        "nothing should be reachable two hops from an unresolved name match: {text}"
+    );
+}
+

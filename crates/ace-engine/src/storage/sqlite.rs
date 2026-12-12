@@ -254,6 +254,13 @@ fn path_prefix_filters(prefix: &str) -> (String, String) {
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
+/// Row cap for one `find_callers` / `find_callees` query.
+///
+/// Exposed so the caller can say "there may be more" instead of presenting a silently
+/// truncated list as complete. A widely used symbol hits this constantly -- `new`, `len`,
+/// `fmt` -- and the reply used to stop at 50 with nothing to indicate it had.
+pub const NEIGHBOUR_QUERY_LIMIT: usize = 50;
+
 /// One row of [`SqliteStore::dump_edge_snapshots`], the comparable form used by the
 /// incremental-vs-cold equivalence check:
 /// `(src_path, dst_name_hint, call_line, dst_file_path, dst_symbol, confidence_milli)`.
@@ -1260,7 +1267,7 @@ impl SqliteStore {
     pub fn find_callers(&self, symbol_name: &str, file_hint: Option<&str>) -> AceResult<Vec<EdgeRecord>> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT sf.rel_path, ss.name, df.rel_path, e.dst_name_hint,
                         e.edge_kind, e.call_line, e.confidence, e.source
                  FROM edges e
@@ -1271,8 +1278,9 @@ impl SqliteStore {
                  WHERE (e.dst_name_hint = ?1 OR ds.name = ?1 OR ds.qualified_name = ?1)
                    AND (?2 IS NULL OR df.rel_path = ?2)
                  ORDER BY e.confidence DESC, sf.rel_path ASC
-                 LIMIT 50",
-            )
+                 LIMIT {}",
+                NEIGHBOUR_QUERY_LIMIT
+            ))
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![symbol_name, file_hint], |row| {
@@ -1299,7 +1307,7 @@ impl SqliteStore {
     pub fn find_callees(&self, symbol_name: &str, file_hint: Option<&str>) -> AceResult<Vec<EdgeRecord>> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT sf.rel_path, ss.name, df.rel_path, e.dst_name_hint,
                         e.edge_kind, e.call_line, e.confidence, e.source
                  FROM edges e
@@ -1309,8 +1317,9 @@ impl SqliteStore {
                  WHERE (ss.name = ?1 OR ss.qualified_name = ?1)
                    AND (?2 IS NULL OR sf.rel_path = ?2)
                  ORDER BY e.confidence DESC, e.call_line ASC
-                 LIMIT 50",
-            )
+                 LIMIT {}",
+                NEIGHBOUR_QUERY_LIMIT
+            ))
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![symbol_name, file_hint], |row| {
