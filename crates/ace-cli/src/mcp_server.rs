@@ -698,7 +698,7 @@ impl WorkspaceSession {
             // Same reasoning as the outline path below: `..` is never a repo-relative prefix,
             // and a LIKE filter on `rel_path` would answer "0 hits" as if the search had run.
             if let Some(prefix) = path_prefix {
-                if prefix.contains("..") {
+                if ace_core::config::has_parent_dir_component(prefix) {
                     return (format!("[ERR_PATH_TRAVERSAL] {}", prefix), true);
                 }
             }
@@ -799,6 +799,22 @@ impl WorkspaceSession {
                 // One statement for the whole batch instead of one per id: a caller asking
                 // for twenty symbol bodies paid twenty round trips before this.
                 let requested: Vec<i64> = ids.iter().filter_map(|v| v.as_i64()).collect();
+                // `symbol_ids: ["12"]` -- an array of strings -- is a common caller mistake.
+                // It used to reach the loop with `requested` empty, resolve nothing, and
+                // return `("", true)`: `isError` set with an empty body, so the caller was
+                // told something failed and not what. An empty array behaved the same way
+                // except that `isError` came back false.
+                if requested.is_empty() {
+                    return (
+                        format!(
+                            "[ERR_SYMBOL_IDS] symbol_ids must be a non-empty array of integers; \
+                             got {} entr{}. Use the `[id:N]` value printed by ace_codebase_search.",
+                            ids.len(),
+                            if ids.len() == 1 { "y" } else { "ies" }
+                        ),
+                        true,
+                    );
+                }
                 let symbols = match store.get_symbols_by_ids(&requested) {
                     Ok(m) => m,
                     Err(e) => return (e.to_string(), true),
@@ -837,7 +853,7 @@ impl WorkspaceSession {
                 // The outline path is only a key into `files.rel_path`, so nothing is read off
                 // disk -- but a path containing `..` is never a legitimate repo-relative path,
                 // and answering "0 symbols" hides a malformed request instead of reporting it.
-                if path.contains("..") {
+                if ace_core::config::has_parent_dir_component(path) {
                     return (format!("[ERR_PATH_TRAVERSAL] {}", path), true);
                 }
                 let max_depth = args

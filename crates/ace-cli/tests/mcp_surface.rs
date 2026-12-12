@@ -601,3 +601,25 @@ fn test_cached_reply_is_dropped_when_the_file_changes() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `symbol_ids: ["12"]` -- strings instead of integers -- resolved nothing and returned
+/// `("", true)`: `isError` set with an empty body. The convention is that a failed reply
+/// starts with `[ERR_...]`, and an empty string tells the caller nothing at all.
+#[test]
+fn test_string_symbol_ids_produce_an_explained_error() {
+    let dir = workspace("string_ids");
+    index(&dir);
+    let mut s = Server::start(&dir);
+
+    let (text, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": ["12"] }));
+    assert!(is_error, "a malformed symbol_ids must be reported as an error");
+    assert!(
+        text.starts_with("[ERR_"),
+        "the reply must start with an error code, got {text:?}"
+    );
+
+    let (text, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": [] }));
+    assert!(is_error, "an empty symbol_ids must be reported as an error");
+    assert!(text.starts_with("[ERR_"), "got {text:?}");
+}
+

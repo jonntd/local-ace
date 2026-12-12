@@ -177,7 +177,9 @@ pub fn format_full(
             let trimmed = fit_first_block(&heading, &b.content, block_budget.saturating_sub(used));
             *count += 1;
             used += estimate_tokens(&trimmed);
-            packed_chunks += 1;
+            // `b.members`, not 1: the block may have been merged from several chunks, and the
+            // header's "packed: N blocks / M chunks" line under-reported every merge.
+            packed_chunks += b.members;
             packed_blocks.push(trimmed);
             continue;
         }
@@ -490,4 +492,26 @@ mod tests {
         let out = format_peek(&hits, "hybrid", 10, true, None);
         assert!(out.contains("[1]"), "got: {}", out);
     }
+    /// The trimmed-first-block branch counted the block as one chunk while the normal branch
+    /// counted `b.members`, so any reply whose first block was cut under-reported how many
+    /// chunks it was actually showing.
+    #[test]
+    fn test_a_trimmed_first_block_still_counts_all_of_its_members() {
+        let hits = vec![
+            hit(1, 1, 2, &"x".repeat(400), 0.9),
+            hit(1, 2, 3, &"y".repeat(400), 0.8),
+        ];
+        let merged = merge_blocks(&hits, MERGE_GAP_LINES);
+        assert_eq!(merged.len(), 1, "the fixture must merge into one block");
+        assert_eq!(merged[0].members, 2);
+
+        // 200 tokens leaves 80 for blocks after the 120-token reserve, which is less than this
+        // block costs -- so it takes the `fit_first_block` path.
+        let text = format_full(&hits, "hybrid", 200, 4, false, None);
+        assert!(
+            text.contains("1 blocks / 2 chunks"),
+            "a trimmed block must still report both members: {text}"
+        );
+    }
+
 }

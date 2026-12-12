@@ -22,8 +22,30 @@ struct ToolInput {
 const MIN_BLOCKABLE_PATTERN_CHARS: usize = 3;
 
 /// A path counts as "broad" when the caller did not narrow the search at all.
+///
+/// The relative spellings alone were not enough: a client that sends the workspace root as an
+/// absolute path (`/Users/me/repo`) got an unblocked broad Grep, which is the one thing this
+/// hook exists to prevent. The hook's working directory is the client's, so comparing the
+/// canonicalised argument against it recognises the same request written differently.
 fn is_workspace_wide(target_path: &str) -> bool {
-    matches!(target_path, "" | "." | "./" | ".\\")
+    is_workspace_wide_against(target_path, std::env::current_dir().ok().as_deref())
+}
+
+/// The cwd is a parameter so the absolute-path branch can be tested without changing the
+/// process working directory, which is global state shared by every test in the binary.
+fn is_workspace_wide_against(target_path: &str, cwd: Option<&Path>) -> bool {
+    if matches!(target_path, "" | "." | "./" | ".\\") {
+        return true;
+    }
+    let p = Path::new(target_path);
+    if !p.is_absolute() {
+        return false;
+    }
+    let Some(cwd) = cwd else { return false };
+    let (Ok(arg), Ok(cwd)) = (p.canonicalize(), cwd.canonicalize()) else {
+        return false;
+    };
+    arg == cwd
 }
 
 fn block_reason(pattern: &str) -> String {
@@ -136,4 +158,25 @@ mod tests {
         assert_eq!(evaluate_pre_grep(r#"{}"#).0, 0);
         assert_eq!(evaluate_pre_grep(r#"{"tool_input":{}}"#).0, 0);
     }
+    /// The relative spellings were the only ones recognised, so a client sending the workspace
+    /// root as an absolute path got an unblocked broad Grep -- the one case this hook exists
+    /// to stop.
+    #[test]
+    fn test_an_absolute_path_to_the_workspace_root_is_also_broad() {
+        let dir = std::env::temp_dir().join(format!("ace_hook_abs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let abs = dir.to_string_lossy().to_string();
+
+        assert!(is_workspace_wide_against(&abs, Some(&dir)));
+        assert!(is_workspace_wide_against(&format!("{}/.", abs), Some(&dir)));
+
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        assert!(
+            !is_workspace_wide_against(&format!("{}/src", abs), Some(&dir)),
+            "a subdirectory is a narrowed search and must not be blocked"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -296,8 +296,18 @@ fn cache_root() -> PathBuf {
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+/// `true` when `rel_path` climbs out of its root via a `..` component.
+///
+/// A substring test -- `rel_path.contains("..")` -- also rejects legitimate names such as
+/// `a..b.rs` or `src/v1..v2/`, which are ordinary file names, and it misses nothing that a
+/// component test catches. Both separators are split on because callers pass Windows-style
+/// paths too.
+pub fn has_parent_dir_component(rel_path: &str) -> bool {
+    rel_path.split(['/', '\\']).any(|part| part == "..")
+}
+
 pub fn safe_resolve_path(workspace_root: &Path, rel_path: &str) -> AceResult<PathBuf> {
-    if rel_path.contains("..") {
+    if has_parent_dir_component(rel_path) {
         return Err(AceError::PathTraversal(rel_path.to_string()));
     }
     let candidate = workspace_root.join(rel_path);
@@ -341,7 +351,77 @@ pub fn load_config(workspace_root: &Path) -> AceConfig {
     for warning in apply_env_overrides(&mut cfg) {
         eprintln!("{}", warning);
     }
+    for warning in validate_numeric_settings(&mut cfg) {
+        eprintln!("{}", warning);
+    }
     cfg
+}
+
+/// Reject numbers that parse but cannot be used, resetting them to the built-in default.
+///
+/// This runs after every layer, because `NaN` and `inf` get in through two different doors:
+/// `"NaN".parse::<f64>()` succeeds, and TOML itself accepts `rrf_k = nan`. `clamp` does not
+/// help -- `f64::NAN.clamp(0.0, 1.0)` is still `NaN` -- so a single
+/// `LOCAL_ACE_RETRIEVAL_MAX_SEMANTIC_WEIGHT=NaN` turned every fusion weight, and therefore
+/// every score, into `NaN`, and the caller received an empty result set with no error. A
+/// negative `rrf_k` is worse than useless: `weights.lex / (rrf_k + rank + 1)` divides by zero
+/// at the rank that cancels it out.
+///
+/// Resetting rather than failing matches how `apply_env_overrides` already treats an
+/// unparseable value: warn, keep something usable, carry on.
+fn validate_numeric_settings(cfg: &mut AceConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let defaults = AceConfig::default();
+
+    require_finite(
+        &mut warnings,
+        "retrieval.rrf_k",
+        &mut cfg.retrieval.rrf_k,
+        defaults.retrieval.rrf_k,
+        |v| v > 0.0,
+        "must be a finite number greater than 0",
+    );
+    require_finite(
+        &mut warnings,
+        "retrieval.max_semantic_weight",
+        &mut cfg.retrieval.max_semantic_weight,
+        defaults.retrieval.max_semantic_weight,
+        |v| (0.0..=1.0).contains(&v),
+        "must be between 0.0 and 1.0",
+    );
+    require_finite(
+        &mut warnings,
+        "git.cochange_half_life_days",
+        &mut cfg.git.cochange_half_life_days,
+        defaults.git.cochange_half_life_days,
+        |v| v > 0.0,
+        "must be a finite number greater than 0",
+    );
+
+    let ratio = &mut cfg.embedding.sliding_window_overlap_ratio;
+    if !ratio.is_finite() || !(0.0..=1.0).contains(ratio) {
+        warnings.push(format!(
+            "ignoring embedding.sliding_window_overlap_ratio={}: must be between 0.0 and 1.0",
+            ratio
+        ));
+        *ratio = defaults.embedding.sliding_window_overlap_ratio;
+    }
+
+    warnings
+}
+
+fn require_finite(
+    warnings: &mut Vec<String>,
+    name: &str,
+    value: &mut f64,
+    default: f64,
+    acceptable: impl Fn(f64) -> bool,
+    rule: &str,
+) {
+    if !value.is_finite() || !acceptable(*value) {
+        warnings.push(format!("ignoring {}={}: {}", name, *value, rule));
+        *value = default;
+    }
 }
 
 fn merge_toml_value(base: &mut toml::Value, overlay: toml::Value) {
@@ -621,6 +701,61 @@ mod tests {
         out
     }
 
+    /// `NaN` and `inf` parse cleanly as `f64`, and `clamp` does not remove them:
+    /// `f64::NAN.clamp(0.0, 1.0)` is `NaN`. One bad env var therefore turned every fusion
+    /// weight and every score into `NaN`. A negative `rrf_k` divides by zero at the rank that
+    /// cancels it out.
+    #[test]
+    fn test_non_finite_and_out_of_range_numbers_are_rejected() {
+        with_env(
+            &[
+                ("LOCAL_ACE_RETRIEVAL_RRF_K", "NaN"),
+                ("LOCAL_ACE_RETRIEVAL_MAX_SEMANTIC_WEIGHT", "inf"),
+                ("LOCAL_ACE_GIT_COCHANGE_HALF_LIFE_DAYS", "-3"),
+                ("LOCAL_ACE_EMBEDDING_SLIDING_WINDOW_OVERLAP_RATIO", "1.5"),
+            ],
+            || {
+                let dir = temp_dir("nonfinite");
+                let cfg = load_config(&dir);
+                let d = AceConfig::default();
+                assert_eq!(cfg.retrieval.rrf_k, d.retrieval.rrf_k, "NaN rrf_k must fall back");
+                assert_eq!(
+                    cfg.retrieval.max_semantic_weight, d.retrieval.max_semantic_weight,
+                    "inf weight ceiling must fall back"
+                );
+                assert_eq!(
+                    cfg.git.cochange_half_life_days, d.git.cochange_half_life_days,
+                    "a negative half life must fall back"
+                );
+                assert_eq!(
+                    cfg.embedding.sliding_window_overlap_ratio,
+                    d.embedding.sliding_window_overlap_ratio,
+                    "an overlap ratio above 1.0 must fall back"
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
+    }
+
+    /// The same guard has to cover values that arrive from a TOML file, not just the
+    /// environment: TOML accepts `nan` and `inf` literals directly.
+    #[test]
+    fn test_non_finite_toml_value_is_rejected() {
+        let dir = temp_dir("nonfinite_toml");
+        std::fs::create_dir_all(dir.join(".local-ace")).unwrap();
+        std::fs::write(
+            dir.join(".local-ace").join("config.toml"),
+            "[retrieval]\nrrf_k = nan\nmax_semantic_weight = 2.5\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(&dir);
+        let d = AceConfig::default();
+        assert_eq!(cfg.retrieval.rrf_k, d.retrieval.rrf_k);
+        assert_eq!(cfg.retrieval.max_semantic_weight, d.retrieval.max_semantic_weight);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ace_cfg_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -862,4 +997,16 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// `contains("..")` also rejected `a..b.rs` and `src/v1..v2/`, which are ordinary names.
+    #[test]
+    fn test_parent_dir_detection_only_looks_at_components() {
+        assert!(has_parent_dir_component(".."));
+        assert!(has_parent_dir_component("../etc/passwd"));
+        assert!(has_parent_dir_component("src/../../x"));
+        assert!(has_parent_dir_component("src\\..\\x"));
+        assert!(!has_parent_dir_component("a..b.rs"));
+        assert!(!has_parent_dir_component("src/v1..v2/mod.rs"));
+        assert!(!has_parent_dir_component("src/main.rs"));
+    }
+
 }

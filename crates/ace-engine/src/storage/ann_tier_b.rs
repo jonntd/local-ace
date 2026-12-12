@@ -8,6 +8,9 @@ use std::path::Path;
 
 const ANN_MAGIC: &[u8; 8] = b"ACEANNB2";
 
+/// Distinguishes concurrent temporary files written by the same process.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[inline]
 fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -149,20 +152,30 @@ impl TierBPartitionedIndex {
     }
 
     /// True when this index was built from exactly the vectors in `store`.
-    pub fn matches_store(&self, store: &MemoryVectorStore) -> bool {
-        self.dim == store.dim() && self.len() == store.len() && self.fingerprint == store_fingerprint(store)
+    /// `true` when the persisted index was built from exactly these vectors *and* the same
+    /// partition count. `centroids.len()` is the `k` read back from the file, so omitting it
+    /// meant changing `storage_tier.tier_b_partitions` had no effect: the old file kept
+    /// matching and was reused forever.
+    pub fn matches_store(&self, store: &MemoryVectorStore, partitions: usize) -> bool {
+        self.centroids.len() == partitions
+            && self.dim == store.dim()
+            && self.len() == store.len()
+            && self.fingerprint == store_fingerprint(store)
     }
 
     pub fn save_to_disk(&self, path: &Path) -> AceResult<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // PID alone collides when two threads of the same process save at once, which turns a
+        // cache write into a truncated file read by whichever thread loads it next.
         let tmp_name = format!(
-            "{}.tmp.{}",
+            "{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("ann_tier_b.bin"),
-            std::process::id()
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let tmp_path = path.with_file_name(tmp_name);
         {
@@ -185,6 +198,13 @@ impl TierBPartitionedIndex {
                 }
             }
             f.flush()?;
+        }
+        // `rename` refuses to replace an existing file on Windows. The error was swallowed at
+        // the call site, so the old index stayed in place, the `.tmp.<pid>` file leaked, and
+        // every launch rebuilt k-means for nothing.
+        #[cfg(windows)]
+        if path.exists() {
+            std::fs::remove_file(path)?;
         }
         std::fs::rename(&tmp_path, path)?;
         Ok(())
@@ -354,12 +374,20 @@ impl VectorIndex {
             // Without this check the file was written on every start but never read, so the
             // k-means build ran again on every launch.
             if let Ok(loaded) = TierBPartitionedIndex::load_from_disk(tier_b_path, cfg.tier_b_probe) {
-                if loaded.matches_store(&store) {
+                if loaded.matches_store(&store, cfg.tier_b_partitions) {
                     return VectorIndex::TierB(loaded);
                 }
             }
             let idx = TierBPartitionedIndex::build_from_store(&store, cfg.tier_b_partitions, cfg.tier_b_probe);
-            let _ = idx.save_to_disk(tier_b_path);
+            // Not `let _ =`: a failed save used to be invisible, so the index was rebuilt on
+            // every start with nothing in the log to say why.
+            if let Err(e) = idx.save_to_disk(tier_b_path) {
+                tracing::warn!(
+                    "could not persist the Tier B index to {}: {:#}; it will be rebuilt next start",
+                    tier_b_path.display(),
+                    e
+                );
+            }
             VectorIndex::TierB(idx)
         } else {
             if tier_b_path.exists() {
@@ -389,6 +417,29 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_file);
     }
 
+    /// `matches_store` compared dim, len and fingerprint but not the partition count, so
+    /// changing `storage_tier.tier_b_partitions` had no effect: the file built with the old
+    /// `k` kept matching and was reused forever.
+    #[test]
+    fn test_persisted_index_is_not_reused_after_the_partition_count_changes() {
+        let mut store = MemoryVectorStore::new(4);
+        store.upsert_f32(1, &[1.0, 0.0, 0.0, 0.0]);
+        store.upsert_f32(2, &[0.0, 1.0, 0.0, 0.0]);
+        store.upsert_f32(3, &[0.0, 0.0, 1.0, 0.0]);
+        let idx = TierBPartitionedIndex::build_from_store(&store, 2, 2);
+        let tmp_file =
+            std::env::temp_dir().join(format!("test_ann_parts_{}.bin", std::process::id()));
+        idx.save_to_disk(&tmp_file).unwrap();
+        let loaded = TierBPartitionedIndex::load_from_disk(&tmp_file, 2).unwrap();
+
+        assert!(loaded.matches_store(&store, 2), "same k must reuse");
+        assert!(
+            !loaded.matches_store(&store, 4),
+            "a different configured partition count must force a rebuild"
+        );
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
     #[test]
     fn test_persisted_index_is_reused_only_for_matching_vectors() {
         let mut store = MemoryVectorStore::new(4);
@@ -401,14 +452,17 @@ mod tests {
 
         let loaded = TierBPartitionedIndex::load_from_disk(&tmp_file, 2).unwrap();
         assert_eq!(loaded.len(), 3);
-        assert!(loaded.matches_store(&store), "same vectors must reuse the index");
+        assert!(
+            loaded.matches_store(&store, 2),
+            "same vectors must reuse the index"
+        );
 
         // Changing a vector must invalidate the persisted index.
         let mut changed = MemoryVectorStore::new(4);
         changed.upsert_f32(1, &[1.0, 0.0, 0.0, 0.0]);
         changed.upsert_f32(2, &[0.0, 1.0, 0.0, 0.0]);
         changed.upsert_f32(3, &[0.0, 0.0, 0.0, 1.0]);
-        assert!(!loaded.matches_store(&changed));
+        assert!(!loaded.matches_store(&changed, 2));
 
         // So must adding one.
         let mut grown = MemoryVectorStore::new(4);
@@ -416,7 +470,7 @@ mod tests {
         grown.upsert_f32(2, &[0.0, 1.0, 0.0, 0.0]);
         grown.upsert_f32(3, &[0.0, 0.0, 1.0, 0.0]);
         grown.upsert_f32(4, &[0.5, 0.5, 0.0, 0.0]);
-        assert!(!loaded.matches_store(&grown));
+        assert!(!loaded.matches_store(&grown, 2));
 
         let _ = std::fs::remove_file(&tmp_file);
     }
