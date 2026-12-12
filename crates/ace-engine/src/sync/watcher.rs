@@ -123,7 +123,11 @@ pub fn spawn_background_watcher(
                     for ev in events {
                         if let Ok(rel) = ev.path.strip_prefix(&workspace_root) {
                             let s = rel.to_string_lossy().replace('\\', "/");
-                            if !s.starts_with(".local-ace/") && !s.starts_with(".git/") && !s.starts_with("target/") {
+                            // Component match, not a `.local-ace/` prefix test: an event on the
+                            // directory itself carries no trailing slash, so writing the WAL
+                            // (which bumps `.local-ace`'s mtime) used to look like a source
+                            // change and re-trigger this branch.
+                            if !s.is_empty() && !crate::sync::reconcile::is_ignored_rel_path(&s) {
                                 dirty.mark_dirty(s);
                                 touched = true;
                             }
@@ -131,14 +135,33 @@ pub fn spawn_background_watcher(
                     }
                     if touched {
                         let cutoff = Instant::now();
-                        if let Ok(mut store) = SqliteStore::open(&db_path) {
-                            if let Ok(rep) = reconcile_workspace(&mut store, &workspace_root, &cfg) {
-                                if rep.added_or_updated > 0 || rep.deleted > 0 {
-                                    dirty.bump_revision();
+                        // A failed reconcile must not clear the dirty set. Clearing it drops the
+                        // stale banner, lets the search cache memoise answers computed from the
+                        // pre-failure index, and -- because the paths were already marked clean
+                        // -- never retries the change. A contended write (SQLITE_BUSY while
+                        // `local-ace index` holds the lock) is exactly the transient case worth
+                        // retrying, so the failure is logged and the paths stay dirty.
+                        let committed = match SqliteStore::open(&db_path) {
+                            Ok(mut store) => match reconcile_workspace(&mut store, &workspace_root, &cfg) {
+                                Ok(rep) => {
+                                    if rep.added_or_updated > 0 || rep.deleted > 0 {
+                                        dirty.bump_revision();
+                                    }
+                                    true
                                 }
+                                Err(e) => {
+                                    eprintln!("[ERR_RECONCILE] watcher reconcile failed: {:#}", e);
+                                    false
+                                }
+                            },
+                            Err(e) => {
+                                eprintln!("[ERR_RECONCILE] watcher could not open the index: {:#}", e);
+                                false
                             }
+                        };
+                        if committed {
+                            dirty.clear_all_older_than(cutoff);
                         }
-                        dirty.clear_all_older_than(cutoff);
                     }
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}

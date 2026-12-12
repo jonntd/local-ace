@@ -294,10 +294,12 @@ impl SqliteStore {
              PRAGMA cache_size = -16000;",
         )
         .map_err(|e| AceError::Storage(e.to_string()))?;
-        Ok(Self {
+        let store = Self {
             conn,
             stats_cache: std::cell::RefCell::new(None),
-        })
+        };
+        store.check_schema_version()?;
+        Ok(store)
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -516,31 +518,44 @@ impl SqliteStore {
             .map_err(|e| AceError::Storage(e.to_string()))
     }
 
-    fn ensure_schema_version(&self) -> AceResult<()> {
-        match self.get_meta("schema_version")? {
-            None => self.set_meta("schema_version", &CURRENT_SCHEMA_VERSION.to_string()),
-            Some(raw) => {
-                let found = raw.trim().parse::<u32>().map_err(|_| {
-                    AceError::Storage(format!(
-                        "Invalid schema_version {:?} in meta_state; run `local-ace index --force` to rebuild.",
-                        raw
-                    ))
-                })?;
-                if found == CURRENT_SCHEMA_VERSION {
-                    Ok(())
-                } else if found > CURRENT_SCHEMA_VERSION {
-                    Err(AceError::Storage(format!(
-                        "Index schema_version {} is newer than supported version {}; upgrade local-ace or run `local-ace index --force`.",
-                        found, CURRENT_SCHEMA_VERSION
-                    )))
-                } else {
-                    Err(AceError::Storage(format!(
-                        "Index schema_version {} is older than required version {}; run `local-ace index --force` to rebuild.",
-                        found, CURRENT_SCHEMA_VERSION
-                    )))
-                }
-            }
+    /// Read-only half of [`Self::ensure_schema_version`]: reports a missing or mismatched
+    /// schema instead of stamping one. `open_readonly` has to use this -- a reader cannot
+    /// write, and reading a database from another schema generation produces answers that look
+    /// fine while being wrong (`compute_stats` swallows the missing-column error with
+    /// `unwrap_or(0)` and prints an all-zero report that reads as healthy).
+    fn check_schema_version(&self) -> AceResult<()> {
+        let raw = self.get_meta("schema_version")?.ok_or_else(|| {
+            AceError::Storage(format!(
+                "Index has no schema_version (this build expects {}); run `local-ace index --force` to rebuild.",
+                CURRENT_SCHEMA_VERSION
+            ))
+        })?;
+        let found = raw.trim().parse::<u32>().map_err(|_| {
+            AceError::Storage(format!(
+                "Invalid schema_version {:?} in meta_state; run `local-ace index --force` to rebuild.",
+                raw
+            ))
+        })?;
+        if found == CURRENT_SCHEMA_VERSION {
+            Ok(())
+        } else if found > CURRENT_SCHEMA_VERSION {
+            Err(AceError::Storage(format!(
+                "Index schema_version {} is newer than supported version {}; upgrade local-ace or run `local-ace index --force`.",
+                found, CURRENT_SCHEMA_VERSION
+            )))
+        } else {
+            Err(AceError::Storage(format!(
+                "Index schema_version {} is older than required version {}; run `local-ace index --force` to rebuild.",
+                found, CURRENT_SCHEMA_VERSION
+            )))
         }
+    }
+
+    fn ensure_schema_version(&self) -> AceResult<()> {
+        if self.get_meta("schema_version")?.is_none() {
+            return self.set_meta("schema_version", &CURRENT_SCHEMA_VERSION.to_string());
+        }
+        self.check_schema_version()
     }
 
     pub fn get_unembedded_chunks(&self, model_id: &str) -> AceResult<Vec<(Vec<u8>, String)>> {
@@ -1359,13 +1374,40 @@ impl SqliteStore {
     /// without touching `files`). Counting `edges` is a covering scan of one integer column,
     /// which is why it is affordable here but not a substitute for the cached answer.
     fn stats_fingerprint(&self) -> AceResult<String> {
+        // Every table `compute_stats` counts has to appear here. It used to cover only `files`
+        // and `edges`, so draining the outbox -- which fills `embedding_cache` and empties
+        // `outbox_events` -- or scanning git history left the fingerprint untouched and
+        // `ace_workspace_status` kept reporting the pre-drain numbers until something happened
+        // to add a file.
+        //
+        // `chunks` is in here for a second reason: `MAX(files.indexed_at)` has one-second
+        // resolution, so an in-place edit that keeps the file and edge counts the same could
+        // land in the same second and go unnoticed. Any rewritten file deletes and reinserts
+        // its chunks, which raises `MAX(chunks.id)`.
+        //
+        // `PRAGMA data_version` catches commits from a *different* connection, which is how the
+        // watcher thread writes while a tool call reads.
+        //
+        // Cost is not a concern: measured on a 25 796-chunk index this is 0.045 ms against
+        // 0.042 ms for the old two-table version, versus 0.085 ms for a single `COUNT(*)` in
+        // `compute_stats`.
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
         self.conn
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM files) || ':' ||
                         (SELECT COALESCE(MAX(indexed_at), 0) FROM files) || ':' ||
                         (SELECT COUNT(*) FROM edges) || ':' ||
-                        (SELECT COALESCE(MAX(id), 0) FROM edges)",
-                [],
+                        (SELECT COALESCE(MAX(id), 0) FROM edges) || ':' ||
+                        (SELECT COUNT(*) FROM chunks) || ':' ||
+                        (SELECT COALESCE(MAX(id), 0) FROM chunks) || ':' ||
+                        (SELECT COUNT(*) FROM embedding_cache) || ':' ||
+                        (SELECT COUNT(*) FROM outbox_events) || ':' ||
+                        (SELECT COUNT(*) FROM git_decisions) || ':' ||
+                        ?1",
+                params![data_version],
                 |r| r.get::<_, String>(0),
             )
             .map_err(|e| AceError::Storage(e.to_string()))
@@ -1463,6 +1505,55 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = SqliteStore::open(&dir.join("index.db")).unwrap();
         (store, dir)
+    }
+
+    /// `open_readonly` skipped the version check entirely, so `doctor` -- which opens read-only
+    /// -- would report a healthy all-zero status for a database it could not actually read,
+    /// because `compute_stats` swallows missing-column errors with `unwrap_or(0)`.
+    #[test]
+    fn test_readonly_open_refuses_a_database_from_another_schema_generation() {
+        let (store, dir) = temp_store("readonly_schema");
+        let path = dir.join("index.db");
+        store.set_meta("schema_version", "1").unwrap();
+        drop(store);
+
+        let Err(err) = SqliteStore::open_readonly(&path) else {
+            panic!("a v1 index must not open silently under a v2 build");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("older than required"), "got {msg}");
+        assert!(msg.contains("index --force"), "the error must name the fix: {msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The memo was keyed on `files` and `edges` alone, so a write that only touched
+    /// `embedding_cache` -- which is exactly what draining the outbox does -- left
+    /// `ace_workspace_status` reporting the previous count indefinitely.
+    #[test]
+    fn test_stats_notice_a_cache_write_that_touches_no_file_or_edge() {
+        let (mut store, dir) = temp_store("stats_fingerprint");
+
+        let before = store.stats("/ws", "local", 0).unwrap();
+        assert_eq!(before.cached_embeddings, 0);
+        assert_eq!(before.outbox_pending, 0);
+
+        store
+            .insert_embeddings_batch("m", &[(vec![1u8, 2, 3], vec![0.5, 0.5])])
+            .unwrap();
+
+        let after = store.stats("/ws", "local", 0).unwrap();
+        assert_eq!(
+            after.cached_embeddings, 1,
+            "a write to embedding_cache must invalidate the memo"
+        );
+        assert_eq!(
+            after.total_files, before.total_files,
+            "this write genuinely does not change the file count"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 

@@ -131,35 +131,10 @@ pub fn reconcile_workspace(
             continue;
         }
         let path = entry.path();
-        if path.components().any(|c| {
-            matches!(
-                c.as_os_str().to_str(),
-                Some(
-                    ".git"
-                        | ".local-ace"
-                        | "target"
-                        | "node_modules"
-                        | "vendor"
-                        | "dist"
-                        | "build"
-                        | "__pycache__"
-                        | ".workbuddy-ai"
-                        | ".claude"
-                        | ".cursor"
-                        | ".codex"
-                        | ".venv"
-                        | "venv"
-                        | ".idea"
-                        | ".vscode"
-                        | ".next"
-                        | ".nuxt"
-                        | ".cache"
-                        | ".pytest_cache"
-                        | ".mypy_cache"
-                        | ".gradle"
-                )
-            )
-        }) {
+        if path
+            .components()
+            .any(|c| c.as_os_str().to_str().map(is_ignored_dir_component).unwrap_or(false))
+        {
             continue;
         }
         let rel = match path.strip_prefix(workspace_root) {
@@ -357,6 +332,46 @@ fn build_edge_scope(
     )
     .map_err(|e| AceError::Storage(e.to_string()))?;
     Ok(())
+}
+
+/// Directories whose contents never enter the index.
+///
+/// Shared with the watcher on purpose. The watcher used to test `!s.starts_with(".local-ace/")`,
+/// which an event on the *directory itself* passes (`s == ".local-ace"`, no trailing slash) --
+/// so writing the WAL, which updates that directory's mtime, looked like a source change and
+/// kicked off another reconcile. Matching path components instead makes the directory and its
+/// contents obey one rule.
+pub fn is_ignored_dir_component(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".local-ace"
+            | "target"
+            | "node_modules"
+            | "vendor"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".workbuddy-ai"
+            | ".claude"
+            | ".cursor"
+            | ".codex"
+            | ".venv"
+            | "venv"
+            | ".idea"
+            | ".vscode"
+            | ".next"
+            | ".nuxt"
+            | ".cache"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".gradle"
+    )
+}
+
+/// `true` when any component of a repo-relative path names an ignored directory.
+pub fn is_ignored_rel_path(rel: &str) -> bool {
+    rel.split('/').any(is_ignored_dir_component)
 }
 
 /// PRD 5.1 level 2: artefacts that must not enter the index at all, not even as a
@@ -806,6 +821,28 @@ mod tests {
         ));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         dir
+    }
+
+    /// The watcher used to decide with `!s.starts_with(".local-ace/")`. An event on the
+    /// directory itself is reported as `.local-ace`, with no trailing slash, so it matched and
+    /// started a reconcile -- which writes the WAL, which bumps that directory's mtime, which
+    /// produces the same event again.
+    #[test]
+    fn test_an_event_on_an_ignored_directory_itself_is_ignored() {
+        for rel in [
+            ".local-ace",
+            ".local-ace/index.db-wal",
+            ".git",
+            ".git/index",
+            "target",
+            "node_modules/pkg/index.js",
+            "crates/x/target/debug/out",
+        ] {
+            assert!(is_ignored_rel_path(rel), "{rel} must not trigger a reconcile");
+        }
+        for rel in ["src/main.rs", "crates/local-ace/src/lib.rs", "README.md"] {
+            assert!(!is_ignored_rel_path(rel), "{rel} is a real source change");
+        }
     }
 
     fn store_for(dir: &Path) -> SqliteStore {

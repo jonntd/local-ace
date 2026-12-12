@@ -33,7 +33,25 @@ struct SearchCache {
     /// `0` disables the cache, which is how `bench` measures a genuinely cold query.
     capacity: usize,
     tick: u64,
-    entries: HashMap<String, (String, u64)>,
+    entries: HashMap<SearchKey, (String, u64)>,
+}
+
+/// Identity of a formatted search reply.
+///
+/// A struct rather than a joined string, because the joined form was ambiguous: with
+/// `format!("{}|{}|{}|{}|{}", query, mode, prefix, detail, max_tokens)`, the call
+/// `query="a", mode="b|hybrid", prefix=Some("c")` and the call `query="a|b", mode="hybrid",
+/// prefix=Some("c")` both rendered as `a|b|hybrid|c|peek|600`. The second caller therefore
+/// received the first one's reply, `@note: unknown mode "b|hybrid"` banner and all. Queries and
+/// regexes contain `|` as a matter of course, so this was reachable without any contrivance.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct SearchKey {
+    query: String,
+    /// The mode the caller *asked for*, before normalisation -- see the call site.
+    mode: String,
+    path_prefix: Option<String>,
+    detail: String,
+    max_tokens: usize,
 }
 
 impl SearchCache {
@@ -46,7 +64,7 @@ impl SearchCache {
         }
     }
 
-    fn get(&mut self, revision: u64, key: &str) -> Option<String> {
+    fn get(&mut self, revision: u64, key: &SearchKey) -> Option<String> {
         if self.capacity == 0 {
             return None;
         }
@@ -61,7 +79,7 @@ impl SearchCache {
         Some(entry.0.clone())
     }
 
-    fn insert(&mut self, revision: u64, key: String, text: String) {
+    fn insert(&mut self, revision: u64, key: SearchKey, text: String) {
         if self.capacity == 0 {
             return;
         }
@@ -702,14 +720,13 @@ impl WorkspaceSession {
             // back to hybrid and the reply carries a `@note:` saying so; keying on the
             // normalised value would file that note under `hybrid` and replay it for callers
             // who asked for hybrid outright.
-            let cache_key = format!(
-                "{}|{}|{}|{}|{}",
-                query,
-                requested_mode,
-                path_prefix.unwrap_or(""),
-                detail,
-                max_tokens
-            );
+            let cache_key = SearchKey {
+                query: query.to_string(),
+                mode: requested_mode.to_string(),
+                path_prefix: path_prefix.map(|p| p.to_string()),
+                detail: detail.to_string(),
+                max_tokens,
+            };
             let cacheable = dirty.is_empty();
             if cacheable {
                 if let Some(hit) = self.search_cache.get(self.synced_revision, &cache_key) {
@@ -1581,39 +1598,80 @@ mod tests {
         assert!(read_next_utf8_line(&mut cursor, &mut buf).unwrap().is_none());
     }
 
+    /// A minimal key for tests that only care about which slot an entry lands in.
+    fn key(query: &str) -> SearchKey {
+        SearchKey {
+            query: query.into(),
+            mode: "hybrid".into(),
+            path_prefix: None,
+            detail: "peek".into(),
+            max_tokens: 600,
+        }
+    }
+
     #[test]
     fn test_search_cache_serves_a_repeat_and_refreshes_recency() {
         let mut cache = SearchCache::new(2);
-        cache.insert(1, "a".into(), "A".into());
-        cache.insert(1, "b".into(), "B".into());
-        assert_eq!(cache.get(1, "a").as_deref(), Some("A"));
+        cache.insert(1, key("a"), "A".into());
+        cache.insert(1, key("b"), "B".into());
+        assert_eq!(cache.get(1, &key("a")).as_deref(), Some("A"));
 
         // "a" was just read, so "b" is now the least recently used entry.
-        cache.insert(1, "c".into(), "C".into());
-        assert_eq!(cache.get(1, "a").as_deref(), Some("A"), "a must survive");
-        assert_eq!(cache.get(1, "b"), None, "b was evicted as least recently used");
-        assert_eq!(cache.get(1, "c").as_deref(), Some("C"));
+        cache.insert(1, key("c"), "C".into());
+        assert_eq!(cache.get(1, &key("a")).as_deref(), Some("A"), "a must survive");
+        assert_eq!(cache.get(1, &key("b")), None, "b was evicted as least recently used");
+        assert_eq!(cache.get(1, &key("c")).as_deref(), Some("C"));
+    }
+
+    /// The key used to be `format!("{}|{}|…")`, so a `|` inside any field shifted the field
+    /// boundary: `query="a", mode="b|hybrid"` and `query="a|b", mode="hybrid"` rendered the
+    /// same string and replayed each other's replies.
+    #[test]
+    fn test_search_cache_key_does_not_alias_across_a_separator_in_a_field() {
+        let mut cache = SearchCache::new(8);
+        let first = SearchKey {
+            query: "a".into(),
+            mode: "b|hybrid".into(),
+            path_prefix: Some("c".into()),
+            detail: "peek".into(),
+            max_tokens: 600,
+        };
+        let second = SearchKey {
+            query: "a|b".into(),
+            mode: "hybrid".into(),
+            path_prefix: Some("c".into()),
+            detail: "peek".into(),
+            max_tokens: 600,
+        };
+        assert_ne!(first, second, "these are different requests");
+
+        cache.insert(1, first, "reply-to-the-first".into());
+        assert_eq!(
+            cache.get(1, &second),
+            None,
+            "the second query must not inherit the first one's reply"
+        );
     }
 
     #[test]
     fn test_search_cache_drops_everything_when_the_index_moves() {
         let mut cache = SearchCache::new(8);
-        cache.insert(1, "q".into(), "old".into());
-        assert_eq!(cache.get(1, "q").as_deref(), Some("old"));
+        cache.insert(1, key("q"), "old".into());
+        assert_eq!(cache.get(1, &key("q")).as_deref(), Some("old"));
 
         // A reconcile bumped the revision: the old answer describes a stale index.
-        assert_eq!(cache.get(2, "q"), None);
+        assert_eq!(cache.get(2, &key("q")), None);
         assert_eq!(cache.len(), 0, "stale entries must be released, not just ignored");
 
-        cache.insert(2, "q".into(), "new".into());
-        assert_eq!(cache.get(2, "q").as_deref(), Some("new"));
+        cache.insert(2, key("q"), "new".into());
+        assert_eq!(cache.get(2, &key("q")).as_deref(), Some("new"));
     }
 
     #[test]
     fn test_search_cache_overwrites_in_place_without_growing() {
         let mut cache = SearchCache::new(4);
         for _ in 0..5 {
-            cache.insert(7, "same".into(), "v".into());
+            cache.insert(7, key("same"), "v".into());
         }
         assert_eq!(cache.len(), 1, "re-inserting a key must not consume a slot");
     }
@@ -1621,9 +1679,9 @@ mod tests {
     #[test]
     fn test_search_cache_capacity_zero_means_off() {
         let mut cache = SearchCache::new(0);
-        cache.insert(1, "a".into(), "A".into());
+        cache.insert(1, key("a"), "A".into());
         assert_eq!(cache.len(), 0, "capacity 0 must not retain anything");
-        assert_eq!(cache.get(1, "a"), None, "a disabled cache must always miss");
+        assert_eq!(cache.get(1, &key("a")), None, "a disabled cache must always miss");
     }
 
     #[test]
