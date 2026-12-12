@@ -738,10 +738,13 @@ fn dispatch_tool(
                 path_prefix,
                 cfg.retrieval.rrf_k,
                 cfg.retrieval.default_top_k,
-                SearchOptions::from_flags(
-                    cfg.retrieval.enable_rerank,
-                    cfg.retrieval.enable_query_decomposition,
-                ),
+                SearchOptions {
+                    max_semantic_weight: cfg.retrieval.max_semantic_weight,
+                    ..SearchOptions::from_flags(
+                        cfg.retrieval.enable_rerank,
+                        cfg.retrieval.enable_query_decomposition,
+                    )
+                },
                 |q| {
                     // The LRU now lives inside the client, so the bench and every other
                     // query-side caller share the same cache instead of each keeping a

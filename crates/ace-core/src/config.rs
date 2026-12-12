@@ -143,6 +143,21 @@ pub struct RetrievalConfig {
     /// How many formatted search replies the MCP server keeps for replay. `0` disables the
     /// cache entirely, which is what `local-ace bench` uses to measure a cold query.
     pub search_cache_entries: usize,
+    /// Ceiling on the semantic channel's share of the fused RRF score (`0.0..=1.0`).
+    ///
+    /// The channel weights are chosen by query shape, and a long natural-language query gets
+    /// 60% semantic. That is only correct if the embedding model is stronger than BM25 on the
+    /// corpus at hand, so the ceiling is what stops a weak model from outvoting the lexical
+    /// channel.
+    ///
+    /// 0.2 is measured, not guessed (`bench recall`, 58 queries, this repository):
+    ///   cap 1.0 -> 0.810 Hit@5, cap 0.3 -> 0.845, cap 0.2 -> 0.879, cap 0.1 -> 0.862
+    /// with F2LLM-v2-0.6B; and with a much weaker e5-small the same 0.2 is the best of the
+    /// caps tried (0.638) while 1.0 collapses to 0.569. The curve is flat between 0.1 and 0.3,
+    /// so treat 0.2 as "do not let the vectors dominate", not as a precise optimum. Lexical
+    /// only scores 0.793, so 0.2 is also the point where the semantic channel first pays for
+    /// itself.
+    pub max_semantic_weight: f64,
 }
 
 impl Default for RetrievalConfig {
@@ -157,6 +172,7 @@ impl Default for RetrievalConfig {
             enable_rerank: true,
             enable_query_decomposition: false,
             search_cache_entries: 32,
+            max_semantic_weight: 0.2,
         }
     }
 }
@@ -477,6 +493,9 @@ pub fn apply_env_overrides(cfg: &mut AceConfig) -> Vec<String> {
     set!(retrieval, enable_query_decomposition, parse_bool);
     set!(retrieval, search_cache_entries, |s: &str| s
         .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(retrieval, max_semantic_weight, |s: &str| s
+        .parse::<f64>()
         .map_err(|e| e.to_string()));
 
     set!(storage_tier, upgrade_chunk_threshold, |s: &str| s

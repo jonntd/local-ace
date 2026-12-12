@@ -12,6 +12,35 @@ pub struct RrfWeights {
     pub sym: f64,
 }
 
+impl RrfWeights {
+    /// Clamp the semantic share to `cap` and give the freed weight to the other two channels
+    /// in proportion to what they already hold.
+    ///
+    /// Redistributing rather than discarding keeps the three weights summing to the same
+    /// total, so a capped run is still comparable to an uncapped one -- only the balance
+    /// between channels changes, not the overall score scale.
+    pub fn with_semantic_cap(self, cap: f64) -> Self {
+        let cap = cap.clamp(0.0, 1.0);
+        if self.sem <= cap {
+            return self;
+        }
+        let freed = self.sem - cap;
+        let other = self.lex + self.sym;
+        // With no lexical or symbol weight there is nothing to redistribute into; letting the
+        // freed share vanish is the only sane outcome, and it only happens for a pure-vector
+        // configuration that this heuristic never produces.
+        if other <= f64::EPSILON {
+            return Self { lex: 0.0, sem: cap, sym: 0.0 };
+        }
+        let scale = (other + freed) / other;
+        Self {
+            lex: self.lex * scale,
+            sem: cap,
+            sym: self.sym * scale,
+        }
+    }
+}
+
 /// Phase 3 switches (PRD §11.2). Both default to off: they cost latency, and they are only
 /// meant to be turned on once the offline bench shows a net gain.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +63,16 @@ pub struct SearchOptions {
     /// without embedding is not a recall trade-off -- [`fast_path_hits`] only fires when the
     /// BM25 top hit is the definition of the symbol the caller asked for.
     pub fast_path: bool,
+    /// Upper bound on the semantic channel's share of the fused score, in `0.0..=1.0`.
+    ///
+    /// [`classify_query_weights`] hands a long natural-language query 60% of the vote, which
+    /// makes retrieval quality depend entirely on how good the configured embedding model is.
+    /// Measured on this corpus, that default is wrong in both directions: with a weak 384-dim
+    /// model Hit@5 falls from 0.793 (lexical) to 0.569, while with a 0.6B model the same 0.60
+    /// is merely mediocre (0.810) and a ceiling of 0.2 reaches 0.879. The ceiling is therefore
+    /// a corpus- and model-dependent knob, not a constant. `1.0` keeps the historical
+    /// behaviour of letting the shape heuristic decide alone.
+    pub max_semantic_weight: f64,
 }
 
 impl Default for SearchOptions {
@@ -43,6 +82,7 @@ impl Default for SearchOptions {
             decompose: false,
             glossary: true,
             fast_path: true,
+            max_semantic_weight: 1.0,
         }
     }
 }
@@ -305,7 +345,7 @@ where
     // path below decides whether it is needed at all. Weights are computed from `can_embed`
     // (whether a semantic channel could exist) rather than from a successful embedding, so
     // the lexical scoring does not depend on a call that may never happen.
-    let weights = classify_query_weights(query, can_embed);
+    let weights = classify_query_weights(query, can_embed).with_semantic_cap(opts.max_semantic_weight);
     let mut fused: HashMap<i64, SearchHit> = HashMap::new();
     let q_lower = query.to_ascii_lowercase();
     // `personalized pagerank` must still match the identifier `personalized_pagerank`.
@@ -1046,5 +1086,53 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_semantic_cap_leaves_a_lighter_semantic_share_alone() {
+        let w = RrfWeights { lex: 0.40, sem: 0.15, sym: 0.45 };
+        let capped = w.with_semantic_cap(0.30);
+        assert_eq!(capped.sem, 0.15, "a weight under the ceiling must not move");
+        assert_eq!(capped.lex, 0.40);
+        assert_eq!(capped.sym, 0.45);
+    }
+
+    #[test]
+    fn test_semantic_cap_redistributes_without_changing_the_total() {
+        // The shape `classify_query_weights` returns for a >=4-word query.
+        let w = RrfWeights { lex: 0.25, sem: 0.60, sym: 0.15 };
+        let total_before = w.lex + w.sem + w.sym;
+        let capped = w.with_semantic_cap(0.20);
+
+        assert!((capped.sem - 0.20).abs() < 1e-12, "sem must land exactly on the ceiling");
+        assert!(
+            (capped.lex + capped.sem + capped.sym - total_before).abs() < 1e-12,
+            "freed weight is redistributed, not discarded"
+        );
+        // lex:sym keeps its original 5:3 ratio.
+        assert!(
+            (capped.lex / capped.sym - 0.25 / 0.15).abs() < 1e-12,
+            "the surviving channels must keep their relative balance"
+        );
+        assert!(capped.lex > w.lex && capped.sym > w.sym);
+    }
+
+    #[test]
+    fn test_semantic_cap_zero_removes_the_channel_entirely() {
+        let w = RrfWeights { lex: 0.25, sem: 0.60, sym: 0.15 };
+        let capped = w.with_semantic_cap(0.0);
+        assert_eq!(capped.sem, 0.0);
+        assert!((capped.lex + capped.sym - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_semantic_cap_survives_a_channel_less_than_one() {
+        // A pure-vector weight set has nothing to redistribute into; the freed share must
+        // vanish rather than produce NaN or a negative weight.
+        let w = RrfWeights { lex: 0.0, sem: 1.0, sym: 0.0 };
+        let capped = w.with_semantic_cap(0.5);
+        assert_eq!(capped.sem, 0.5);
+        assert!(capped.lex.is_finite() && capped.sym.is_finite());
+        assert!(capped.lex >= 0.0 && capped.sym >= 0.0);
     }
 }

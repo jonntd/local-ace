@@ -433,6 +433,14 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
     // Honour storage_location: with the index in the cache directory, looking under
     // `<root>/.local-ace` would report "no index" for a workspace that has one.
     let cfg = ace_core::config::load_config(root);
+    // Measure the configuration that would actually ship. The channel ceiling is a config
+    // value, so a bench that ignored it would report a quality number for a setup nobody
+    // runs -- which is exactly how the 0.793 figure came to describe rerank=false while
+    // production ships rerank=true.
+    let opts = SearchOptions {
+        max_semantic_weight: cfg.retrieval.max_semantic_weight,
+        ..opts
+    };
     let (db_path, tier_b_path) = ace_core::config::resolve_index_paths(root, &cfg);
     if !db_path.exists() {
         anyhow::bail!(
