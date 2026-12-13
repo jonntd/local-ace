@@ -84,17 +84,67 @@ fn extract_first_valid_root(result: &Value) -> Option<PathBuf> {
     None
 }
 
-/// Read one newline-delimited frame as bytes so non-UTF-8 input (e.g. Windows GBK pipes)
-/// yields a recoverable parse error instead of terminating the MCP server process.
-/// Also strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) emitted by some Windows hosts.
+/// Upper bound on a single JSON-RPC stdio line (4 MiB) so a misbehaving client
+/// or corrupted pipe cannot exhaust server memory (PRD §13 V7).
+const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum FrameReadError {
+    InvalidUtf8(std::str::Utf8Error),
+    TooLong { limit: usize },
+}
+
+/// Read one newline-delimited frame as bytes with a hard memory bound so
+/// non-UTF-8 or oversized input yields a recoverable JSON-RPC error instead of
+/// crashing or exhausting memory. Also strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`).
 fn read_next_utf8_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
-) -> std::io::Result<Option<std::result::Result<String, std::str::Utf8Error>>> {
+) -> std::io::Result<Option<std::result::Result<String, FrameReadError>>> {
+    read_next_utf8_line_bounded(reader, buf, MAX_JSONRPC_LINE_BYTES)
+}
+
+fn read_next_utf8_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<std::result::Result<String, FrameReadError>>> {
     buf.clear();
-    let n = reader.read_until(b'\n', buf)?;
-    if n == 0 {
+    let mut read_any = false;
+    let mut too_long = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        read_any = true;
+        let (chunk, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (&available[..=idx], true),
+            None => (available, false),
+        };
+        let consume_len = chunk.len();
+        if !too_long {
+            if buf.len().saturating_add(consume_len) > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consume_len);
+        if found_newline {
+            break;
+        }
+    }
+    if !read_any {
         return Ok(None);
+    }
+    if too_long {
+        return Ok(Some(Err(FrameReadError::TooLong { limit: max_bytes })));
     }
     let mut slice = buf.as_slice();
     if let Some(stripped) = slice.strip_suffix(b"\n") {
@@ -108,7 +158,7 @@ fn read_next_utf8_line<R: BufRead>(
     }
     match std::str::from_utf8(slice) {
         Ok(s) => Ok(Some(Ok(s.to_string()))),
-        Err(e) => Ok(Some(Err(e))),
+        Err(e) => Ok(Some(Err(FrameReadError::InvalidUtf8(e)))),
     }
 }
 
@@ -226,7 +276,7 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
     while let Some(decoded) = read_next_utf8_line(&mut stdin_lock, &mut raw_line)? {
         let line = match decoded {
             Ok(s) => s,
-            Err(e) => {
+            Err(FrameReadError::InvalidUtf8(e)) => {
                 eprintln!("[WARN_STDIN_ENCODING] ignoring non-UTF-8 stdin line: {}", e);
                 let response = json!({
                     "jsonrpc": "2.0",
@@ -236,6 +286,23 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                         "message": format!(
                             "Invalid UTF-8 on stdin (ensure your MCP client/pipe sends UTF-8): {}",
                             e
+                        )
+                    }
+                });
+                writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
+                stdout.flush()?;
+                continue;
+            }
+            Err(FrameReadError::TooLong { limit }) => {
+                eprintln!("[WARN_STDIN_FRAME] rejecting JSON-RPC line exceeding {} bytes", limit);
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "Invalid Request: JSON-RPC line exceeds {} byte limit",
+                            limit
                         )
                     }
                 });

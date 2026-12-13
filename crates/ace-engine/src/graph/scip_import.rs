@@ -225,7 +225,7 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> AceResult<()> {
             let _ = read_varint(buf, pos)?;
         }
         1 => {
-            if *pos + 8 > buf.len() {
+            if buf.len().saturating_sub(*pos) < 8 {
                 return Err(AceError::Internal("Truncated 64-bit field in SCIP protobuf".into()));
             }
             *pos += 8;
@@ -234,7 +234,7 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> AceResult<()> {
             let _ = read_bytes(buf, pos)?;
         }
         5 => {
-            if *pos + 4 > buf.len() {
+            if buf.len().saturating_sub(*pos) < 4 {
                 return Err(AceError::Internal("Truncated 32-bit field in SCIP protobuf".into()));
             }
             *pos += 4;
@@ -779,6 +779,37 @@ mod tests {
         let mut pos = 0usize;
         let err = read_bytes(&buf, &mut pos).unwrap_err().to_string();
         assert!(err.contains("Truncated"), "got {err}");
+    }
+
+    /// PRD §13 V7: adversarial malformed/truncated protobuf payloads must return
+    /// clean errors or empty edges without panicking or looping.
+    #[test]
+    fn test_malformed_and_truncated_scip_protobuf_never_panics() {
+        // Empty payload is a valid empty Index.
+        assert!(decode_scip_protobuf_edges(&[]).unwrap().is_empty());
+
+        // Unsupported wire types (3, 4, 6, 7).
+        for wire in [3u8, 4, 6, 7] {
+            let err = decode_scip_protobuf_edges(&[(1 << 3) | wire]).unwrap_err().to_string();
+            assert!(err.contains("Unsupported protobuf wire type"), "wire {wire}: {err}");
+        }
+
+        // Truncated 64-bit (wire 1) and 32-bit (wire 5) fixed fields.
+        assert!(decode_scip_protobuf_edges(&[(1 << 3) | 1, 0, 1, 2]).is_err());
+        assert!(decode_scip_protobuf_edges(&[(1 << 3) | 5, 0, 1]).is_err());
+
+        // Overlong varint (> 64 bits).
+        assert!(decode_scip_protobuf_edges(&[0x80; 11]).is_err());
+
+        // Truncated nested Document (field 2, wire 2, length 10, only 2 bytes).
+        assert!(decode_scip_protobuf_edges(&[(2 << 3) | 2, 10, 0x0a, 0x01]).is_err());
+
+        // Non-UTF-8 bytes inside Document.relative_path degrade cleanly via lossy UTF-8.
+        let mut doc = Vec::new();
+        encode_bytes_field(1, &[0xFF, 0xFE, b'a'], &mut doc);
+        let mut index_pb = Vec::new();
+        encode_bytes_field(2, &doc, &mut index_pb);
+        assert!(decode_scip_protobuf_edges(&index_pb).unwrap().is_empty());
     }
 
 }

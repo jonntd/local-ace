@@ -237,6 +237,36 @@ fn test_read_next_utf8_line_handles_bom_and_invalid_bytes_without_aborting() {
     assert!(read_next_utf8_line(&mut cursor, &mut buf).unwrap().is_none());
 }
 
+/// PRD §13 V7: an oversized JSON-RPC frame must be rejected with bounded memory
+/// and must drain cleanly to the next newline so subsequent requests still succeed.
+#[test]
+fn test_read_next_utf8_line_rejects_oversized_frame_and_resyncs_next_line() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[b'x'; 256]);
+    raw.push(b'\n');
+    raw.extend_from_slice(b"{\"id\":2}\n");
+    // Unterminated oversized frame at EOF must also terminate cleanly.
+    raw.extend_from_slice(&[b'y'; 200]);
+
+    let mut cursor = std::io::Cursor::new(raw);
+    let mut buf = Vec::new();
+
+    assert_eq!(
+        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().unwrap(),
+        Err(FrameReadError::TooLong { limit: 64 })
+    );
+    assert!(buf.len() <= 64, "buffer must stay bounded after oversized frame");
+    assert_eq!(
+        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().unwrap(),
+        Ok("{\"id\":2}".to_string())
+    );
+    assert_eq!(
+        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().unwrap(),
+        Err(FrameReadError::TooLong { limit: 64 })
+    );
+    assert!(read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().is_none());
+}
+
 /// A minimal key for tests that only care about which slot an entry lands in.
 fn key(query: &str) -> SearchKey {
     SearchKey {
