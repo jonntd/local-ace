@@ -206,6 +206,40 @@ fn infer_param_arity(sig: &str) -> Option<u32> {
     Some(parts.len() as u32)
 }
 
+/// Returns the module specifier of a CommonJS `require('./x')` call, or `None` when this node
+/// is not one.
+///
+/// Only a plain `require` identifier with exactly one string-literal argument qualifies.
+/// `require(name)` cannot be known statically, `module.require('./x')` is a member call, and
+/// grep-style comment nodes inside the argument list are skipped rather than counted.
+fn require_specifier(lang: &str, node: Node, bytes: &[u8]) -> Option<String> {
+    if !matches!(lang, "javascript" | "typescript" | "tsx") {
+        return None;
+    }
+    let func = node.child_by_field_name("function")?;
+    if func.kind() != "identifier" || node_text(func, bytes) != "require" {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut literal: Option<Node> = None;
+    for child in args.named_children(&mut cursor) {
+        if child.kind() == "comment" {
+            continue;
+        }
+        if literal.is_some() || child.kind() != "string" {
+            return None;
+        }
+        literal = Some(child);
+    }
+    let raw = node_text(literal?, bytes).trim();
+    let spec = raw.trim_matches(['\'', '"']).trim();
+    if spec.is_empty() {
+        return None;
+    }
+    Some(spec.to_string())
+}
+
 fn infer_call_arity(call_node: Node) -> Option<u32> {
     let args_node = call_node
         .child_by_field_name("arguments")
@@ -730,10 +764,23 @@ fn walk_node(
     // 3. Call expressions with receiver_hint & call_arity
     let is_call = matches!(kind, "call_expression" | "call" | "method_invocation");
     if is_call {
-        let func_node = node
+        // CommonJS `require('./x')` is this family's import statement, not a call into a
+        // `require` symbol. Recording it in `imports` lets L1 resolve calls through the
+        // required module at the same 0.95 as an ESM `import`; leaving it out of `calls`
+        // avoids a bare `require` edge that could only bind to a same-named function by
+        // accident. The module's whole export object enters scope, so it is a star import.
+        if let Some(spec) = require_specifier(lang, node, bytes) {
+            out.imports.push(ExtractedImport {
+                raw_specifier: spec,
+                imported_name: "*".to_string(),
+                local_alias: "*".to_string(),
+                is_reexport: false,
+                line: (node.start_position().row + 1) as u32,
+            });
+        } else if let Some(fn_node) = node
             .child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("name"));
-        if let Some(fn_node) = func_node {
+            .or_else(|| node.child_by_field_name("name"))
+        {
             let raw_callee = node_text(fn_node, bytes).trim();
             let (receiver_hint, callee) = if let Some((recv, m)) = raw_callee.rsplit_once("::") {
                 let r_clean = recv.rsplit("::").next().unwrap_or(recv).trim();
@@ -1194,6 +1241,80 @@ mod tests {
                 ("./helper", "helper", "pubHelper", true),
                 ("./barrel", "*", "*", true),
             ]
+        );
+    }
+
+    /// PRD §5.9: CommonJS `require('./x')` is an import, not a call. It has to land in
+    /// `imports` (so L1 can resolve through it) and stay out of `calls` (there is no
+    /// workspace symbol named `require` for that edge to bind to). Function bodies are
+    /// walked like any other scope, so `require` nested in one is still seen.
+    #[test]
+    fn test_commonjs_require_becomes_an_import_even_inside_a_function_body() {
+        let src = r#"
+            const util = require('./util');
+            function load() {
+                const cfg = require("./config.json");
+                require('./side-effect');
+                return util;
+            }
+        "#;
+        let res = extract_symbols_and_calls("javascript", src);
+        let got: Vec<(&str, &str, &str, u32)> = res
+            .imports
+            .iter()
+            .map(|i| {
+                (
+                    i.raw_specifier.as_str(),
+                    i.imported_name.as_str(),
+                    i.local_alias.as_str(),
+                    i.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("./util", "*", "*", 2),
+                ("./config.json", "*", "*", 4),
+                ("./side-effect", "*", "*", 5),
+            ],
+            "{:?}",
+            res.imports
+        );
+        assert!(
+            res.calls.iter().all(|c| c.callee_name != "require"),
+            "a require call must not also leave a bare call edge: {:?}",
+            res.calls
+        );
+
+        let ts = extract_symbols_and_calls("typescript", "const x = require('./x');");
+        assert_eq!(ts.imports.len(), 1, "TS files use the same detector");
+        assert_eq!(ts.imports[0].raw_specifier, "./x");
+    }
+
+    /// `require(name)`, `module.require('./x')` and a template-string operand are runtime
+    /// expressions, not import statements: no import row, and the call-site extraction keeps
+    /// its old behavior so nothing else about them changes.
+    #[test]
+    fn test_a_require_with_a_dynamic_argument_produces_no_import() {
+        let src = r#"
+            const name = './util';
+            const util = require(name);
+            module.require('./other');
+            require(`./tpl`);
+        "#;
+        let res = extract_symbols_and_calls("javascript", src);
+        assert!(res.imports.is_empty(), "{:?}", res.imports);
+        let require_calls: Vec<Option<&str>> = res
+            .calls
+            .iter()
+            .filter(|c| c.callee_name == "require")
+            .map(|c| c.receiver_hint.as_deref())
+            .collect();
+        assert_eq!(
+            require_calls,
+            vec![None, Some("module"), None],
+            "only the plain `require` call sites survive; the member call keeps its receiver"
         );
     }
 }

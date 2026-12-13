@@ -472,8 +472,9 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
     let cfg = ace_core::config::load_config(root);
     // Measure the configuration that would actually ship. The channel ceiling is a config
     // value, so a bench that ignored it would report a quality number for a setup nobody
-    // runs -- which is exactly how the 0.793 figure came to describe rerank=false while
-    // production ships rerank=true.
+    // runs. The `--rerank` default was flipped to match `serve` (rerank=true) after a
+    // controlled A/B measured Hit@5 0.500 -> 0.724 on a fixed index; `--no-rerank` keeps
+    // the old baseline reachable.
     let opts = SearchOptions {
         max_semantic_weight: cfg.retrieval.max_semantic_weight,
         ..opts

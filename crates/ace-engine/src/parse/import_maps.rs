@@ -12,12 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::parse::resolver::{module_candidates, normalize_crate_name, parent_dir};
-
-/// JS/TS extensions probed for an alias target, in TypeScript's own resolution order.
-const JS_EXTS: [&str; 6] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs"];
-/// Index-file names probed when an alias target turns out to name a directory.
-const JS_INDEXES: [&str; 4] = ["/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+use crate::parse::resolver::{module_candidates, normalize_crate_name, parent_dir, probe_js_path};
 
 /// (alias pattern, target patterns); either side may contain at most one `*`.
 type TsEntries = Vec<(String, Vec<String>)>;
@@ -443,30 +438,6 @@ fn apply_alias(alias: &str, target: &str, spec: &str) -> Option<String> {
         }
         (None, None) => (spec == alias).then(|| target.to_string()),
     }
-}
-
-/// Probes a repo-relative alias target as a JS/TS module: the exact path, each extension,
-/// then each index-file name if the target names a directory.
-fn probe_js_path(rel: &str, existing: &HashSet<&str>) -> Option<String> {
-    if rel.is_empty() {
-        return None;
-    }
-    if existing.contains(rel) {
-        return Some(rel.to_string());
-    }
-    for ext in JS_EXTS {
-        let cand = format!("{}{}", rel, ext);
-        if existing.contains(cand.as_str()) {
-            return Some(cand);
-        }
-    }
-    for index in JS_INDEXES {
-        let cand = format!("{}{}", rel, index);
-        if existing.contains(cand.as_str()) {
-            return Some(cand);
-        }
-    }
-    None
 }
 
 fn parse_ts_paths(v: &serde_json::Value) -> Option<Vec<(String, Vec<String>)>> {

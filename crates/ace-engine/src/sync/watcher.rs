@@ -144,11 +144,36 @@ pub trait ReconcileRunner: Send + Sync + 'static {
     fn run(&self) -> Result<ReconcileReport, String>;
 }
 
+/// Backoff schedule when a background reconcile fails (e.g. another process
+/// holds the SQLite write lock). Idle/healthy sessions never use a timeout
+/// (invariant §8-11); the timer only activates while a failed batch is waiting
+/// to be retried, and `signal_stop` still interrupts it immediately.
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
 pub fn spawn_background_watcher(
     workspace_root: PathBuf,
     cfg: AceConfig,
     dirty: DirtyTracker,
     runner: Arc<dyn ReconcileRunner>,
+) -> WatcherHandle {
+    spawn_background_watcher_with_backoff(
+        workspace_root,
+        cfg,
+        dirty,
+        runner,
+        INITIAL_RETRY_BACKOFF,
+        MAX_RETRY_BACKOFF,
+    )
+}
+
+fn spawn_background_watcher_with_backoff(
+    workspace_root: PathBuf,
+    cfg: AceConfig,
+    dirty: DirtyTracker,
+    runner: Arc<dyn ReconcileRunner>,
+    initial_retry_backoff: Duration,
+    max_retry_backoff: Duration,
 ) -> WatcherHandle {
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
@@ -211,19 +236,38 @@ pub fn spawn_background_watcher(
         {
             return;
         }
+        let mut retry_backoff: Option<Duration> = None;
+        let mut retry_at: Option<Instant> = None;
         loop {
             let batch = {
-                // Plain `wait`, no timeout. Both wake sources -- the debouncer's callback and
-                // `signal_stop` -- take this same mutex before notifying, so the predicate below
-                // cannot become true in the window between testing it and releasing the lock.
-                // A timeout here would put the poll interval back under a different name, and
-                // would hide a lost notification instead of surfacing it as a hang.
+                // Plain `wait` with no timeout whenever no retry is scheduled (invariant §8-11).
+                // Only after a failed reconcile does `retry_at` become `Some`, bounding the sleep
+                // until the backoff expires while still waking immediately on new events or
+                // `signal_stop` under the same mutex.
                 let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
                 while st.pending.is_empty() && !st.stopping {
-                    st = worker
-                        .ready
-                        .wait(st)
-                        .unwrap_or_else(|e| e.into_inner());
+                    match retry_at {
+                        None => {
+                            st = worker
+                                .ready
+                                .wait(st)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        Some(deadline) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let (guard, timeout) = worker
+                                .ready
+                                .wait_timeout(st, remaining)
+                                .unwrap_or_else(|e| e.into_inner());
+                            st = guard;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                    }
                 }
                 if st.stopping {
                     break;
@@ -247,8 +291,8 @@ pub fn spawn_background_watcher(
             // banner, lets the search cache memoise answers computed from the pre-failure index,
             // and -- because the paths were already marked clean -- never retries the change. A
             // transient failure (another process holding the write lock during `local-ace
-            // index`) is exactly the case worth retrying, so the failure is logged and the
-            // paths stay dirty.
+            // index`) is scheduled for exponential-backoff retry so it recovers automatically
+            // even if no further file events arrive.
             let committed = match runner.run() {
                 Ok(rep) => {
                     if rep.added_or_updated > 0 || rep.deleted > 0 {
@@ -263,6 +307,15 @@ pub fn spawn_background_watcher(
             };
             if committed {
                 dirty.clear_all_older_than(cutoff);
+                retry_backoff = None;
+                retry_at = None;
+            } else {
+                let next_delay = match retry_backoff {
+                    None => initial_retry_backoff,
+                    Some(prev) => prev.saturating_mul(2).min(max_retry_backoff),
+                };
+                retry_backoff = Some(next_delay);
+                retry_at = Some(Instant::now() + next_delay);
             }
         }
     });
@@ -277,6 +330,7 @@ mod tests {
     use super::*;
     use crate::storage::sqlite::SqliteStore;
     use crate::sync::reconcile::reconcile_workspace;
+    use std::sync::atomic::AtomicUsize;
     use std::time::SystemTime;
 
     fn temp_workspace(name: &str) -> PathBuf {
@@ -306,6 +360,29 @@ mod tests {
             let mut store = SqliteStore::open(&self.db_path).map_err(|e| format!("{:#}", e))?;
             reconcile_workspace(&mut store, &self.root, &AceConfig::default())
                 .map_err(|e| format!("{:#}", e))
+        }
+    }
+
+    /// Runner that fails `fail_times` times before succeeding, used to pin
+    /// automatic retry without any follow-up filesystem event.
+    struct FlakyRunner {
+        attempts: Arc<AtomicUsize>,
+        fail_times: usize,
+    }
+
+    impl ReconcileRunner for FlakyRunner {
+        fn run(&self) -> Result<ReconcileReport, String> {
+            let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_times {
+                Err(format!("transient lock failure #{}", n + 1))
+            } else {
+                Ok(ReconcileReport {
+                    added_or_updated: 1,
+                    deleted: 0,
+                    unchanged: 0,
+                    total_chunks: 1,
+                })
+            }
         }
     }
 
@@ -367,6 +444,90 @@ mod tests {
         assert!(
             revision > 0,
             "the written file never reached the index: the worker was not woken"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Previously, a failed reconcile left `dirty` set and went straight back
+    /// into an unbounded `Condvar::wait`, so if no further file edits arrived
+    /// the workspace stayed stale forever. Backoff retry must recover on its own.
+    #[test]
+    fn test_a_failed_reconcile_retries_with_backoff_without_new_events() {
+        let dir = temp_workspace("retry_backoff");
+        let dirty = DirtyTracker::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(FlakyRunner {
+            attempts: attempts.clone(),
+            fail_times: 2,
+        });
+        let handle = spawn_background_watcher_with_backoff(
+            dir.clone(),
+            AceConfig::default(),
+            dirty.clone(),
+            runner,
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Single write: must trigger attempt 1 (Err), then auto-retry 2 (Err) and 3 (Ok).
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (dirty.revision() == 0 || !dirty.is_empty()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let rev = dirty.revision();
+        let still_dirty = !dirty.is_empty();
+        let total_attempts = attempts.load(Ordering::SeqCst);
+        handle.stop();
+
+        assert!(
+            total_attempts >= 3,
+            "expected at least 3 attempts (2 failures + 1 success), got {}",
+            total_attempts
+        );
+        assert!(rev > 0, "revision must bump once retry succeeds");
+        assert!(!still_dirty, "dirty set must clear once retry succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `stop()` must still interrupt a worker parked inside a long retry backoff
+    /// immediately (invariant §8-11).
+    #[test]
+    fn test_stop_wakes_immediately_during_retry_backoff() {
+        let dir = temp_workspace("stop_in_backoff");
+        let dirty = DirtyTracker::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(FlakyRunner {
+            attempts: attempts.clone(),
+            fail_times: 100,
+        });
+        let handle = spawn_background_watcher_with_backoff(
+            dir.clone(),
+            AceConfig::default(),
+            dirty,
+            runner,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(attempts.load(Ordering::SeqCst) >= 1, "first attempt must have run");
+
+        let t = Instant::now();
+        handle.stop();
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "stop() took {:?}; backoff wait was not interrupted promptly",
+            elapsed
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

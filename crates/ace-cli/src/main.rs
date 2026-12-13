@@ -102,9 +102,13 @@ enum BenchSuite {
     Recall {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// Phase 3: re-score candidates by lexical overlap with the query.
+        /// Deprecated: rerank is on by default now (it matches `serve`); accepted so
+        /// existing scripts keep working.
         #[arg(long)]
         rerank: bool,
+        /// Measure the pre-rerank baseline instead of the shipped default.
+        #[arg(long, conflicts_with = "rerank")]
+        no_rerank: bool,
         /// Phase 3: split multi-clause queries and merge the result sets.
         #[arg(long)]
         decompose: bool,
@@ -150,11 +154,15 @@ fn main() -> Result<()> {
             BenchSuite::Recall {
                 root,
                 rerank,
+                no_rerank,
                 decompose,
                 no_glossary,
                 no_fast_path,
             } => {
                 let ws = root.canonicalize()?;
+                // The bench must measure what ships: `serve` runs rerank=true by default,
+                // and the controlled A/B on a fixed index measured Hit@5 0.500 -> 0.724.
+                let rerank = rerank || !no_rerank;
                 let mut opts =
                     ace_engine::retrieval::pipeline::SearchOptions::from_flags(rerank, decompose);
                 opts.glossary = !no_glossary;

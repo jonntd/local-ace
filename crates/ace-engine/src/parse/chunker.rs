@@ -11,6 +11,19 @@ pub struct ExtractedChunk {
     pub pretokenized: String,
 }
 
+/// A chunk plus the enclosing-scope label it was emitted under. The label has to survive
+/// until the whole file is segmented: PRD §5.3 merges tiny adjacent pieces only when they
+/// share a scope, and `ExtractedChunk` intentionally has no scope field of its own.
+struct ScopedChunk {
+    chunk: ExtractedChunk,
+    scope_label: String,
+    /// True once `merge_small_siblings` has folded another piece into this one. An already
+    /// merged piece may be larger than `min_non_ws_chars`, but it must still be allowed to
+    /// absorb the next tiny sibling; a chunk that arrived at that size from segmentation is
+    /// normal-sized and must be left alone.
+    merged_from_siblings: bool,
+}
+
 pub fn is_generated_file(rel_path: &str, head_bytes: &[u8]) -> bool {
     let lower_path = rel_path.to_ascii_lowercase();
     if lower_path.ends_with(".pb.go")
@@ -129,7 +142,7 @@ pub fn chunk_source_with_scopes(
         return Vec::new();
     }
 
-    let mut chunks = Vec::new();
+    let mut pieces = Vec::new();
     for (seg_start, seg_end, name, scope_label) in segments(lines.len(), symbols) {
         // Unnamed regions are inter-declaration filler. A run holding only closing braces and
         // blank lines is unretrievable but still competes for rank, so drop it.
@@ -147,86 +160,301 @@ pub fn chunk_source_with_scopes(
             name,
             cfg,
             scope_label,
-            &mut chunks,
+            &mut pieces,
         );
     }
-    chunks
+    merge_small_siblings(&mut pieces, &lines, rel_path, cfg);
+    pieces.into_iter().map(|p| p.chunk).collect()
 }
 
-/// Assign every line to its innermost non-container symbol, then emit runs of equal owner.
-/// Unclaimed runs become unnamed chunks, except short gaps, which stay with the preceding
-/// declaration.
-fn segments<'a>(n: usize, symbols: &'a [SymbolSpan]) -> Vec<(usize, usize, &'a str, &'a str)> {
-    let mut spans: Vec<(usize, usize, &'a str, &'a str, bool)> = symbols
-        .iter()
-        .map(|s| {
-            let start = (s.start_line.max(1) as usize - 1).min(n);
-            let end = (s.end_line as usize).min(n);
-            (start, end, s.name.as_str(), s.scope_label.as_str(), is_container_kind(&s.kind))
-        })
-        .filter(|(s, e, _, _, _)| e > s)
-        .collect();
-
-    // A container that encloses no other symbol is a leaf (`enum E { A, B }`, a plain struct)
-    // and is safe to own its own lines. Containers with children (`impl`, `mod`, `class`)
-    // must not, or the whole block collapses into a single chunk.
-    let leaves = spans.clone();
-    // Computed up front: mutating `spans` while scanning `leaves` needs two borrows of the
-    // same data, which the previous index loop sidestepped at the cost of readability.
-    let has_child: Vec<bool> = spans
-        .iter()
-        .enumerate()
-        .map(|(i, &(s, e, _, _, _))| {
-            leaves
-                .iter()
-                .enumerate()
-                .any(|(j, &(s2, e2, _, _, _))| j != i && s2 >= s && e2 <= e && (s2 > s || e2 < e))
-        })
-        .collect();
-    for (span, child) in spans.iter_mut().zip(has_child) {
-        if span.4 && !child {
-            span.4 = false;
-        }
+/// PRD §5.3 breadcrumb, shared by the window and merge paths so a merged chunk cannot
+/// silently lose the scope both its pieces carried (that would make `Store::save` look like
+/// a file-level `save`).
+fn breadcrumb(rel_path: &str, scope_label: &str) -> String {
+    if scope_label.is_empty() {
+        format!("// File: {}\n", rel_path)
+    } else {
+        format!("// File: {} | Scope: {}\n", rel_path, scope_label)
     }
+}
 
-    spans.sort_by_key(|(s, e, _, _, _)| e - s);
-
-    let mut owner: Vec<Option<usize>> = vec![None; n];
-    for (i, (s, e, _, _, container)) in spans.iter().enumerate() {
-        if *container {
+/// PRD §5.3 "split first, merge back": after segmentation, fold adjacent pieces that are
+/// both tiny and share an enclosing scope into one. The tail merge below only covers a
+/// single symbol's last piece, so a type made of many short methods still produced one
+/// chunk -- and one embedding -- per method even when their combined body was smaller than
+/// a normal chunk.
+///
+/// The scope must be non-empty and equal. Top-level declarations share only the file
+/// header, and merging them would turn two symbol names into one lie (see
+/// `test_pieces_of_different_symbols_never_merge`).
+///
+/// The merged piece must stay within `target_non_ws_chars`: PRD §5.3 splits down to 1,400
+/// non-whitespace chars, and 2,200 is only the fallback threshold for a single leaf that
+/// cannot be split on a boundary. A merged sibling node is not such a leaf.
+fn merge_small_siblings(
+    pieces: &mut Vec<ScopedChunk>,
+    lines: &[&str],
+    rel_path: &str,
+    cfg: &ChunkingConfig,
+) {
+    // Defaults are target 1,400 / max 2,200. Honour the tighter of the two so a hand-edited
+    // config with target > max cannot produce a merged chunk above the hard limit.
+    let merge_budget = cfg.target_non_ws_chars.min(cfg.max_non_ws_chars);
+    let mut i = 0usize;
+    while i + 1 < pieces.len() {
+        let (a, b) = (&pieces[i], &pieces[i + 1]);
+        let same_scope = !a.scope_label.is_empty() && a.scope_label == b.scope_label;
+        let a_eligible =
+            a.merged_from_siblings || a.chunk.non_ws_chars < cfg.min_non_ws_chars;
+        let sizes_allowed = a_eligible && b.chunk.non_ws_chars < cfg.min_non_ws_chars;
+        // Overlapping fallback windows mean `start <= prev.end`; a gap means an unowned
+        // region was dropped between the pieces, and stitching across it would merge nodes
+        // that are not actually adjacent.
+        let contiguous = b.chunk.start_line <= a.chunk.end_line.saturating_add(1);
+        if !(same_scope && sizes_allowed && contiguous) {
+            i += 1;
             continue;
         }
-        for slot in owner.iter_mut().take(*e).skip(*s) {
-            if slot.is_none() {
-                *slot = Some(i);
-            }
+
+        let start_idx = (a.chunk.start_line as usize).saturating_sub(1);
+        let end_idx = (b.chunk.end_line as usize).min(lines.len());
+        let Some(span) = lines.get(start_idx..end_idx) else {
+            i += 1;
+            continue;
+        };
+        // Rebuild from the file lines rather than concatenating the two pieces: fallback
+        // pieces overlap, and copying both would store the shared lines twice (packer.rs
+        // derives line numbers from `start_line + offset`, so duplicates shift every
+        // following line).
+        let content = span.join("\n");
+        let merged_non_ws = non_ws_len(&content);
+        if merged_non_ws > merge_budget {
+            i += 1;
+            continue;
+        }
+
+        let end_line = b.chunk.end_line;
+        let scope_label = b.scope_label.clone();
+        pieces.remove(i + 1);
+        let merged = &mut pieces[i];
+        merged.chunk.content = content;
+        merged.chunk.end_line = end_line;
+        merged.chunk.non_ws_chars = merged_non_ws;
+        merged.merged_from_siblings = true;
+        // The piece now spans several sibling symbols, so naming it after any one of them
+        // would be wrong. The enclosing scope is the only name that covers the whole span.
+        merged.chunk.symbol_name = scope_label.clone();
+        merged.chunk.pretokenized = pretokenize_text(&format!(
+            "{}{}",
+            breadcrumb(rel_path, &scope_label),
+            merged.chunk.content
+        ));
+        // Stay on `i`: the merged piece may still absorb the next tiny sibling within budget.
+    }
+}
+
+/// A symbol span plus its position in the containment forest. `SymbolSpan` carries no
+/// parent/child link, so containment is derived from line ranges: a span is a child when
+/// another span strictly contains it and no smaller span does. tree-sitter node ranges are
+/// laminar (nested or disjoint), which makes the derivation exact for parsed source.
+struct SpanNode<'a> {
+    span: &'a SymbolSpan,
+    start: usize,
+    end: usize,
+    children: Vec<usize>,
+}
+
+/// Build the containment forest, returning it with its root indices in file order.
+///
+/// Identical ranges are not nested (neither strictly contains the other), so both stay at
+/// the same level and the first one in input order wins at emission: the line cursor has
+/// already consumed the range when the duplicate is reached. This mirrors the old
+/// line-owner pass, whose stable length sort made the same choice.
+fn span_forest<'a>(n: usize, symbols: &'a [SymbolSpan]) -> (Vec<SpanNode<'a>>, Vec<usize>) {
+    let mut nodes: Vec<SpanNode<'a>> = Vec::new();
+    for span in symbols {
+        let start = (span.start_line.max(1) as usize - 1).min(n);
+        let end = (span.end_line as usize).min(n);
+        if end > start {
+            nodes.push(SpanNode {
+                span,
+                start,
+                end,
+                children: Vec::new(),
+            });
         }
     }
 
-    let mut segs: Vec<(usize, usize, &'a str, &'a str)> = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let cur = owner[i];
-        let mut j = i + 1;
-        while j < n && owner[j] == cur {
-            j += 1;
+    let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
+    for (i, inner) in nodes.iter().enumerate() {
+        let mut best: Option<(usize, usize)> = None;
+        for (j, outer) in nodes.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let strictly_contains = outer.start <= inner.start
+                && outer.end >= inner.end
+                && (outer.start < inner.start || outer.end > inner.end);
+            if !strictly_contains {
+                continue;
+            }
+            // Smallest enclosing span wins; the index tiebreak keeps equal-length parents
+            // deterministic.
+            let key = (outer.end - outer.start, j);
+            if best.is_none_or(|current| key < current) {
+                best = Some(key);
+            }
         }
-        match cur {
-            Some(k) => segs.push((i, j, spans[k].2, spans[k].3)),
-            None => {
-                let after_symbol = segs.last().map(|(_, _, nm, _)| !nm.is_empty()).unwrap_or(false);
-                if after_symbol && j - i < MIN_GAP_LINES {
-                    if let Some(last) = segs.last_mut() {
-                        last.1 = j;
-                    }
-                } else {
-                    segs.push((i, j, "", ""));
+        parent[i] = best.map(|(_, j)| j);
+    }
+    for (i, slot) in parent.iter().enumerate() {
+        if let Some(p) = *slot {
+            nodes[p].children.push(i);
+        }
+    }
+    let starts: Vec<usize> = nodes.iter().map(|node| node.start).collect();
+    for node in &mut nodes {
+        node.children.sort_by_key(|&child| (starts[child], child));
+    }
+    let mut roots: Vec<usize> = parent
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.is_none().then_some(i))
+        .collect();
+    roots.sort_by_key(|&root| (starts[root], root));
+    (nodes, roots)
+}
+
+/// Emit the segments of one subtree. A span with children is split at the boundaries of its
+/// direct children and every child recurses; only leaves -- a symbol with no children, or
+/// the parent text between/around children -- can reach the line-window fallback. That is
+/// PRD §5.3's recursive "split first": whenever a declaration boundary exists the chunk
+/// boundary lands on it, so a window can never cut through a nested function or method.
+fn emit_span<'a>(
+    nodes: &[SpanNode<'a>],
+    idx: usize,
+    lo: usize,
+    hi: usize,
+    inherited_owner: Option<usize>,
+    out: &mut Vec<(usize, usize, &'a str, &'a str)>,
+) {
+    if hi <= lo {
+        return;
+    }
+    let node = &nodes[idx];
+    if node.children.is_empty() {
+        out.push((lo, hi, node.span.name.as_str(), node.span.scope_label.as_str()));
+        return;
+    }
+    // Container declarations (`impl`, `class`, `mod`) must not own their interior: doing so
+    // would swallow every child declaration into one chunk. Their header/footer text joins
+    // the nearest enclosing non-container scope instead, which is the ownership the old
+    // line-assignment pass produced.
+    let owner = if is_container_kind(&node.span.kind) {
+        inherited_owner
+    } else {
+        Some(idx)
+    };
+    let mut cursor = lo;
+    for &child in &node.children {
+        if cursor >= hi {
+            break;
+        }
+        let child_node = &nodes[child];
+        if child_node.end <= cursor || child_node.start >= hi {
+            continue;
+        }
+        let child_start = child_node.start.max(cursor);
+        let child_end = child_node.end.min(hi);
+        push_region(out, nodes, owner, cursor, child_start);
+        emit_span(nodes, child, child_start, child_end, owner, out);
+        cursor = child_end;
+    }
+    push_region(out, nodes, owner, cursor, hi);
+}
+
+/// Emit a run of lines that belongs to no child declaration. `owner` is the nearest
+/// non-container symbol that claims them, or `None` for file/container filler. Filler is
+/// kept separate here: the gap rule runs after the whole file is walked, because a
+/// container's closing brace and the blank/attribute lines after its root are one unowned
+/// run in file space even though the recursive walk reaches them from different levels.
+fn push_region<'a>(
+    out: &mut Vec<(usize, usize, &'a str, &'a str)>,
+    nodes: &[SpanNode<'a>],
+    owner: Option<usize>,
+    start: usize,
+    end: usize,
+) {
+    if end <= start {
+        return;
+    }
+    match owner {
+        Some(i) => {
+            let span = nodes[i].span;
+            out.push((start, end, span.name.as_str(), span.scope_label.as_str()));
+        }
+        None => out.push((start, end, "", "")),
+    }
+}
+
+/// Reproduce the maximal-owner-run view of the file: coalesce adjacent filler regions, then
+/// attach a filler run shorter than `MIN_GAP_LINES` to the declaration before it. Without the
+/// coalescing step, a container's tail and the gap after it would each be small enough to
+/// fold, turning a four-line gap that deserves its own chunk into part of the previous
+/// function's chunk.
+fn merge_gap_segments<'a>(
+    segs: Vec<(usize, usize, &'a str, &'a str)>,
+) -> Vec<(usize, usize, &'a str, &'a str)> {
+    let mut coalesced: Vec<(usize, usize, &'a str, &'a str)> = Vec::new();
+    for (start, end, name, scope) in segs {
+        if name.is_empty() {
+            if let Some(last) = coalesced.last_mut() {
+                if last.2.is_empty() {
+                    last.1 = end;
+                    continue;
                 }
             }
         }
-        i = j;
+        coalesced.push((start, end, name, scope));
     }
-    segs
+
+    let mut out: Vec<(usize, usize, &'a str, &'a str)> = Vec::new();
+    for (start, end, name, scope) in coalesced {
+        if name.is_empty() {
+            let after_symbol = out
+                .last()
+                .map(|(_, _, previous, _)| !previous.is_empty())
+                .unwrap_or(false);
+            if after_symbol && end - start < MIN_GAP_LINES {
+                if let Some(last) = out.last_mut() {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        out.push((start, end, name, scope));
+    }
+    out
+}
+
+/// Split a file into line ranges along declaration boundaries. The walk is recursive over
+/// the symbol forest, so a large span breaks at its children before any other rule applies;
+/// line windows are only the leaf fallback inside a single symbol's own text.
+fn segments(n: usize, symbols: &[SymbolSpan]) -> Vec<(usize, usize, &str, &str)> {
+    let (nodes, roots) = span_forest(n, symbols);
+    let mut segs = Vec::new();
+    let mut cursor = 0usize;
+    for root in roots {
+        if nodes[root].end <= cursor {
+            continue;
+        }
+        let lo = nodes[root].start.max(cursor);
+        push_region(&mut segs, &nodes, None, cursor, lo);
+        emit_span(&nodes, root, lo, nodes[root].end, None, &mut segs);
+        cursor = nodes[root].end;
+    }
+    push_region(&mut segs, &nodes, None, cursor, n);
+    merge_gap_segments(segs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,7 +466,7 @@ fn push_window_chunks(
     symbol_name: &str,
     cfg: &ChunkingConfig,
     scope_label: &str,
-    out: &mut Vec<ExtractedChunk>,
+    out: &mut Vec<ScopedChunk>,
 ) {
     if seg_end <= seg_start {
         return;
@@ -259,67 +487,68 @@ fn push_window_chunks(
             }
         }
         let content = lines[start_idx..end_idx].join("\n");
-        let scope = if scope_label.is_empty() {
-            None
-        } else {
-            Some(scope_label.to_string())
-        };
-        let header = match scope {
-            Some(label) => format!("// File: {} | Scope: {}\n", rel_path, label),
-            None => format!("// File: {}\n", rel_path),
-        };
+        let header = breadcrumb(rel_path, scope_label);
 
         // "Split first, merge back" (PRD §5.3): the tail piece of a long symbol is often a
         // couple of closing braces. Emitting it as its own chunk costs a row, a vector slot
         // and an embedding call to carry almost nothing, so it is folded back into the
-        // previous piece of the *same* symbol. Only same-symbol pieces merge -- gluing two
-        // different functions together would make the chunk's symbol_name a lie.
+        // previous piece of the *same* symbol. Only same-scope pieces merge -- gluing two
+        // different functions together would make the chunk's symbol_name a lie, and two
+        // same-named methods in different impl blocks would inherit the wrong breadcrumb.
         if acc_non_ws < cfg.min_non_ws_chars {
             let mergeable = out
                 .last()
                 .map(|prev| {
-                    prev.symbol_name == symbol_name
-                        && prev.non_ws_chars + acc_non_ws <= cfg.max_non_ws_chars
+                    prev.chunk.symbol_name == symbol_name
+                        && prev.scope_label == scope_label
+                        && prev.chunk.non_ws_chars + acc_non_ws <= cfg.max_non_ws_chars
                 })
                 .unwrap_or(false);
             if mergeable {
-                let prev = out.last_mut().expect("checked above");
-                // The piece usually starts `fallback_overlap_lines` before the previous piece
-                // ended, so appending `content` verbatim writes those lines into the same chunk
-                // twice. That breaks the one invariant the rest of the pipeline relies on:
-                // packer.rs numbers a chunk's lines as `start_line + offset`, so a duplicated
-                // prefix makes every following line carry the wrong file line number in the
-                // answer. `non_ws_chars` understated the real size for the same reason.
-                let prev_end_idx = prev.end_line as usize;
-                let append_from = start_idx.max(prev_end_idx.min(end_idx));
-                if append_from < end_idx {
-                    let extra_non_ws: usize =
-                        lines[append_from..end_idx].iter().map(|l| non_ws_len(l)).sum();
-                    prev.content.push('\n');
-                    prev.content.push_str(&lines[append_from..end_idx].join("\n"));
-                    prev.end_line = end_idx as u32;
-                    prev.non_ws_chars += extra_non_ws;
-                    prev.pretokenized = pretokenize_text(&format!("{}{}", header, prev.content));
+                if let Some(prev) = out.last_mut().map(|piece| &mut piece.chunk) {
+                    // The piece usually starts `fallback_overlap_lines` before the previous
+                    // piece ended, so appending `content` verbatim writes those lines into the
+                    // same chunk twice. That breaks the one invariant the rest of the pipeline
+                    // relies on: packer.rs numbers a chunk's lines as `start_line + offset`, so
+                    // a duplicated prefix makes every following line carry the wrong file line
+                    // number in the answer. `non_ws_chars` understated the real size for the
+                    // same reason.
+                    let prev_end_idx = prev.end_line as usize;
+                    let append_from = start_idx.max(prev_end_idx.min(end_idx));
+                    if append_from < end_idx {
+                        let extra_non_ws: usize =
+                            lines[append_from..end_idx].iter().map(|l| non_ws_len(l)).sum();
+                        prev.content.push('\n');
+                        prev.content.push_str(&lines[append_from..end_idx].join("\n"));
+                        prev.end_line = end_idx as u32;
+                        prev.non_ws_chars += extra_non_ws;
+                        prev.pretokenized =
+                            pretokenize_text(&format!("{}{}", header, prev.content));
+                    }
+                    if end_idx >= seg_end {
+                        break;
+                    }
+                    let overlap = cfg
+                        .fallback_overlap_lines
+                        .min(end_idx.saturating_sub(start_idx).saturating_sub(1));
+                    start_idx = end_idx - overlap;
+                    continue;
                 }
-                if end_idx >= seg_end {
-                    break;
-                }
-                let overlap = cfg
-                    .fallback_overlap_lines
-                    .min(end_idx.saturating_sub(start_idx).saturating_sub(1));
-                start_idx = end_idx - overlap;
-                continue;
             }
         }
 
         let pretokenized = pretokenize_text(&format!("{}{}", header, content));
-        out.push(ExtractedChunk {
-            symbol_name: symbol_name.to_string(),
-            start_line: (start_idx + 1) as u32,
-            end_line: end_idx as u32,
-            non_ws_chars: acc_non_ws,
-            content,
-            pretokenized,
+        out.push(ScopedChunk {
+            chunk: ExtractedChunk {
+                symbol_name: symbol_name.to_string(),
+                start_line: (start_idx + 1) as u32,
+                end_line: end_idx as u32,
+                non_ws_chars: acc_non_ws,
+                content,
+                pretokenized,
+            },
+            scope_label: scope_label.to_string(),
+            merged_from_siblings: false,
         });
         if end_idx >= seg_end {
             break;
@@ -356,6 +585,13 @@ mod tests {
             max_non_ws_chars: 400,
             fallback_overlap_lines: overlap,
         }
+    }
+
+    /// An 80-char identifier keeps the method body at 91 non-whitespace characters: below
+    /// `min_non_ws_chars` (120), so it is a merge candidate, while four of them exceed the
+    /// 300-char target used by these tests.
+    fn padded_method(name: &str) -> String {
+        format!("    fn {}{}(&self) {{}}\n", name, "x".repeat(80 - name.len()))
     }
 
     /// The chunk's text must be exactly the file lines in `start_line..=end_line`, in order.
@@ -506,5 +742,403 @@ mod tests {
                 .all(|c| c.pretokenized.contains("scope store")),
             "breadcrumb must scope save under Store"
         );
+    }
+
+    #[test]
+    fn test_tiny_sibling_methods_of_one_scope_merge_into_one_piece() {
+        // PRD §5.3 "split first, merge back": two methods of the same impl, each below the
+        // minimum chunk size, cost two rows and two embeddings for less text than one
+        // normal chunk. They share the enclosing scope, so they belong in one piece.
+        let src = format!(
+            "impl Widget {{\n{}{}}}\n",
+            padded_method("first"),
+            padded_method("second")
+        );
+        let spans = vec![
+            SymbolSpan {
+                name: "Widget".to_string(),
+                kind: "impl".to_string(),
+                start_line: 1,
+                end_line: 4,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "first".to_string(),
+                kind: "method".to_string(),
+                start_line: 2,
+                end_line: 2,
+                scope_label: "Widget".to_string(),
+            },
+            SymbolSpan {
+                name: "second".to_string(),
+                kind: "method".to_string(),
+                start_line: 3,
+                end_line: 3,
+                scope_label: "Widget".to_string(),
+            },
+        ];
+
+        let chunks = chunk_source_with_symbols("src/a.rs", &src, &cfg_with_min(120), &spans);
+        assert_text_matches_declared_range(&src, &chunks);
+        let merged: Vec<&ExtractedChunk> = chunks
+            .iter()
+            .filter(|c| c.symbol_name == "Widget")
+            .collect();
+        assert_eq!(
+            merged.len(),
+            1,
+            "the two tiny methods must become one scoped piece: {chunks:?}"
+        );
+        let merged = merged[0];
+        assert_eq!((merged.start_line, merged.end_line), (2, 4));
+        assert!(merged.content.contains("fn first"));
+        assert!(merged.content.contains("fn second"));
+        assert_eq!(
+            chunks.len(),
+            2,
+            "only the unnamed impl header stays outside the merged piece"
+        );
+    }
+
+    #[test]
+    fn test_tiny_same_named_methods_in_different_scopes_never_merge() {
+        // Two one-line `tiny` methods in different classes. Folding them by name alone
+        // would attach class `First`'s body to class `Second`'s breadcrumb; the scope label
+        // is what keeps them apart. (`test_pieces_of_different_symbols_never_merge` covers
+        // the top-level case, where neither piece has an enclosing scope at all.)
+        let src = "class First:\n    def tiny(self): pass\nclass Second:\n    def tiny(self): pass\n";
+        let spans = vec![
+            SymbolSpan {
+                name: "First".to_string(),
+                kind: "class".to_string(),
+                start_line: 1,
+                end_line: 2,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "tiny".to_string(),
+                kind: "method".to_string(),
+                start_line: 2,
+                end_line: 2,
+                scope_label: "First".to_string(),
+            },
+            SymbolSpan {
+                name: "Second".to_string(),
+                kind: "class".to_string(),
+                start_line: 3,
+                end_line: 4,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "tiny".to_string(),
+                kind: "method".to_string(),
+                start_line: 4,
+                end_line: 4,
+                scope_label: "Second".to_string(),
+            },
+        ];
+
+        let chunks = chunk_source_with_symbols("src/a.py", src, &cfg_with_min(120), &spans);
+        let tinies: Vec<&ExtractedChunk> = chunks
+            .iter()
+            .filter(|c| c.symbol_name == "tiny")
+            .collect();
+        assert_eq!(
+            tinies.len(),
+            2,
+            "same name in different scopes must not merge: {chunks:?}"
+        );
+        assert!(tinies[0].pretokenized.contains("scope first"));
+        assert!(tinies[1].pretokenized.contains("scope second"));
+        assert!(tinies[1].start_line >= 4);
+    }
+
+    #[test]
+    fn test_sibling_merge_stops_at_the_target_budget() {
+        // Four ~91-char siblings: three fit under the 300-char target (273), the fourth
+        // would push the merged piece to 365. It must stay separate instead of exceeding
+        // the budget; PRD §5.3 only lets an indivisible single leaf reach the 2,200 hard
+        // limit, and a merged sibling node is not such a leaf.
+        let src = format!(
+            "impl Widget {{\n{}{}{}{}}}\n",
+            padded_method("m0"),
+            padded_method("m1"),
+            padded_method("m2"),
+            padded_method("m3")
+        );
+        let mut spans = vec![SymbolSpan {
+            name: "Widget".to_string(),
+            kind: "impl".to_string(),
+            start_line: 1,
+            end_line: 6,
+            scope_label: String::new(),
+        }];
+        for i in 0..4u32 {
+            spans.push(SymbolSpan {
+                name: format!("m{i}"),
+                kind: "method".to_string(),
+                start_line: 2 + i,
+                end_line: 2 + i,
+                scope_label: "Widget".to_string(),
+            });
+        }
+
+        let cfg = cfg_with_min(120);
+        let chunks = chunk_source_with_symbols("src/a.rs", &src, &cfg, &spans);
+        assert_text_matches_declared_range(&src, &chunks);
+        let named: Vec<&ExtractedChunk> = chunks
+            .iter()
+            .filter(|c| !c.symbol_name.is_empty())
+            .collect();
+        assert_eq!(
+            named.len(),
+            2,
+            "three merge, the fourth cannot fit: {chunks:?}"
+        );
+        assert_eq!((named[0].start_line, named[0].end_line), (2, 4));
+        assert_eq!(named[0].non_ws_chars, 273);
+        assert_eq!((named[1].start_line, named[1].end_line), (5, 6));
+        assert!(
+            named
+                .iter()
+                .all(|c| c.non_ws_chars <= cfg.target_non_ws_chars),
+            "no merged piece may exceed the target budget"
+        );
+    }
+
+    #[test]
+    fn test_a_normal_sized_sibling_is_not_merged() {
+        // `big` already clears min_non_ws_chars on its own, so it is worth its own row even
+        // though `big + small` would fit the budget. Only pieces that are both undersized
+        // are merge candidates.
+        let src = format!(
+            "impl Widget {{\n{}{}{}}}\n",
+            padded_method("big"),
+            "        let extra = compute_the_value_one();\n",
+            padded_method("small")
+        );
+        let spans = vec![
+            SymbolSpan {
+                name: "Widget".to_string(),
+                kind: "impl".to_string(),
+                start_line: 1,
+                end_line: 5,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "big".to_string(),
+                kind: "method".to_string(),
+                start_line: 2,
+                end_line: 3,
+                scope_label: "Widget".to_string(),
+            },
+            SymbolSpan {
+                name: "small".to_string(),
+                kind: "method".to_string(),
+                start_line: 4,
+                end_line: 4,
+                scope_label: "Widget".to_string(),
+            },
+        ];
+
+        let chunks = chunk_source_with_symbols("src/a.rs", &src, &cfg_with_min(120), &spans);
+        assert_text_matches_declared_range(&src, &chunks);
+        let named: Vec<&ExtractedChunk> = chunks
+            .iter()
+            .filter(|c| !c.symbol_name.is_empty())
+            .collect();
+        assert_eq!(named.len(), 2, "big and small stay separate: {chunks:?}");
+        assert_eq!(named[0].symbol_name, "big");
+        assert!(
+            named[0].non_ws_chars > 120,
+            "fixture must make `big` a normal-sized piece, got {}",
+            named[0].non_ws_chars
+        );
+        assert_eq!(named[1].symbol_name, "small");
+    }
+
+    #[test]
+    fn test_a_large_symbol_splits_at_its_nested_declaration_boundaries() {
+        // PRD §5.3 recursive split: `outer` runs far past the target and wraps `inner`. The
+        // segmenter must land on inner's first and last line instead of line-windowing
+        // straight through it, and inner must keep a chunk of its own.
+        let head_lines = 30;
+        let body_lines = 20;
+        let tail_lines = 30;
+        let mut src = String::from("fn outer() {\n");
+        for _ in 0..head_lines {
+            src.push_str("    let alpha = 1;\n");
+        }
+        let inner_start = 2 + head_lines as u32;
+        src.push_str("    fn inner() {\n");
+        for _ in 0..body_lines {
+            src.push_str("        let beta = 2;\n");
+        }
+        let inner_end = inner_start + 1 + body_lines as u32;
+        src.push_str("    }\n");
+        for _ in 0..tail_lines {
+            src.push_str("    let gamma = 3;\n");
+        }
+        let outer_end = inner_end + 1 + tail_lines as u32;
+        src.push_str("}\n");
+
+        let spans = vec![
+            SymbolSpan {
+                name: "outer".to_string(),
+                kind: "function".to_string(),
+                start_line: 1,
+                end_line: outer_end,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "inner".to_string(),
+                kind: "function".to_string(),
+                start_line: inner_start,
+                end_line: inner_end,
+                scope_label: "outer".to_string(),
+            },
+        ];
+
+        let chunks = chunk_source_with_symbols("src/a.rs", &src, &cfg_with_min(0), &spans);
+        assert_text_matches_declared_range(&src, &chunks);
+        let inner_chunks: Vec<&ExtractedChunk> = chunks
+            .iter()
+            .filter(|c| c.symbol_name == "inner")
+            .collect();
+        assert_eq!(inner_chunks.len(), 1, "inner keeps one chunk: {chunks:?}");
+        assert_eq!(
+            (inner_chunks[0].start_line, inner_chunks[0].end_line),
+            (inner_start, inner_end)
+        );
+        assert!(
+            chunks
+                .iter()
+                .filter(|c| c.symbol_name == "outer")
+                .all(|c| c.end_line < inner_start || c.start_line > inner_end),
+            "no outer window may cross inner's boundary: {chunks:?}"
+        );
+        assert!(chunks
+            .iter()
+            .any(|c| c.symbol_name == "outer" && c.start_line == 1));
+        assert!(chunks
+            .iter()
+            .any(|c| c.symbol_name == "outer" && c.end_line == outer_end));
+    }
+
+    #[test]
+    fn test_nested_containers_recurse_down_to_their_leaf_methods() {
+        // A class inside a function: the container owns no lines, so its methods are still
+        // the chunks that name the code, while the function's own text (including the class
+        // header) stays attributed to the function that encloses the container.
+        let head_lines = 15;
+        let tail_lines = 5;
+        let mut src = String::from("def outer():\n");
+        for _ in 0..head_lines {
+            src.push_str("    value = compute_one()\n");
+        }
+        let class_line = 2 + head_lines as u32;
+        src.push_str("    class Inner:\n");
+        let alpha_line = class_line + 1;
+        src.push_str("        def alpha(self): pass\n");
+        let beta_line = alpha_line + 1;
+        src.push_str("        def beta(self): pass\n");
+        for _ in 0..tail_lines {
+            src.push_str("    return value\n");
+        }
+        let outer_end = beta_line + tail_lines as u32;
+
+        let spans = vec![
+            SymbolSpan {
+                name: "outer".to_string(),
+                kind: "function".to_string(),
+                start_line: 1,
+                end_line: outer_end,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "Inner".to_string(),
+                kind: "class".to_string(),
+                start_line: class_line,
+                end_line: beta_line,
+                scope_label: "outer".to_string(),
+            },
+            SymbolSpan {
+                name: "alpha".to_string(),
+                kind: "method".to_string(),
+                start_line: alpha_line,
+                end_line: alpha_line,
+                scope_label: "outer::Inner".to_string(),
+            },
+            SymbolSpan {
+                name: "beta".to_string(),
+                kind: "method".to_string(),
+                start_line: beta_line,
+                end_line: beta_line,
+                scope_label: "outer::Inner".to_string(),
+            },
+        ];
+
+        let chunks = chunk_source_with_symbols("src/a.py", &src, &cfg_with_min(0), &spans);
+        assert_text_matches_declared_range(&src, &chunks);
+        assert!(chunks
+            .iter()
+            .all(|c| matches!(c.symbol_name.as_str(), "outer" | "alpha" | "beta")));
+        let alpha: Vec<&ExtractedChunk> = chunks.iter().filter(|c| c.symbol_name == "alpha").collect();
+        let beta: Vec<&ExtractedChunk> = chunks.iter().filter(|c| c.symbol_name == "beta").collect();
+        assert_eq!(alpha.len(), 1, "the method leaf must survive: {chunks:?}");
+        assert_eq!(beta.len(), 1, "the method leaf must survive: {chunks:?}");
+        assert_eq!((alpha[0].start_line, alpha[0].end_line), (alpha_line, alpha_line));
+        assert_eq!((beta[0].start_line, beta[0].end_line), (beta_line, beta_line));
+        let outer_count = chunks.iter().filter(|c| c.symbol_name == "outer").count();
+        assert_eq!(
+            outer_count, 3,
+            "outer text before, around and after Inner stays scoped to outer: {chunks:?}"
+        );
+    }
+
+    #[test]
+    fn test_the_innermost_enclosing_symbol_owns_text_between_nested_siblings() {
+        // With three nested functions, the lines around `h` belong to its nearest enclosing
+        // symbol `g`, not to the outermost `f`. Containment is inferred from line ranges, so
+        // this pins that the forest picks the smallest enclosing span.
+        let src = "fn f() {\n    let a = alpha();\n    fn g() {\n        let b = beta();\n        fn h() {}\n        let c = gamma();\n    }\n    let d = delta();\n}\n";
+        let spans = vec![
+            SymbolSpan {
+                name: "f".to_string(),
+                kind: "function".to_string(),
+                start_line: 1,
+                end_line: 9,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "g".to_string(),
+                kind: "function".to_string(),
+                start_line: 3,
+                end_line: 7,
+                scope_label: "f".to_string(),
+            },
+            SymbolSpan {
+                name: "h".to_string(),
+                kind: "function".to_string(),
+                start_line: 5,
+                end_line: 5,
+                scope_label: "f::g".to_string(),
+            },
+        ];
+
+        let chunks = chunk_source_with_symbols("src/a.rs", src, &cfg_with_min(0), &spans);
+        assert_text_matches_declared_range(src, &chunks);
+        let owner_of = |line: u32| -> &str {
+            chunks
+                .iter()
+                .find(|c| c.start_line <= line && line <= c.end_line)
+                .map(|c| c.symbol_name.as_str())
+                .unwrap_or("<uncovered>")
+        };
+        assert_eq!(owner_of(1), "f");
+        assert_eq!(owner_of(3), "g");
+        assert_eq!(owner_of(5), "h");
+        assert_eq!(owner_of(6), "g", "text between h and g's end belongs to g");
+        assert_eq!(owner_of(8), "f", "text after g belongs to f");
     }
 }
