@@ -1722,6 +1722,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// PRD §11.3: moving a function to a new module while leaving a `pub use`
+    /// re-export behind must incrementally re-target callers through the
+    /// re-export chain with zero divergence from a cold full index.
+    #[test]
+    fn test_incremental_move_with_reexport_matches_cold_index() {
+        let incr = temp_workspace("move_reexport_incr");
+        let reference = temp_workspace("move_reexport_ref");
+        std::fs::write(incr.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+        std::fs::write(reference.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+
+        std::fs::write(incr.join("src/a.rs"), "pub fn compute() -> u32 { 42 }\n").unwrap();
+        std::fs::write(
+            incr.join("src/caller.rs"),
+            "use crate::a::compute;\npub fn run() -> u32 { compute() }\n",
+        )
+        .unwrap();
+
+        let cfg = AceConfig::default();
+        let mut incr_store = store_for(&incr);
+        reconcile_workspace(&mut incr_store, &incr, &cfg).unwrap();
+
+        // Move `compute` into `src/core.rs` and leave a re-export in `src/a.rs`.
+        let final_files = [
+            ("src/core.rs", "pub fn compute() -> u32 { 42 }\n"),
+            ("src/a.rs", "pub use crate::core::compute;\n"),
+            (
+                "src/caller.rs",
+                "use crate::a::compute;\npub fn run() -> u32 { compute() }\n",
+            ),
+        ];
+        for (rel, body) in final_files {
+            std::fs::write(incr.join(rel), body).unwrap();
+            std::fs::write(reference.join(rel), body).unwrap();
+        }
+        reconcile_workspace(&mut incr_store, &incr, &cfg).unwrap();
+
+        let mut ref_store = store_for(&reference);
+        reconcile_workspace(&mut ref_store, &reference, &cfg).unwrap();
+
+        let after = edge_fingerprint(&incr_store);
+        assert!(
+            after
+                .iter()
+                .any(|e| e.0 == "src/caller.rs" && e.2 == "compute" && e.3 == "src/core.rs" && e.5 >= 95),
+            "re-exported move must re-target caller to src/core.rs at L1 (>=0.95), got {:?}",
+            after
+        );
+        assert_eq!(
+            after,
+            edge_fingerprint(&ref_store),
+            "incremental move+re-export must match a cold index"
+        );
+
+        let _ = std::fs::remove_dir_all(&incr);
+        let _ = std::fs::remove_dir_all(&reference);
+    }
+
+    /// PRD §11.3: deleting a method and its call site while keeping sibling
+    /// methods intact must leave zero ghost symbols or edges and match a cold index.
+    #[test]
+    fn test_incremental_delete_method_and_caller_matches_cold_index() {
+        let incr = temp_workspace("del_method_incr");
+        let reference = temp_workspace("del_method_ref");
+
+        std::fs::write(
+            incr.join("src/store.rs"),
+            "pub struct Store;\nimpl Store {\n    pub fn keep(&self) -> u32 { 1 }\n    pub fn drop_me(&self) -> u32 { 2 }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            incr.join("src/user.rs"),
+            "use crate::store::Store;\npub fn run(s: &Store) -> u32 { s.keep() + s.drop_me() }\n",
+        )
+        .unwrap();
+
+        let cfg = AceConfig::default();
+        let mut incr_store = store_for(&incr);
+        reconcile_workspace(&mut incr_store, &incr, &cfg).unwrap();
+
+        // Remove `drop_me` and its call site while keeping `keep`.
+        let final_files = [
+            (
+                "src/store.rs",
+                "pub struct Store;\nimpl Store {\n    pub fn keep(&self) -> u32 { 1 }\n}\n",
+            ),
+            (
+                "src/user.rs",
+                "use crate::store::Store;\npub fn run(s: &Store) -> u32 { s.keep() }\n",
+            ),
+        ];
+        for (rel, body) in final_files {
+            std::fs::write(incr.join(rel), body).unwrap();
+            std::fs::write(reference.join(rel), body).unwrap();
+        }
+        reconcile_workspace(&mut incr_store, &incr, &cfg).unwrap();
+
+        let mut ref_store = store_for(&reference);
+        reconcile_workspace(&mut ref_store, &reference, &cfg).unwrap();
+
+        let ghost_syms: i64 = incr_store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbols WHERE name = 'drop_me'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ghost_syms, 0, "deleted method must not remain in symbols");
+
+        let after = edge_fingerprint(&incr_store);
+        assert!(
+            !after.iter().any(|e| e.2 == "drop_me"),
+            "deleted call site must leave no ghost edge: {:?}",
+            after
+        );
+        assert_eq!(
+            after,
+            edge_fingerprint(&ref_store),
+            "incremental method+caller deletion must match a cold index"
+        );
+
+        let _ = std::fs::remove_dir_all(&incr);
+        let _ = std::fs::remove_dir_all(&reference);
+    }
+
 }
 
 #[cfg(test)]

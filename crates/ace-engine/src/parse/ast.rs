@@ -647,26 +647,34 @@ fn walk_node(
         );
     }
 
-    // 2. Symbols
+    // 2. Symbols (PRD §5.6 seven-language symbol node mapping)
     let sym_kind = match (lang, kind) {
         ("rust", "function_item") => Some("function"),
         ("rust", "struct_item") => Some("struct"),
         ("rust", "enum_item") => Some("enum"),
         ("rust", "trait_item") => Some("trait"),
         ("rust", "mod_item") => Some("module"),
+        ("rust", "type_item") => Some("type"),
+        ("rust", "const_item") => Some("const"),
         ("python", "function_definition") => Some("function"),
         ("python", "class_definition") => Some("class"),
         ("javascript" | "typescript" | "tsx", "function_declaration") => Some("function"),
         ("javascript" | "typescript" | "tsx", "method_definition") => Some("method"),
         ("javascript" | "typescript" | "tsx", "class_declaration") => Some("class"),
         ("typescript" | "tsx", "interface_declaration") => Some("interface"),
+        ("typescript" | "tsx", "type_alias_declaration") => Some("type"),
+        ("typescript" | "tsx", "enum_declaration") => Some("enum"),
         ("go", "function_declaration") => Some("function"),
         ("go", "method_declaration") => Some("method"),
         ("go", "type_spec") => Some("struct"),
-        ("java", "class_declaration" | "interface_declaration" | "enum_declaration") => Some("class"),
+        ("go", "const_spec") => Some("const"),
+        ("java", "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration") => Some("class"),
         ("java", "method_declaration" | "constructor_declaration") => Some("method"),
         ("cpp" | "c", "function_definition") => Some("function"),
         ("cpp" | "c", "class_specifier" | "struct_specifier") => Some("class"),
+        ("cpp" | "c", "enum_specifier") => Some("enum"),
+        ("cpp" | "c", "namespace_definition") => Some("module"),
+        ("cpp" | "c", "type_definition") => Some("type"),
         _ => None,
     };
 
@@ -687,6 +695,8 @@ fn walk_node(
                     None => name.clone(),
                 };
                 let sig = make_signature(node, bytes);
+                let is_js_exported = matches!(lang, "typescript" | "tsx" | "javascript")
+                    && node.parent().is_some_and(|p| p.kind() == "export_statement");
                 // PRD 5.4 levels the graph on `public`, so visibility cannot be a blanket
                 // "not known". Rust and TS/JS spell it out (`pub`, `export`), and a symbol
                 // without either is *explicitly* private in those languages; languages with no
@@ -695,6 +705,7 @@ fn walk_node(
                 let vis = if sig.starts_with("pub ")
                     || sig.starts_with("export ")
                     || sig.starts_with("public ")
+                    || is_js_exported
                 {
                     "public"
                 } else if matches!(lang, "rust" | "typescript" | "tsx" | "javascript") {
@@ -725,6 +736,106 @@ fn walk_node(
                     end_byte: node.end_byte(),
                     arity,
                     params,
+                });
+                next_sym_idx = Some(idx);
+                next_scope = Some(qname);
+            }
+        }
+    } else if matches!(lang, "javascript" | "typescript" | "tsx") && kind == "variable_declarator" {
+        // PRD §5.6: capture named JS/TS arrow functions and function expressions
+        // (`const fetchData = (url: string) => { ... }`) without indexing anonymous callbacks.
+        if let (Some(name_node), Some(val_node)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("value"),
+        ) {
+            if name_node.kind() == "identifier"
+                && matches!(val_node.kind(), "arrow_function" | "function_expression" | "function")
+            {
+                let name = node_text(name_node, bytes).trim().to_string();
+                if !name.is_empty() && name.len() <= 128 {
+                    let qname = match scope_prefix {
+                        Some(p) => format!("{}::{}", p, name),
+                        None => name.clone(),
+                    };
+                    let sig_end = val_node
+                        .child_by_field_name("body")
+                        .map(|b| b.start_byte())
+                        .unwrap_or_else(|| node.end_byte())
+                        .min(bytes.len())
+                        .max(node.start_byte());
+                    let raw_sig = String::from_utf8_lossy(&bytes[node.start_byte()..sig_end]);
+                    let header = raw_sig.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let header = header.trim_end_matches([':', ';']).trim();
+                    let sig = if header.chars().count() > 240 {
+                        let mut s: String = header.chars().take(237).collect();
+                        s.push_str("...");
+                        s
+                    } else {
+                        header.to_string()
+                    };
+                    let is_exported = node.parent().is_some_and(|p| {
+                        p.kind() == "export_statement"
+                            || p.parent().is_some_and(|gp| gp.kind() == "export_statement")
+                    });
+                    let vis = if is_exported { "public" } else { "private" };
+                    let arity = infer_param_arity(&sig);
+                    let params = extract_param_types(val_node, bytes);
+                    let idx = out.symbols.len();
+                    out.symbols.push(ExtractedSymbol {
+                        name,
+                        qualified_name: qname.clone(),
+                        kind: "function".to_string(),
+                        signature: sig,
+                        visibility: vis.to_string(),
+                        start_line: (node.start_position().row + 1) as u32,
+                        end_line: (node.end_position().row + 1) as u32,
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        arity,
+                        params,
+                    });
+                    next_sym_idx = Some(idx);
+                    next_scope = Some(qname);
+                }
+            }
+        }
+    } else if lang == "python" && kind == "assignment" {
+        // PRD §5.6: capture module-level UPPER_CASE Python constants without
+        // polluting the symbol table with local variables or lowercase bindings.
+        let is_top_level = node.parent().is_some_and(|p| {
+            p.kind() == "expression_statement"
+                && p.parent().is_some_and(|gp| gp.kind() == "module")
+        });
+        if let Some(left) = is_top_level
+            .then(|| node.child_by_field_name("left"))
+            .flatten()
+            .filter(|n| n.kind() == "identifier")
+        {
+            let name = node_text(left, bytes).trim().to_string();
+            let is_upper_const = name.len() >= 2
+                && name.len() <= 128
+                && name.chars().any(|c| c.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if is_upper_const {
+                let qname = match scope_prefix {
+                    Some(p) => format!("{}::{}", p, name),
+                    None => name.clone(),
+                };
+                let idx = out.symbols.len();
+                out.symbols.push(ExtractedSymbol {
+                    name,
+                    qualified_name: qname.clone(),
+                    kind: "const".to_string(),
+                    signature: make_signature(node, bytes),
+                    visibility: "unknown".to_string(),
+                    start_line: (node.start_position().row + 1) as u32,
+                    end_line: (node.end_position().row + 1) as u32,
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                    arity: None,
+                    params: Vec::new(),
                 });
                 next_sym_idx = Some(idx);
                 next_scope = Some(qname);
@@ -1316,5 +1427,48 @@ mod tests {
             vec![None, Some("module"), None],
             "only the plain `require` call sites survive; the member call keeps its receiver"
         );
+    }
+
+    /// PRD §5.6: extended seven-language symbol nodes (Rust type/const, TS type/enum/arrow,
+    /// Go const, Java record, C/C++ enum/namespace/typedef) and JS/TS export visibility.
+    #[test]
+    fn test_all_seven_languages_extract_extended_symbol_nodes() {
+        let rs = extract_symbols_and_calls(
+            "rust",
+            "pub type ChunkId = i64;\npub const MAX_HITS: usize = 40;\n",
+        );
+        assert!(rs.symbols.iter().any(|s| s.name == "ChunkId" && s.kind == "type" && s.visibility == "public"));
+        assert!(rs.symbols.iter().any(|s| s.name == "MAX_HITS" && s.kind == "const" && s.visibility == "public"));
+
+        let ts = extract_symbols_and_calls(
+            "typescript",
+            "export type Mode = 'hybrid' | 'lexical';\nexport enum Tier { A, B }\nexport const fetchUser = (id: string, strict: boolean) => { return id; };\nconst helper = () => 1;\n",
+        );
+        assert!(ts.symbols.iter().any(|s| s.name == "Mode" && s.kind == "type" && s.visibility == "public"));
+        assert!(ts.symbols.iter().any(|s| s.name == "Tier" && s.kind == "enum" && s.visibility == "public"));
+        assert!(ts.symbols.iter().any(|s| s.name == "fetchUser" && s.kind == "function" && s.visibility == "public" && s.arity == Some(2)));
+        assert!(ts.symbols.iter().any(|s| s.name == "helper" && s.kind == "function" && s.visibility == "private" && s.arity == Some(0)));
+
+        let go = extract_symbols_and_calls("go", "package p\nconst MaxRetries = 3\n");
+        assert!(go.symbols.iter().any(|s| s.name == "MaxRetries" && s.kind == "const"));
+
+        let java = extract_symbols_and_calls("java", "public record Point(int x, int y) {}");
+        assert!(java.symbols.iter().any(|s| s.name == "Point" && s.kind == "class" && s.visibility == "public"));
+
+        let cpp = extract_symbols_and_calls(
+            "cpp",
+            "namespace ace { enum Color { Red }; typedef int MyInt; }\n",
+        );
+        assert!(cpp.symbols.iter().any(|s| s.name == "ace" && s.kind == "module"));
+        assert!(cpp.symbols.iter().any(|s| s.name == "Color" && s.kind == "enum"));
+        assert!(cpp.symbols.iter().any(|s| s.name == "MyInt" && s.kind == "type"));
+
+        let py = extract_symbols_and_calls(
+            "python",
+            "MAX_RETRIES = 3\nlower_var = 1\ndef run():\n    LOCAL_CONST = 9\n",
+        );
+        assert!(py.symbols.iter().any(|s| s.name == "MAX_RETRIES" && s.kind == "const"));
+        assert!(!py.symbols.iter().any(|s| s.name == "lower_var"));
+        assert!(!py.symbols.iter().any(|s| s.name == "LOCAL_CONST"));
     }
 }

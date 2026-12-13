@@ -18,7 +18,12 @@ pub fn tokenize_code_and_cjk(input: &str) -> Vec<String> {
                 let c = chars[i];
                 let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
                 let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
-                if i > 0 && c.is_ascii_uppercase() && (prev_lower || next_lower) && !cur.is_empty() {
+                let camel_boundary = i > 0 && c.is_ascii_uppercase() && (prev_lower || next_lower);
+                // PRD §5.14: split ASCII alphabetic <-> digit boundaries so identifiers like
+                // `response2`, `v2Parser`, and `sha256sum` emit clean sub-tokens while still
+                // preserving the full token above and filtering single-char noise.
+                let digit_boundary = i > 0 && (chars[i - 1].is_ascii_digit() != c.is_ascii_digit());
+                if (camel_boundary || digit_boundary) && !cur.is_empty() {
                     let sub = cur.to_ascii_lowercase();
                     if sub.len() >= 2 {
                         out.push(sub);
@@ -109,5 +114,26 @@ mod tests {
                 "{ch:?} must be emitted as its own token, got {toks:?}"
             );
         }
+    }
+
+    /// PRD §5.14: alphabetic <-> digit transitions split into sub-tokens while
+    /// preserving the full identifier and suppressing 1-char noise.
+    #[test]
+    fn test_digit_boundary_tokenization() {
+        let r2 = tokenize_code_and_cjk("response2");
+        assert!(r2.contains(&"response2".to_string()), "got {r2:?}");
+        assert!(r2.contains(&"response".to_string()), "got {r2:?}");
+        assert!(!r2.contains(&"2".to_string()), "single digit must not pollute FTS: {r2:?}");
+
+        let sha = tokenize_code_and_cjk("sha256sum");
+        assert!(sha.contains(&"sha256sum".to_string()), "got {sha:?}");
+        assert!(sha.contains(&"sha".to_string()), "got {sha:?}");
+        assert!(sha.contains(&"256".to_string()), "got {sha:?}");
+        assert!(sha.contains(&"sum".to_string()), "got {sha:?}");
+
+        let v2 = tokenize_code_and_cjk("v2Parser");
+        assert!(v2.contains(&"v2parser".to_string()), "got {v2:?}");
+        assert!(v2.contains(&"parser".to_string()), "got {v2:?}");
+        assert!(!v2.contains(&"v".to_string()) && !v2.contains(&"2".to_string()), "got {v2:?}");
     }
 }
