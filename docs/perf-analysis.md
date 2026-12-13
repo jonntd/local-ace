@@ -257,3 +257,45 @@ print(f"p50 {statistics.median(ts)*1000:.1f} ms  max {max(ts)*1000:.1f} ms")
 4. ~~**4.2（条件变量）**——把停止从“等超时”变成“被通知”。~~ **已完成，`stop()` 175.96 ms → 0.28 ms；顺带修掉 macOS 符号链接工作区事件全丢的缺陷。**
 
 不要做：把检索算法改成近似（ANN、裁剪候选）来换速度。当前检索 120 µs 不是瓶颈，任何排序变动都要用 `bench recall` 逐位验证，收益远小于风险。
+
+---
+
+## 8. ≥20,000 块真实大仓 Tier B 端到端压测（N8，2026-12-13）
+
+### 8.1 语料与测试口径
+
+- **二进制**：`./target/release/local-ace`（macOS arm64，默认 feature `local-rten`）。
+- **语料**：`/tmp/realrepo`（真实开源 Rust crates 源码集合，未入 Git），**1,556 文件 / 17,477 符号 / 24,811 块 / 55,440 边**（超过 Tier B 升档阈值 20,000 块）。
+- **向量规模**：为全部 17,920 个去重 `content_only_hash` 注入确定性单位归一化 **1024 维 f16** 向量（覆盖全部 24,811 块，`model_id=bench-1024`，`outbox_events=0`），用于无网络依赖地实测 Tier A → Tier B 64 分区球面 k-means、落盘体积、降级后台重建与检索性能。
+- **冷查询与内存口径**：查询压测设 `LOCAL_ACE_RETRIEVAL_SEARCH_CACHE_ENTRIES=0`；进程内存使用 `/usr/bin/time -l` / `os.wait4` 的 `ru_maxrss`（进程峰值 RSS，严格高于稳态 RSS）。
+
+### 8.2 实测结果（对照 PRD SLO）
+
+| 维度 | 实测值 | PRD SLO / 门槛 | 判定 |
+|---|---|---|---|
+| 冷启动全量索引（lexical-only） | **4.14 s**（reconcile 4.12 s），峰值 RSS **125.9 MiB** | — | 基线建立 |
+| Tier A → Tier B 自动升档（64 分区 k-means + 落盘） | **0.94 s**，峰值 RSS **184.7 MiB**，`meta_state.storage_tier=tier_b` | 自动升档 | ✓ 通过 |
+| `ann_tier_b.bin` 落盘体积 / `index.db` 体积 | **48.90 MiB**（51,273,840 B）/ **148 MiB** | — | 基线建立 |
+| 删 `ann_tier_b.bin` 后首次 `ace_workspace_status` | **20.29 ms**，返回 `tier_a_sqlite_simd (degraded)` + 降级原因 | < 100 ms | ✓ 通过 |
+| 降级期间检索 (`ace_codebase_search`) | **23.92 ms**（正常返回，不阻塞） | < 150 ms | ✓ 通过 |
+| 后台重建恢复到 `tier_b_partitioned_ann` | **350.2 ms**，峰值 RSS **187.0 MiB**，`ann_tier_b.bin` 自动落盘 | 无感切回 Tier B | ✓ 通过 |
+| 稳态 Tier B `serve` 峰值 RSS（加载 + 45 次查询） | **214.1 MiB**（上界严于稳态 RSS） | ≤ 350 MB | ✓ 通过 |
+| 稳态检索 P95（lexical peek，n=30，`search_cache=0`） | p50 **5.04 ms** / P95 **61.50 ms** / max 90.70 ms | ≤ 150 ms | ✓ 通过 |
+| `ace_related_files`（n=15） | p50 **12.02 ms** / P95 **12.73 ms** / max 27.31 ms | ≤ 35 ms | ✓ 通过 |
+| `bench hot`（24,811 块）向量扫描（20,000 × 1024） | **2.85 ms/query**（row fetch **4.8×**，fast path **22/24**） | < 6 ms | ✓ 通过 |
+
+### 8.3 复现命令
+
+```bash
+# 1. 冷启动全量索引
+rm -rf /tmp/realrepo/.local-ace
+/usr/bin/time -l ./target/release/local-ace index --root /tmp/realrepo --force --allow-unmarked-root
+
+# 2. 注入 1024-dim f16 向量缓存（略，见测试脚本）后触发 Tier A -> Tier B 升档
+/usr/bin/time -l env LOCAL_ACE_EMBEDDING_PROVIDER=ollama LOCAL_ACE_EMBEDDING_MODEL=bench-1024 \
+  ./target/release/local-ace index --root /tmp/realrepo --allow-unmarked-root
+
+# 3. 24,811 块热路径与向量扫描基准
+./target/release/local-ace bench hot --root /tmp/realrepo
+```
+

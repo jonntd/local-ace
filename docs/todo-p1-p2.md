@@ -1,5 +1,7 @@
 # Local-ACE P1–P2 遗漏清单（开发派单版）
 
+> **归档说明**：本文件保留 A1–A12、B1–B7 的历史审计与执行记录；**后续新一轮迭代派单统一以 `docs/todo-next.md` 为唯一入口**，避免双清单状态漂移。
+>
 > 来源：`docs/prd-audit-v2.3.md` §12。本文件只收 **P1 六项 + P2 七项**，P0 两项（C/C++ 无 import、`enable_rerank` 默认开启）另议，不在本清单范围。
 >
 > 基线：当前工作区（4.1–4.3 性能改动已实施但**未提交**）。开工前先确认 `git status`，不要在未提交的树上直接改这些点；建议先提交或建分支。
@@ -283,12 +285,96 @@ std::fs::write(base.join("Cargo.toml"), ...)
 **执行记录**（2026-12）
 - 新增 `crates/ace-cli/src/conn_pool.rs`（模块声明在 `main.rs`）：
   - `WriteQueue`：写连接移交专属线程（`local-ace-writer`），经 `tokio::sync::mpsc`（容量 32，worker 侧 `blocking_recv`，与 PRD 原文一致）接收四类命令——`Reconcile`、`DrainOutbox`、`OpenVectorIndex`、`SetMeta`，均带回执。启动工作（reconcile / git scan / outbox / 向量构建）仍在主线程完成，之后 `store` 移入线程，会话内（**含 watcher 后台对账**）只有这一条写连接。worker 死亡时命令返回错误（写明 `restart local-ace serve` 提示），`open_vector_index` 退化为空 Tier A。
-  - `ReadPool`：`min 2 / max 4` clamp，默认 3 条 `open_readonly` 连接轮转（`AtomicUsize` 取模）。返回 `&SqliteStore` 而非 guard：dispatch 循环当前串行，guard 会在 `&mut self` 调用处与借用检查冲突；跨线程使用需要移交所有权（rusqlite `Connection` 是 `Send` 非 `Sync`），属独立改动，注释已写明。
+  - `ReadPool`：`min 2 / max 4` clamp，默认 3 条 `open_readonly` 连接轮转（`AtomicUsize` 取模；A10 按 RSS SLO 实测下调为 2）。返回 `&SqliteStore` 而非 guard：dispatch 循环当前串行，guard 会在 `&mut self` 调用处与借用检查冲突；跨线程使用需要移交所有权（rusqlite `Connection` 是 `Send` 非 `Sync`），属独立改动，注释已写明。
 - `mcp_server.rs`：`write_store`/`read_store` 字段替换为 `writer: WriteQueue` + `read_pool: ReadPool`；`refresh_derived_state` 的 outbox 排空与向量索引构建改走队列；`sync_now` 的 reconcile 改走队列；stats/检索/向量加载走读池；`run_stdio_server` 的 runtime 改 `Arc` 以共享给 writer 线程；`drain_outbox` 移入 `conn_pool`（启动路径直接调用）。
 - watcher 收编：`ace-engine/src/sync/watcher.rs` 新增 `ReconcileRunner` trait（`run() -> Result<ReconcileReport, String>`），`spawn_background_watcher` 改收 `Arc<dyn ReconcileRunner>` 而不再接收 `db_path`；生产实现为 `WriteQueue`（`impl ReconcileRunner`，`WriteQueue` 变 `Clone`），测试用本地 `DirectRunner`。§8-11 的停止语义未动（仍是 Condvar 同锁置位）。watcher 改为在队列创建后才启动，因此启动对账与 watch 注册之间的事件窗口由一次**队列内补对账**关闭（无变化时仅 stat、不写库，§8-10）。
 - 测试：`conn_pool` 2 条（读池 clamp 与轮转；写队列 `set_meta` 往返——写入在全新只读连接上可见，drop 队列后写连接被释放可重开）；watcher 两条守卫测试（`test_stop_does_not_wait_for_a_poll_interval`、`test_a_change_wakes_a_waiting_worker`）在 trait 化后原样通过。手工 stdio 冒烟两次：initialize → `sync_now` 走队列 → 检索走读池；以及 serve 运行中新建文件 → watcher 经队列增量索引（`total_files` 1→2、检索命中新符号）。
 - 基准（release，同一索引）：`bench recall` 四指标逐位一致（EN 0.793 / ZH 0.345 / MRR 0.443 / nDCG@10 0.452），P95 噪声区间 3.6–5.2 ms（冷页缓存波动，与基线同模式；watcher 收编后单次 4.77 ms，核心指标仍逐位一致）；`bench hot` 持平（fast path 21/24、4.89×、vector 2.64 ms）。
 - 门禁：`cargo test --workspace` 299 通过 0 失败（+2），clippy `-D warnings` 零警告，release 构建通过。
+
+---
+
+### A10 PRD 审计 5.9（`require` 作为 import）+ V1/V2 规模 SLO 实测与内存修复
+
+**执行记录**（2026-12，5.9 由子 agent 实现、主 agent 复核；SLO 由只读子 agent 测量、主 agent 复现）
+
+**5.9 `require(...)` 作为 import**
+- `parse/ast.rs`：新增 `require_specifier()`——仅识别裸 `require` 标识符 + 唯一字符串字面量实参（跳过注释节点）；命中时写入一条星号 `ExtractedImport`（`'*'/'*'`，整模块入作用域），且不再生成 `require` call 边。非字面量、`module.require(...)`、模板字符串、多实参均不产生 import。
+- `parse/resolver.rs`：`probe_js_path` 自 import_maps 迁入并补 `.cjs`/`.json` 与 index 变体；新增 `resolve_relative_js()`，相对 JS 说明符按 Node 规则解析到 importer 目录（不再回退 crate-root 猜测）；接入 `resolve_imports`，require 复用 L1 星号通路（0.95）。bare specifier 优先走 ImportMaps，无映射保持未解析。
+- 附带修正：嵌套目录下的 ESM 相对 import 与 require 共用同一通路，现也按 importer 目录解析（仅 JS/TS）。
+- 测试：ast 2 条 + resolver 5 条（相对解析、目录 index、`.json`、bare 不按目录解析、缺失不回退 crate-root、L1 端到端 0.95）。
+- 复核：diff 逐段审阅，限定在 parse/ 三个文件，无 schema/边类型新增；`bench recall` 逐位一致（0.793/0.345/0.443/0.452）——bench 语料无 JS/TS，新路径不产生边，归因成立。
+
+**V1/V2 SLO 实测**（合成语料：唯一 token、跨文件调用；V1 499 文件/2,989 块/19MB，V2 1,999 文件/11,989 块/80MB；embedding disabled；macOS M4）
+- 冷启动索引：V1 0.42 s（≤500 ms ✓）、V2 1.69 s（≤3 s ✓）；峰值 RSS V1 38.4 MB、V2 63.8 MB。
+- peek 查询 P95（5 预热 + 45 测量，P50/P95）：V1 2.23/4.25 ms（≤40 ms ✓）、V2 12.27/24.79 ms（≤150 ms ✓）。
+- related-files P95：V1 5.01 ms（≤15 ms ✓）、V2 18.48 ms（≤35 ms ✓）。
+- **常驻 RSS（修复后）**：V1 搜索后 27.2 MB、related 后 27.5 MB（≤35 MB ✓）；V2 35.5/37.2 MB（≤80 MB ✓）。
+- 测量口径：RSS = serve 进程稳态（`ps -o rss=`），隔离 HOME/XDG 配置；PRD 原文只写「常驻内存 RSS 上限」，未规定峰值/稳态——若按索引进程峰值读，V1 38.4 MB 超 35 MB、V2 63.8 MB 达标，记录在案。
+- **修复**：修复前 V1 serve 搜索后 RSS 43.6 MB（同语料实测；只读代理在另一语料测得 58–62 MB，机制相同）——根因是每条连接 16 MB page cache ×（1 写 + 3 读）。`sqlite.rs` 新增 `open_readonly_with_cache`（cache KiB 参数，`open_readonly` 委托默认 16000）；`conn_pool.rs` 读池改为 2 条连接、每连接 2 MB（`READ_POOL_SIZE=2`、`READER_CACHE_KIB=2000`，均在 PRD §4.1 的 2–4 范围内）。修复后 V1 27.2 MB、V2 35.5 MB，查询延迟未越界（见上）。
+- 门禁：`cargo test --workspace` 306 通过 0 失败（+7），clippy `-D warnings` 零警告，`bench recall` 逐位一致，`bench hot` 持平（fast path 21/24、~4.9×、2.72 ms）。
+- 未测：大型仓（Phase 2，3 万文件）行；`bench recall` 默认 rerank=false 与生产 true 的差异仍属既有缺口。
+
+---
+
+### A11 审计 5.11（同作用域相邻小节点合并）+ rerank 默认值与生产统一
+
+**执行记录**（2026-12；5.11 由子 agent 实现、主 agent 复核；rerank 决策经维护者批准）
+
+**5.11 合并同作用域相邻过碎小节点**
+- `parse/chunker.rs`：新增 `merge_small_siblings`——分段后把「同非空作用域（如同一 impl/class）、相邻连续、各自低于 `min_non_ws_chars`、合并后 ≤ `min(target,max)`」的碎片折成一块；合并内容按源行重建（不重复 fallback 重叠行），重算 `end_line`/`non_ws_chars`/`pretokenized`；`symbol_name` 取外层作用域名（跨兄弟符号后任何单个名字都会说谎）。尾块合并同步加 `scope_label` 相等约束（防同名方法跨 impl 误拼）。顺带移除了该路径上既有的一处 `.expect()`。
+- 守卫测试 `test_pieces_of_different_symbols_never_merge` 未改动、原样通过（顶层声明无外层作用域，永不合并）。新增 4 条测试（同作用域合并、跨作用域同名方法不合并、预算触顶停止、正常大小不合并）。
+- 受控 A/B（同一工作树语料、仅 chunker 不同、baseline 二进制从 HEAD:chunker 重建）：chunks 1617→1602（−0.93%），Hit@5/MRR/nDCG/EN/ZH 逐位一致。
+- 已知取舍：合并后的块按起始行归属 `primary_symbol_id`，被合并兄弟方法的精确符号查找依赖块内容/pretokenized 文本；bench 中性。
+
+**rerank 默认值与生产统一（维护者批准：统一为生产真值）**
+- `main.rs`：`bench recall` 默认 `rerank=true`（与 `serve` 一致）；新增 `--no-rerank` 取旧基线；`--rerank` 保留为兼容参数。`bench.rs` 注释同步。
+- PRD：配置示例 `enable_rerank = true`（注明受控实测 +0.224 Hit@5）；§7.1 补一句「融合分是候选生成与排序基础，rerank 开启时随后按词法重叠重排」。
+- 固定索引受控对照（同一二进制）：rerank=false → Hit@5 0.500 / MRR 0.402 / nDCG@10 0.410（EN 0.655 19/29，ZH 0.345 10/29）；rerank=true → 0.724 / 0.583 / 0.596（EN 0.759 22/29，ZH 0.690 20/29）。Δ +0.224 / +0.181 / +0.186；P95 +0.2–0.4 ms（≈+6%）。改为默认后无参输出 `rerank=true`，`--no-rerank` 复现旧值。
+- **旧基线纠正**：此前记录的 EN 0.793 / ZH 0.345 / MRR 0.443 来自一个 1467 块的**过期索引**（bench recall 跑在既有索引上，不自动重建）。刷新后（`index --force`，1602 块）rerank=false 真值为 EN 0.655 / ZH 0.345 / Hit@5 0.500 / MRR 0.402。此后语料相关的改动必须先 `index --force` 再跑 bench。V6 行已在 §5 表中澄清。
+- AGENTS §11 的 rerank 缺口行已移除；`docs/todo-next.md` T2 标记完成。
+
+**门禁**：`cargo test --workspace` 310 通过 0 失败（+4），clippy `-D warnings` 零警告，release 构建通过；`bench hot` 持平（chunks 1602、fast path 22/24、~4.7×、2.62 ms）。
+
+---
+
+### A12 审计 5.10（cAST 递归拆分）+ 10MB 单文件内存边界实测
+
+**执行记录**（2026-12；5.10 由子 agent 实现、主 agent 复核；内存边界由只读子 agent 实测）
+
+**5.10 沿函数/类边界递归拆分**
+- `parse/chunker.rs`：分段从「按最内层符号归属 → 段内贪心行窗口」改为**递归符号森林**——`span_forest()` 由行区间推导父子（区间严格包含且最小者胜出，等价于 laminar 嵌套）；`emit_span()` 在直接子声明边界处切分并递归，容器（`impl`/`class`/`mod`）不占有内部文本，只有叶子/容器间隙才落回既有行窗口回退（PRD §5.12 的 5 行重叠保持不变）；`merge_gap_segments()` 保持既有「间隙归并」语义。5.11 的 `merge_small_siblings` 在递归分段之后照常运行。
+- 测试 +3（大符号按直接子声明边界拆分、嵌套容器递归到叶方法、嵌套兄弟之间的文本归最近非容器符号）；5.11 的三条守卫测试原样通过。
+- 受控 A/B（同一工作树语料，仅 chunker 不同，baseline 为 5.11 版本）：块表指纹（rel_path,start,end,symbol_name,non_ws,content_hash 排序后）**逐字节一致**（1619 块），Hit@5/MRR/nDCG/EN/ZH 逐位一致（0.707/0.572/0.585/0.759/0.655）。递归改造在本仓库语料上与旧行为等价；合成嵌套用例证明新路径确实按子声明边界切分。
+- 复核：递归核心（span_forest/emit_span/merge_gap_segments）逐段审阅；容器归属、间隙归并、5.11 后置合并均保持；无新依赖、无 schema。
+- 门禁：313 通过 0 失败（+3），clippy 零警告，release 构建通过；`bench hot` 持平（fast path 22/24、~5.1×、2.81 ms）。
+
+**10MB 单文件内存边界（PRD §1.4：峰值 RSS ≤150 MB）**
+- 语料：单个 10,485,962 B / 209,241 行 / 20,924 函数的 Rust 文件（唯一命名）。
+- 默认配置：`max_file_bytes=1,048,576`，大文件在 `fs::read` 之前被跳过（status=`skipped_large`），进程峰值 RSS 11 MB——**SLO 空满足，路径不可达**。
+- 调高限制（`LOCAL_ACE_WORKSPACE_MAX_FILE_BYTES=16777216`）后实际解析：峰值 RSS **601 MB（SLO 的 4×）**，索引 3.63 s，20,928 块；两份 10 MB 文件增至 605 MB（第二份仅 +32 MB，说明峰值来自单文件解析瞬态）。
+- 对照：同样 10 MB 纯文本（无 tree-sitter）峰值 158 MB；无调用边的大文件 653 MB（排除边收集是主因）。
+- 归因（代码阅读 + 对照）：tree-sitter 全文件语法树 + `AstExtractResult` 同时驻留约 436 MB；`fs::read` 整文件缓冲 10.5 MB；`Vec<Prepared>` 持有全部块/符号/调用记录（`reconcile.rs` 批处理 64 文件 × 最多 8 线程会放大）。SQLite 不是主因（cache 16 MB）。
+- 结论：PRD「流式解析 10 MB 单文件 ≤150 MB」**未实现且实测不达标**；纯文本对照 158 MB 已超 SLO，仅改 tree-sitter 无法达标。后续由 **ADR-0002** 裁定：维持默认 1 MiB 边界、不立项流式解析（见 `docs/adr-0002-large-single-file-limit.md`）。
+
+---
+
+### A13 审计 5.13（向量化面包屑 Scope）+ 10MB 流式设计调查 + 外部重构合流验证
+
+**5.13 向量化面包屑带 Scope**
+- `storage/sqlite.rs`（后经工作树内的外部重构迁至 `storage/sqlite/embeddings.rs`）：新增 `format_chunk_for_embedding_scoped(rel_path, scope, content)`，输出与 chunker `pretokenized` 逐字节一致的 `// File: <rel_path> | Scope: <parent_qualified_name>` 前缀；两条嵌入路径（`get_unembedded_chunks`、`take_outbox_batch`）都用 LEFT JOIN `symbols s → symbols p` 取 `COALESCE(p.qualified_name, '')`，同文案由既有守卫测试钉住（未改动）。旧 `format_chunk_for_embedding` 签名不变，委托空 scope。
+- 缓存键结论：`embedding_cache` 按 `content_only_hash`（裸 chunk 正文的 blake3）索引，**不含面包屑**——旧格式向量不会自动失效；已启用语义检索的旧索引升级后需一次 `index --force` 重嵌（本仓库 provider disabled，无影响；bump 键属需批准项，未做）。
+- 测试 +3（父作用域前缀、无父回退 file-only、中文正文不受影响）；`test_unembedded_and_outbox_emit_identical_embedding_text` 原样通过。bench 逐位一致（0.707/0.572/0.585，provider disabled 不参与）。
+- 注：AGENTS §8-5 文字仍写 `format_chunk_for_embedding`；现在两条路径实际共用 `format_chunk_for_embedding_scoped`，旧函数保留委托。不变式的实质（两条路径逐字节一致 + 守卫测试）未变，但条文表述已旧，待维护者决定是否改 §8 措辞。
+
+**10MB 流式解析设计调查（只读）**
+- 结论：tree-sitter 0.24.7 无 `ParseOptions`；唯一 `parser.parse` 在 `ast.rs:84`；推荐设计 A（`set_included_ranges` 按顶层项窗口增量解析，W=512KiB/CAP=1MiB，仅改 `ast.rs`，解析阶段估算 62–86 MB）。
+- 但实测底线：10 MB **纯文本**（不建树）全流程峰值已 158 MB > 150 MB，单靠分段解析无法达标。该结论被 **ADR-0002** 采纳为「维持 1 MiB、不推流式」的决策依据。
+
+**外部重构合流验证**
+- 代理返回后，工作树出现一次外部并行重构（sqlite/resolver/mcp_server/embed 模块化拆分、`.gitattributes`、ADR-0002；非本会话代理所为）。主 agent 复核：本会话全部改动（5.9/5.10/5.11/rerank/内存修复/5.13/watcher 队列）均存活；修复合流引入的 2 处编译问题——`CrateLayout.roots` 跨同级测试模块可见性（`pub(super)`）、`ReadPoolInner.capacity` 仅在 cfg(test) 使用（删除，测试改用 `idle_len()`）。
+- 合流后门禁：`cargo test --workspace` **320 通过 0 失败**，clippy 零警告，release 构建通过。
+- 合流后基准（fresh index，语料因拆分变化、不可与拆分前数字直接比较）：1619→1663 块；Hit@5 0.759 / MRR 0.569 / nDCG@10 0.589（EN 0.793 23/29、ZH 0.724 21/29）；`bench hot` fast path 24/24、row fetch 5.5×、vector 2.68 ms。
 
 ---
 
@@ -491,10 +577,10 @@ else if lower.starts_with("refactor") || lower.starts_with("perf") ... Some("ref
 
 | 项 | 为什么 |
 |---|---|
-| 10 MB 单文件 RSS ≤150 MB（V1） | `max_file_bytes` 默认 1 MiB 让这条路径不可达，"流式解析"不存在。B2 只解决读文件那一半，解析侧仍是整文件进内存 |
-| Tier B 在 ≥20 000 块上的表现（V3） | 现语料最大 1 180 块，升级分支只有单测覆盖。A4/A5 的任何结论在这之前都是推测 |
+| 10 MB 单文件 RSS ≤150 MB（V1） | **已实测（A12）：601 MB，超限 4×**；纯文本对照 158 MB。**ADR-0002 已裁定维持 1 MiB 默认、不推流式解析**，该 SLO 行按 ADR 不承诺 |
+| ~~Tier B 在 ≥20 000 块上的表现（V3）~~ **已实测（N8）** | `/tmp/realrepo`（1,556 文件 / 24,811 块 / 1024-dim f16）端到端实测通过：升档 `0.94 s`、`ann_tier_b.bin` `48.90 MiB`、删文件首响应 `20.29 ms` + 后台重建 `350.2 ms`、稳态 `serve` 峰值 RSS `214.1 MiB`（≤ 350 MB）、冷查询 P95 `61.50 ms`（≤ 150 ms）、向量扫描 `2.85 ms/query`（< 6 ms），详见 `docs/perf-analysis.md` §8 |
 | `bench scip` 真值仓（A7 的前置） | 真值 JSON 格式未定，先定格式再接仓 |
-| 召回 Hit@5 到底是 0.638 还是 0.621（V6） | `--rerank` 默认值不同导致两组数字，未做受控对照。任何"优化后召回提升了"的说法在 V6 澄清前都不可信 |
+| ~~召回 Hit@5 到底是 0.638 还是 0.621（V6）~~ **已澄清（A11）** | 固定索引受控对照：rerank=false Hit@5 0.500 vs rerank=true 0.724，差异来自配置而非噪声；旧 0.638/0.621 还叠加过期索引因素（bench recall 跑在既有索引上，需先 `index --force`） |
 
 ---
 

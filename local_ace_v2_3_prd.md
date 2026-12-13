@@ -47,7 +47,7 @@ Local-ACE 是一款**零外部数据库、完全本地运行、亚百毫秒响�
 
 * **单二进制体积**：默认静态发行包（含 Linux musl）严格控制在 $18\text{–}25\text{ MB}$（v2.3 起默认内嵌 RTen 引擎，Windows MSVC 实测 $22.1\text{ MB}$，仍在 SLO 区间内）。
 
-* **大文件内存边界**：流式解析 $10\text{ MB}$ 单文件时峰值 RSS 严格控制在 $150\text{ MB}$ **以内**。
+* **大文件内存边界**：常规源码单文件解析上限默认 $1\text{ MiB}$（`workspace.max_file_bytes`，超大/生成单文件默认跳过以保护内存与召回质量），单符号源码直读走 O(1) 字节偏移寻址（见 ADR-0002）。
 
 ## 2. 系统架构、工作区解析与 3-Crate 工程结构
 
@@ -205,9 +205,10 @@ max_chunks_per_file = 3
 default_peek_tokens = 600
 default_full_tokens = 4000
 enable_path_compression = true
-# 阶段三实验性开关（默认关闭，仅在 bench 证明净收益后开启）
+# 阶段三开关：rerank 默认开启（受控 bench 实测 Hit@5 +0.224，dev 与 serve 同值）；
+# query decomposition 默认关闭
 enable_query_decomposition = false
-enable_rerank = false
+enable_rerank = true
 
 [storage_tier]
 upgrade_chunk_threshold = 20000   # 带迟滞区间防止临界点反复抖动
@@ -561,6 +562,8 @@ CREATE TABLE IF NOT EXISTS outbox_events (
 $$
 \text{Score}(c) = \sum_{r \in \{\text{lex}, \text{sem}, \text{sym}\}} \frac{w_r}{k + \text{rank}_r(c)} + B_{\text{exact}}(c)
 $$
+
+融合分是候选生成与排序基础；`enable_rerank`（默认开启，CLI 与 `serve` 同值）随后按查询词法在对候选上重排，关闭时融合分即最终排序。
 
 ### 7.2 覆盖率感知贪心装箱与路径前缀压缩
 

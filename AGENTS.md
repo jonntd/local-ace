@@ -188,7 +188,7 @@ CI 是权威门禁，本地命令必须与 CI 一致（§6.1）。提交前在�
 2. **缓存键用调用方传入的原始 `mode`，不用规范化后的值。** 未知 mode 会回退 hybrid 并在回复前加 `@note`；若用规范化值做键，这条提示会存进 `hybrid` 槽位，再被合法 hybrid 查询复读。由 `test_unknown_search_mode_is_reported_and_falls_back` 钉住。
 3. **索引脏（`dirty` 非空）时不得缓存回复。** 陈旧横幅与时间相关，无法重放；被缓存的横幅会比事实活得更久。
 4. **存在但解析失败的配置文件：报错并保持字节不变。** 不要 `unwrap_or_default()` 后写回，那会静默抹掉用户全部设置。由 `test_unparseable_config_is_refused_not_overwritten` 钉住。
-5. **两条嵌入路径都必须走 `format_chunk_for_embedding`**：冷启动索引与增量 outbox 抽取。两者不一致时，两批向量落在不同空间，相似度退化成噪声。由 `test_unembedded_and_outbox_emit_identical_embedding_text` 钉住。
+5. **两条嵌入路径都必须走 `format_chunk_for_embedding_scoped`**（旧 `format_chunk_for_embedding` 保留为委托空 scope 的兼容入口）：冷启动索引与增量 outbox 抽取。两者不一致时，两批向量落在不同空间，相似度退化成噪声。由 `test_unembedded_and_outbox_emit_identical_embedding_text` 钉住。
 6. **改 DDL 必须 bump `CURRENT_SCHEMA_VERSION`。** 版本不匹配是硬错误并提示 `index --force`；静默按旧布局读取只会产出错误答案，而不是失败。
 7. **诊断工具不得产生状态。** `doctor` 以只读方式打开数据库，向上找最近的已存在目录做写探测，而不是 `create_dir_all`——它不能在只被要求「看一眼」的仓库里留下空 `.local-ace/`。
 8. **缓存与快路径必须是分数中性的。** 把 Hit@5 挪动的性能改动，本质是检索改动披了性能外衣。跑 `bench recall`，指标应逐位一致。
@@ -237,8 +237,8 @@ cargo run -- import-scip <dump.scip> --root .
 | CI 已定义但尚未接入 | 仓库无 remote，`.github/workflows/ci.yml` 不会自动触发；接入 GitHub 后按 §6.1 生效 | 接入前以本地命令为门禁，不得因「CI 会兜底」省略验证 |
 | 无 `cargo fmt` 门禁 | 全库 274 处未格式化，格式不被强制 | 待办：先提交一次纯格式化改动，再在 CI 增加该步骤 |
 | 语义检索默认关闭（`embedding.provider = "disabled"`） | 向量通道及其约 2700 行开箱不运行；开启后本仓库实测 +0.086 Hit@5，但需下载模型 | 保持显式 opt-in；`doctor` 与 `index` 各打一行提示 |
-| `bench recall` 的 `--rerank` 默认 `false`，生产默认 `true` | 对外引用的基准数字不是发布配置的数字 | 待统一 |
 | 行尾混用：`main.rs`、`reconcile.rs`、`packer.rs`、`chunker.rs`、`compression.rs` 及数个 TOML 为 CRLF | 整文件重写会显示成数百行 diff | 判 diff 真伪用 `git diff --ignore-cr-at-eol`；不在无关改动里修行尾 |
 | 未解析调用边仍在 `edges` 里（`dst_symbol_id IS NULL`），本仓库约占 85% | 6 个 COUNT 查询耗时偏高；删掉可 0.85 ms → 0.11 ms | 前提是先把 `doctor` 的 `edges_bare_resolvable` 改成 reconcile 期计数器 |
 | `tools/ace_playground.py` 被 `.git/info/exclude` 排除 | 换机器或重新 clone 会丢 | 移入版本控制或删除 |
+| 大文件流式解析不存在：10 MB 单文件实测峰值 RSS 601 MB；纯文本对照 158 MB 已超 PRD §1.4 的 150 MB | 大文件内存边界不达标 | 已按 `docs/adr-0002-large-single-file-limit.md` 裁定：维持默认 1 MiB 边界，不推流式解析 |
 | watcher 没有健康信号：平台 backend 停止投递事件时，索引只是不再更新，没有任何报错 | 只能靠 `ace_workspace_status` 的 revision 不动来间接发现 | 未做：需要 backend 存活回调，或定期做一次有节流的全量 stat 对账 |
