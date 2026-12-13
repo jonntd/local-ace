@@ -28,11 +28,14 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.os }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
 
       # Build first so a compile error is reported as one, not as a lint failure.
       - name: Build
@@ -43,6 +46,9 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Test (no default features)
+        run: cargo test --workspace --no-default-features
 
   release:
     name: release artifact
