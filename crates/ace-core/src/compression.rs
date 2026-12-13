@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::text::is_cjk;
+
 pub fn estimate_tokens(text: &str) -> usize {
     let mut ascii = 0usize;
     let mut cjk = 0usize;
@@ -7,11 +9,7 @@ pub fn estimate_tokens(text: &str) -> usize {
     for ch in text.chars() {
         if ch.is_ascii() {
             ascii += 1;
-        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
-            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
-            || ('\u{3040}'..='\u{30FF}').contains(&ch)
-            || ('\u{AC00}'..='\u{D7AF}').contains(&ch)
-        {
+        } else if is_cjk(ch) {
             cjk += 1;
         } else {
             other += 1;

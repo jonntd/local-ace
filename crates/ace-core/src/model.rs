@@ -16,7 +16,6 @@ pub struct SymbolRecord {
     pub start_byte: usize,
     pub end_byte: usize,
     pub arity: Option<u32>,
-    pub scip_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,8 +27,6 @@ pub struct ChunkRecord {
     pub symbol_name: String,
     pub start_line: u32,
     pub end_line: u32,
-    pub start_byte: usize,
-    pub end_byte: usize,
     pub non_ws_chars: usize,
     pub content: String,
     pub pretokenized: String,
@@ -63,7 +60,6 @@ pub struct SearchHit {
     pub symbol_id: Option<i64>,
     pub rel_path: String,
     pub symbol_name: String,
-    pub signature: String,
     pub start_line: u32,
     pub end_line: u32,
     pub content: String,

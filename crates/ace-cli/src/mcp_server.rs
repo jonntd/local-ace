@@ -2,20 +2,23 @@ use ace_core::config::{
     ensure_git_info_exclude, load_config, resolve_index_paths, validate_workspace_root, AceConfig,
 };
 use ace_engine::embed::client::EmbeddingClient;
-use ace_engine::git::scanner::{current_head, scan_git_history};
+use ace_engine::git::scanner::scan_git_history;
 use ace_engine::graph::pagerank::personalized_pagerank;
 use ace_engine::retrieval::packer::{format_full, format_peek};
 use ace_engine::retrieval::pipeline::{search_codebase_with_embedder, SearchOptions};
-use ace_engine::storage::ann_tier_b::VectorIndex;
+use ace_engine::storage::ann_tier_b::{
+    open_vector_index, TierBPartitionedIndex, VectorIndex, STORAGE_TIER_META_KEY,
+};
 use ace_engine::storage::sqlite::SqliteStore;
 use ace_engine::sync::reconcile::reconcile_workspace;
 use ace_engine::sync::watcher::{spawn_background_watcher, DirtyTracker, WatcherHandle};
+use crate::conn_pool::{drain_outbox, ReadPool, WriteContext, WriteQueue, READ_POOL_SIZE};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Cache of *formatted* search replies, keyed by everything that shapes the output.
@@ -120,22 +123,30 @@ struct RelatedGraphCache {
 
 struct WorkspaceSession {
     workspace_root: PathBuf,
-    tier_b_path: PathBuf,
     cfg: AceConfig,
-    write_store: SqliteStore,
-    read_store: SqliteStore,
+    /// PRD §4.1: the write connection lives on its own thread; all writes --
+    /// tool calls and the watcher's background reindex alike -- go through this
+    /// queue.
+    writer: WriteQueue,
+    /// PRD §4.1: 2-4 read-only connections, handed out round-robin.
+    read_pool: ReadPool,
     dirty: DirtyTracker,
     synced_revision: u64,
     _watcher: WatcherHandle,
     embed_client: Option<Arc<EmbeddingClient>>,
     vec_index: Option<VectorIndex>,
+    /// PRD 4.14: while a degraded Tier B rebuild runs in the background, this yields the
+    /// finished index so the session can swap it in on the next tool call.
+    tier_b_rebuild: Option<std::sync::mpsc::Receiver<TierBPartitionedIndex>>,
+    /// Why the session currently serves a degraded tier; surfaced by `ace_workspace_status`.
+    degraded_reason: Option<String>,
     related_graph_cache: Option<RelatedGraphCache>,
     search_cache: SearchCache,
     startup_error: Option<String>,
 }
 
 impl WorkspaceSession {
-    fn open(workspace_root: PathBuf, rt: &tokio::runtime::Runtime) -> Result<Self> {
+    fn open(workspace_root: PathBuf, rt: &Arc<tokio::runtime::Runtime>) -> Result<Self> {
         let cfg = load_config(&workspace_root);
         if cfg.workspace.auto_git_exclude {
             ensure_git_info_exclude(&workspace_root);
@@ -143,6 +154,9 @@ impl WorkspaceSession {
         let (db_path, tier_b_path) = resolve_index_paths(&workspace_root, &cfg);
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
+            // Panics from here on land in `<index dir>/server.log`; installed by
+            // `run_stdio_server` before the first session opens.
+            set_server_log_dir(Some(parent.to_path_buf()));
         }
 
         let mut store = SqliteStore::open(&db_path)?;
@@ -157,30 +171,23 @@ impl WorkspaceSession {
             }
         };
         if startup_error.is_none() {
-            let head = current_head(&workspace_root);
-            let last_head = store.get_meta("git_head").ok().flatten();
-            if head.is_some() && head != last_head {
-                match scan_git_history(&mut store, &workspace_root, &cfg.git) {
-                    Ok(rep) => {
-                        if let Some(h) = head {
-                            let _ = store.set_meta("git_head", &h);
-                        }
-                        eprintln!(
-                            "git history: {} commits, {} decisions, {} co-change pairs",
-                            rep.commits_scanned, rep.decisions_recorded, rep.cochange_pairs
-                        );
-                    }
-                    Err(e) => eprintln!("[ERR_GIT_SCAN] git history scan failed: {:#}", e),
+            // No HEAD comparison here: `scan_git_history` owns that decision so `serve` and
+            // `index` cannot drift apart. A skipped scan opens no write transaction, so this
+            // costs one repo open per start and leaves the index untouched.
+            match scan_git_history(&mut store, &workspace_root, &cfg.git) {
+                Ok(rep) if !rep.skipped => {
+                    // `scan_git_history` records `git_head` itself, inside the transaction
+                    // that wrote the decisions and co-change pairs. Writing it here as well
+                    // would let a partially-applied scan look complete.
+                    eprintln!(
+                        "git history: {} commits, {} decisions, {} co-change pairs",
+                        rep.commits_scanned, rep.decisions_recorded, rep.cochange_pairs
+                    );
                 }
+                Ok(_) => {}
+                Err(e) => eprintln!("[ERR_GIT_SCAN] git history scan failed: {:#}", e),
             }
         }
-        let watcher = spawn_background_watcher(
-            workspace_root.clone(),
-            db_path.clone(),
-            cfg.clone(),
-            dirty.clone(),
-        );
-
         let embed_client: Option<Arc<EmbeddingClient>> = EmbeddingClient::new(cfg.embedding.clone())
             .ok()
             .filter(|c| c.is_enabled())
@@ -192,19 +199,29 @@ impl WorkspaceSession {
                 Ok(n) => eprintln!("outbox: embedded {} queued chunk(s)", n),
                 Err(e) => eprintln!("[ERR_OUTBOX] outbox drain failed: {:#}", e),
             }
+        } else if let Ok(n) = store.clear_outbox() {
+            // Nothing can drain the queue without a client, so rows queued by an earlier
+            // enabled run would otherwise be reported as pending forever by
+            // `ace_workspace_status`. Vectors are untouched; they live in `embedding_cache`.
+            if n > 0 {
+                eprintln!("outbox: dropped {} row(s) queued while a provider was enabled", n);
+            }
         }
 
+        // PRD 4.14/4.15: a corrupt Tier B file or a backlogged outbox degrades to Tier A
+        // service instead of blocking the first `tools/call` on a k-means rebuild. The
+        // rebuild itself runs on a background thread and is polled on every tool call.
+        let mut degraded_reason: Option<String> = None;
+        let mut tier_b_rebuild: Option<std::sync::mpsc::Receiver<TierBPartitionedIndex>> = None;
         let vec_index: Option<VectorIndex> = if embed_client.is_some() {
             if let Ok(mem_store) = store.load_vector_store(&cfg.embedding.model) {
-                if !mem_store.is_empty() {
-                    Some(VectorIndex::build_with_hysteresis(
-                        mem_store,
-                        tier_b_path.exists(),
-                        &cfg.storage_tier,
-                        &tier_b_path,
-                    ))
-                } else {
+                if mem_store.is_empty() {
                     None
+                } else {
+                    let state = open_vector_index(&store, mem_store, &cfg, &tier_b_path);
+                    degraded_reason = state.degraded_reason;
+                    tier_b_rebuild = state.rebuild_rx;
+                    Some(state.index)
                 }
             } else {
                 None
@@ -213,20 +230,53 @@ impl WorkspaceSession {
             None
         };
 
-        let read_store = SqliteStore::open_readonly(&db_path)?;
+        let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
+        // Startup work above ran on the main thread; from here on the write
+        // connection lives only on the writer thread (PRD §4.1).
+        let writer = WriteQueue::spawn(
+            store,
+            WriteContext {
+                workspace_root: workspace_root.clone(),
+                cfg: cfg.clone(),
+                tier_b_path: tier_b_path.clone(),
+                rt: rt.clone(),
+                embed_client: embed_client.clone(),
+            },
+        )?;
+        // The watcher reindexes through the same queue as tool calls, so the
+        // process has exactly one write connection (PRD §4.1).
+        let watcher = spawn_background_watcher(
+            workspace_root.clone(),
+            cfg.clone(),
+            dirty.clone(),
+            Arc::new(writer.clone()),
+        );
+        // Events that landed between the startup walk and the watch
+        // registration produced no notification. This second walk closes that
+        // window; when nothing changed it only stats each tracked file and
+        // writes nothing (invariant §8-10).
+        match writer.reconcile() {
+            Ok(rep) => {
+                if rep.added_or_updated > 0 || rep.deleted > 0 {
+                    dirty.bump_revision();
+                }
+            }
+            Err(e) => eprintln!("[ERR_RECONCILE] startup follow-up reconcile failed: {:#}", e),
+        }
         let synced_revision = dirty.revision();
         let search_cache = SearchCache::new(cfg.retrieval.search_cache_entries);
         Ok(Self {
             workspace_root,
-            tier_b_path,
             cfg,
-            write_store: store,
-            read_store,
+            writer,
+            read_pool,
             dirty,
             synced_revision,
             _watcher: watcher,
             embed_client,
             vec_index,
+            tier_b_rebuild,
+            degraded_reason,
             related_graph_cache: None,
             search_cache,
             startup_error,
@@ -332,10 +382,102 @@ fn read_next_utf8_line<R: BufRead>(
     }
 }
 
+/// Where panics get appended while `serve` runs. `None` until a workspace opens.
+static SERVER_LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn set_server_log_dir(dir: Option<PathBuf>) {
+    *SERVER_LOG_DIR.lock().unwrap_or_else(|p| p.into_inner()) = dir;
+}
+
+/// Rotate `server.log` to `server.log.1` past 1 MiB: enough for years of one-line panics,
+/// small enough that the log never competes with the index for disk. Best effort -- a
+/// rotation failure must not stop the panic line itself from being written.
+fn rotate_log_if_huge(path: &Path) {
+    const MAX_LOG_BYTES: u64 = 1 << 20;
+    if std::fs::metadata(path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+}
+
+fn append_server_log_line(line: &str) {
+    // `unwrap_or_else(into_inner)`: a poisoned lock only means another thread panicked while
+    // holding it; that thread's log line matters as much as ours.
+    let Some(dir) = SERVER_LOG_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+        return;
+    };
+    let path = dir.join("server.log");
+    rotate_log_if_huge(&path);
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| writeln!(f, "{}", line));
+}
+
+/// `SystemTime` seconds to `YYYY-MM-DDTHH:MM:SSZ`. The serve log needs day precision and no
+/// date crate is in the dependency tree, so this is the manual civil-calendar conversion
+/// (Hinnant's `civil_from_days`); it is only correct for post-1970 timestamps, which is all
+/// `SystemTime::now()` can produce here.
+fn format_utc_timestamp(epoch: u64) -> String {
+    let days = epoch / 86_400;
+    let secs = epoch % 86_400;
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year,
+        month,
+        day,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Appends every server panic to `<workspace>/.local-ace/server.log`.
+///
+/// An MCP server speaks JSON-RPC on stdout, so the default hook's stderr print vanishes with
+/// whatever terminal last launched the client -- on a stdio transport a crash is usually
+/// invisible. The file keeps a timestamped record reachable without reproducing the crash.
+/// The previous hook still runs afterwards: stderr keeps its behaviour, the file gains one.
+pub fn install_server_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| format_utc_timestamp(d.as_secs()))
+            .unwrap_or_else(|_| "?".to_string());
+        append_server_log_line(&format!("{ts} PANIC {message} at {location}"));
+        previous(info);
+    }));
+}
+
 pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: bool) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    install_server_panic_hook();
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
 
     let mut session: Option<WorkspaceSession> = match explicit_root {
         Some(ws) => Some(WorkspaceSession::open(ws, &rt)?),
@@ -406,7 +548,12 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                                         .map(|s| s.workspace_root == valid_ws)
                                         .unwrap_or(false);
                                     if !already_active {
-                                        // Drop old session first so WatcherHandle stops and SQLite closes cleanly.
+                                        // Replace the session before opening the new one so the
+                                        // old writer queue is closed first. `WatcherHandle::drop`
+                                        // only signals the worker (it does not join); a stopping
+                                        // worker is already past its last reconcile, and the new
+                                        // root has its own index file, so the two sessions cannot
+                                        // contend for the same database.
                                         session = None;
                                         match WorkspaceSession::open(valid_ws, &rt) {
                                             Ok(new_sess) => {
@@ -507,7 +654,7 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                 }
 
                 let (text, is_error) = if let Some(sess) = session.as_mut() {
-                    sess.sync_if_revision_changed(&rt);
+                    sess.sync_if_revision_changed();
                     sess.dispatch_tool(name, &args, &rt)
                 } else {
                     (
@@ -544,84 +691,78 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
     Ok(())
 }
 
-/// Embed everything the outbox still holds, clearing each entry as its vector lands.
-///
-/// This is the "self-heal" half of the outbox pattern: entries are written when a chunk is
-/// created and removed only once the vector exists, so an interrupted run is completed by
-/// the next one instead of being silently skipped.
-fn drain_outbox(
-    store: &mut SqliteStore,
-    client: &Arc<EmbeddingClient>,
-    cfg: &AceConfig,
-    rt: &tokio::runtime::Runtime,
-    max_chunks: usize,
-) -> Result<usize> {
-    store.prune_outbox()?;
-    let mut total = 0usize;
-    loop {
-        let batch = store.take_outbox_batch(512)?;
-        if batch.is_empty() {
-            break;
-        }
-        let items: Vec<(Vec<u8>, String)> = batch
-            .into_iter()
-            .map(|(_, hash, content)| (hash, content))
-            .collect();
-        let mut written = 0usize;
-        rt.block_on(client.embed_chunks_streaming(&items, &mut |part| {
-            written += store.insert_embeddings_batch(&cfg.embedding.model, &part)?;
-            Ok(())
-        }))?;
-        total += written;
-        let cleared = store.clear_embedded_outbox(&cfg.embedding.model)?;
-        // Nothing could be cleared: the queue would be handed back unchanged on the next
-        // iteration, so stop rather than spin.
-        if cleared == 0 || total >= max_chunks {
-            break;
-        }
-    }
-    Ok(total)
-}
-
 impl WorkspaceSession {
     /// Refresh derived in-memory structures (related graph cache, outbox vectors, vector index)
     /// when the background watcher has committed a newer index revision. Returns `true` if a
     /// refresh actually ran.
-    fn sync_if_revision_changed(&mut self, rt: &tokio::runtime::Runtime) -> bool {
+    fn sync_if_revision_changed(&mut self) -> bool {
         let cur_rev = self.dirty.revision();
         if cur_rev == self.synced_revision {
             return false;
         }
         self.synced_revision = cur_rev;
-        self.refresh_derived_state(rt);
+        self.refresh_derived_state();
         true
     }
 
-    fn refresh_derived_state(&mut self, rt: &tokio::runtime::Runtime) {
+    fn refresh_derived_state(&mut self) {
         self.related_graph_cache = None;
-        if let Some(client) = self.embed_client.as_ref() {
-            if let Err(e) = drain_outbox(&mut self.write_store, client, &self.cfg, rt, usize::MAX) {
+        if self.embed_client.is_some() {
+            if let Err(e) = self.writer.drain_outbox() {
                 eprintln!("[ERR_OUTBOX] outbox drain failed: {:#}", e);
             }
-            if let Ok(mem_store) = self.read_store.load_vector_store(&self.cfg.embedding.model) {
+            if let Ok(mem_store) = self
+                .read_pool
+                .get()
+                .load_vector_store(&self.cfg.embedding.model)
+            {
                 if mem_store.is_empty() {
                     self.vec_index = None;
+                    self.tier_b_rebuild = None;
+                    self.degraded_reason = None;
                 } else {
-                    let was_b = matches!(self.vec_index, Some(VectorIndex::TierB(_)));
-                    self.vec_index = Some(VectorIndex::build_with_hysteresis(
-                        mem_store,
-                        was_b,
-                        &self.cfg.storage_tier,
-                        &self.tier_b_path,
-                    ));
+                    let state = self.writer.open_vector_index(mem_store);
+                    // Any in-flight rebuild was built from an older snapshot; dropping its
+                    // receiver abandons it (the thread sends into a closed channel). A
+                    // fresh one was spawned above if the tier is still degraded.
+                    self.vec_index = Some(state.index);
+                    self.tier_b_rebuild = state.rebuild_rx;
+                    self.degraded_reason = state.degraded_reason;
                 }
             }
         }
     }
 
+    /// PRD 4.14: swap in the background-rebuilt Tier B index as soon as it lands. Called on
+    /// every dispatch so the swap happens without waiting for a revision bump.
+    fn poll_tier_b_rebuild(&mut self) {
+        let Some(rx) = self.tier_b_rebuild.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(idx) => {
+                self.tier_b_rebuild = None;
+                self.degraded_reason = None;
+                if let Err(e) = self.writer.set_meta(STORAGE_TIER_META_KEY, "tier_b") {
+                    eprintln!("[ERR_TIER] could not record the recovered tier: {e:#}");
+                }
+                self.vec_index = Some(VectorIndex::TierB(idx));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The thread died without delivering (spawn failed or panicked mid-build):
+                // stay degraded and let the next revision refresh retry.
+                self.tier_b_rebuild = None;
+            }
+        }
+    }
+
     fn dispatch_tool(&mut self, name: &str, args: &Value, rt: &tokio::runtime::Runtime) -> (String, bool) {
+        // PRD 4.14: a background Tier B rebuild that finished between calls swaps in here,
+        // before any tool can read the stale degraded index.
+        self.poll_tier_b_rebuild();
         let workspace_root = &self.workspace_root;
-        let store = &self.read_store;
+        let store = self.read_pool.get();
         let cfg = &self.cfg;
         let dirty = &self.dirty;
         let embed_client = self.embed_client.as_ref();
@@ -1086,7 +1227,7 @@ impl WorkspaceSession {
                 // RelatedGraphCache). Updating `self.synced_revision` immediately afterwards
                 // ensures we do not trigger a redundant second outbox drain + vector rebuild
                 // on the very next tool call.
-                match reconcile_workspace(&mut self.write_store, &self.workspace_root, &self.cfg) {
+                match self.writer.reconcile() {
                     Ok(report) => {
                         if report.added_or_updated > 0 || report.deleted > 0 {
                             self.dirty.bump_revision();
@@ -1095,17 +1236,37 @@ impl WorkspaceSession {
                     }
                     Err(e) => return (e.to_string(), true),
                 }
-                self.refresh_derived_state(rt);
+                self.refresh_derived_state();
             }
-            match self.read_store.stats(
+            match self.read_pool.get().stats(
                 &self.workspace_root.to_string_lossy(),
                 &self.cfg.embedding.provider,
                 self.dirty.len(),
             ) {
                 Ok(st) => {
                     let mut v = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
-                    if let (Some(err), Some(obj)) = (self.startup_error.as_deref(), v.as_object_mut()) {
-                        obj.insert("startup_error".to_string(), json!(err));
+                    if let Some(obj) = v.as_object_mut() {
+                        if let Some(err) = self.startup_error.as_deref() {
+                            obj.insert("startup_error".to_string(), json!(err));
+                        }
+                        // `stats()` derives `storage_tier` from chunk counts; the session
+                        // knows what is actually being served and, while degraded, why
+                        // (PRD 4.14/4.15). Surface both instead of the estimate.
+                        match &self.vec_index {
+                            Some(VectorIndex::TierB(_)) => {
+                                obj.insert("storage_tier".to_string(), json!("tier_b_partitioned_ann"));
+                            }
+                            Some(VectorIndex::TierA(_)) => {
+                                if let Some(reason) = self.degraded_reason.as_deref() {
+                                    obj.insert(
+                                        "storage_tier".to_string(),
+                                        json!("tier_a_sqlite_simd (degraded)"),
+                                    );
+                                    obj.insert("degraded_reason".to_string(), json!(reason));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     (serde_json::to_string_pretty(&v).unwrap_or_default(), false)
                 }
@@ -1207,16 +1368,31 @@ fn read_symbol_slice(
     if !canon.starts_with(&root_canon) {
         return Err(ace_core::error::AceError::PathTraversal(sym.rel_path.clone()));
     }
-    let bytes = match std::fs::read(&canon) {
-        Ok(b) => b,
+    // Seek straight to the slice instead of reading the whole file: a 400-byte symbol body
+    // in a 50 MB vendored file must stay a 400-byte read. The file length alone rejects
+    // stale offsets, and a concurrent truncation between the check and the read surfaces as
+    // an `UnexpectedEof` that maps to the same "offsets no longer valid" answer.
+    let mut file = match std::fs::File::open(&canon) {
+        Ok(f) => f,
         Err(_) => return Ok(None),
     };
-    if sym.start_byte > sym.end_byte || bytes.len() < sym.end_byte {
+    let len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return Ok(None),
+    };
+    if sym.start_byte > sym.end_byte || (len as usize) < sym.end_byte {
         return Ok(None);
     }
-    let slice = &bytes[sym.start_byte..sym.end_byte];
+    let mut bytes = vec![0u8; sym.end_byte - sym.start_byte];
+    use std::io::{Read, Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(sym.start_byte as u64)).is_err() {
+        return Ok(None);
+    }
+    if file.read_exact(&mut bytes).is_err() {
+        return Ok(None);
+    }
     // Invalid UTF-8 at either boundary means the slice no longer lines up with the file.
-    let Ok(text) = std::str::from_utf8(slice) else {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(None);
     };
     // Line-count consistency: the slice should span exactly the recorded line range. One line
@@ -1558,6 +1734,116 @@ mod tests {
         );
     }
 
+    fn symbol_record(rel_path: &str, name: &str, kind: &str, body: &str, start_byte: usize) -> ace_core::model::SymbolRecord {
+        let text = body.as_bytes();
+        ace_core::model::SymbolRecord {
+            id: 1,
+            file_id: 1,
+            rel_path: rel_path.to_string(),
+            parent_symbol_id: None,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: kind.to_string(),
+            signature: String::new(),
+            visibility: "public".to_string(),
+            start_line: 1,
+            end_line: text.iter().filter(|b| **b == b'\n').count() as u32 + 1,
+            start_byte,
+            end_byte: start_byte + text.len(),
+            arity: None,
+        }
+    }
+
+    /// The slice reader seeks instead of slurping: a huge file must not be read in full, and
+    /// stale offsets past EOF must be answered from the file length alone. Both properties
+    /// are pinned by refusing offsets that no longer fit and returning the exact slice for
+    /// offsets that do.
+    #[test]
+    fn test_read_symbol_slice_seeks_to_the_byte_range() {
+        let dir = std::env::temp_dir().join(format!("ace_slice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.rs");
+        let pad = "// padding line\n".repeat(10_000);
+        let body = "fn target() {\n    1\n}\n";
+        std::fs::write(&file, format!("{pad}{body}{pad}")).unwrap();
+
+        let start = pad.len();
+        let sym = symbol_record("big.rs", "target", "function", body, start);
+        let got = read_symbol_slice(&dir, &sym).unwrap();
+        assert_eq!(got.as_deref(), Some(body), "the slice must come back byte-exact");
+
+        // Offsets past EOF mean the file changed; the caller falls back to the chunk cache.
+        let file_len = pad.len() * 2 + body.len();
+        let mut stale = symbol_record("big.rs", "target", "function", body, start);
+        stale.end_byte = file_len + 10;
+        assert_eq!(read_symbol_slice(&dir, &stale).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The serve log has no date dependency in the tree; the manual civil-calendar
+    /// conversion is pinned to two known instants, including one past a leap day.
+    #[test]
+    fn test_utc_timestamp_matches_known_instants() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+        // 2024-02-29: the leap day the era arithmetic must not skip.
+        assert_eq!(format_utc_timestamp(1_709_164_800), "2024-02-29T00:00:00Z");
+    }
+
+    /// The hook is process-global and `SERVER_LOG_DIR` is shared, so the tests that touch
+    /// either hold this lock: parallel test threads would otherwise steal each other's
+    /// panic hook or log directory.
+    static SERVER_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_a_panic_while_serving_is_appended_to_the_workspace_log() {
+        let _guard = SERVER_LOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("ace_panic_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {})); // silence stderr for this test
+        set_server_log_dir(Some(dir.clone()));
+        install_server_panic_hook();
+        let _ = std::panic::catch_unwind(|| panic!("boom from the hook test"));
+        std::panic::set_hook(original);
+        set_server_log_dir(None);
+
+        let log = std::fs::read_to_string(dir.join("server.log")).unwrap();
+        assert!(log.contains("PANIC boom from the hook test"), "{log}");
+        assert!(log.contains(" at "), "the location must be recorded: {log}");
+        // Timestamp shape: `2024-02-29T00:00:00Z `.
+        assert!(
+            log.starts_with(char::is_numeric),
+            "the line opens with the UTC timestamp: {log}"
+        );
+        assert!(log.contains('T') && log.ends_with('\n'), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_the_serve_log_rotates_past_one_mebibyte() {
+        let _guard = SERVER_LOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("ace_rotate_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.log");
+        std::fs::write(&path, "x".repeat((1 << 20) + 1)).unwrap();
+
+        rotate_log_if_huge(&path);
+        assert!(!path.exists(), "the oversized log is moved away");
+        assert!(dir.join("server.log.1").exists(), "the old content survives rotation");
+
+        // Below the cap nothing moves: rotation must not touch a healthy log.
+        std::fs::write(&path, "small").unwrap();
+        rotate_log_if_huge(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "small");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_outline_needs_path_or_symbol_ids() {
         assert_eq!(
@@ -1747,10 +2033,12 @@ name = "probe"
         std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}
 ").unwrap();
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
         let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
         let initial_rev = sess.synced_revision;
 
@@ -1774,7 +2062,7 @@ name = "probe"
         assert!(sess.synced_revision > initial_rev);
 
         // Next call must NOT see a stale revision mismatch and redundantly rebuild.
-        assert!(!sess.sync_if_revision_changed(&rt));
+        assert!(!sess.sync_if_revision_changed());
 
         let (text, err) = sess.dispatch_tool(
             "ace_codebase_search",

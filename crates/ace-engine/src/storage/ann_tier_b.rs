@@ -362,7 +362,7 @@ impl VectorIndex {
         currently_tier_b: bool,
         cfg: &StorageTierConfig,
         tier_b_path: &Path,
-    ) -> Self {
+    ) -> TierOutcome {
         let count = store.len();
         let use_tier_b = if currently_tier_b {
             count >= cfg.downgrade_chunk_threshold
@@ -375,27 +375,204 @@ impl VectorIndex {
             // k-means build ran again on every launch.
             if let Ok(loaded) = TierBPartitionedIndex::load_from_disk(tier_b_path, cfg.tier_b_probe) {
                 if loaded.matches_store(&store, cfg.tier_b_partitions) {
-                    return VectorIndex::TierB(loaded);
+                    return TierOutcome {
+                        index: VectorIndex::TierB(loaded),
+                        rebuild: None,
+                    };
                 }
             }
-            let idx = TierBPartitionedIndex::build_from_store(&store, cfg.tier_b_partitions, cfg.tier_b_probe);
-            // Not `let _ =`: a failed save used to be invisible, so the index was rebuilt on
-            // every start with nothing in the log to say why.
-            if let Err(e) = idx.save_to_disk(tier_b_path) {
-                tracing::warn!(
-                    "could not persist the Tier B index to {}: {:#}; it will be rebuilt next start",
-                    tier_b_path.display(),
-                    e
-                );
+            // PRD 4.14: a missing/corrupt/stale `ann_tier_b.bin` must not block startup on
+            // a k-means rebuild that can take minutes. Serve Tier A now and hand the
+            // snapshot back so the caller can rebuild it in the background (`serve`) or
+            // synchronously when there is no latency budget (CLI `index`, bench).
+            TierOutcome {
+                index: VectorIndex::TierA(store.clone()),
+                rebuild: Some(store),
             }
-            VectorIndex::TierB(idx)
         } else {
             if tier_b_path.exists() {
                 let _ = std::fs::remove_file(tier_b_path);
             }
-            VectorIndex::TierA(store)
+            TierOutcome {
+                index: VectorIndex::TierA(store),
+                rebuild: None,
+            }
         }
     }
+}
+
+/// What `build_with_hysteresis` decided: the index to serve right now, plus -- when Tier B
+/// was warranted but could not be loaded from disk -- the vector snapshot a rebuild should
+/// start from. The caller owns the rebuild policy (background thread vs. synchronous).
+pub struct TierOutcome {
+    pub index: VectorIndex,
+    pub rebuild: Option<MemoryVectorStore>,
+}
+
+impl TierOutcome {
+    /// Finish a degraded outcome in place: build Tier B from the snapshot and persist it.
+    /// For callers with no latency budget (CLI `index`, `bench`), where leaving the index
+    /// degraded would contradict what an explicit indexing run promises. Also settles the
+    /// durable tier marker: the next start must know which tier it was in even when
+    /// `ann_tier_b.bin` is later deleted by hand (PRD 4.14).
+    pub fn finish_synchronously(
+        self,
+        store: &crate::storage::sqlite::SqliteStore,
+        cfg: &StorageTierConfig,
+        tier_b_path: &Path,
+    ) -> VectorIndex {
+        let index = match self.rebuild {
+            None => self.index,
+            Some(snapshot) => {
+                let idx = TierBPartitionedIndex::build_from_store(
+                    &snapshot,
+                    cfg.tier_b_partitions,
+                    cfg.tier_b_probe,
+                );
+                // Not `let _ =`: a failed save used to be invisible, so the index was
+                // rebuilt on every start with nothing in the log to say why.
+                if let Err(e) = idx.save_to_disk(tier_b_path) {
+                    tracing::warn!(
+                        "could not persist the Tier B index to {}: {:#}; it will be rebuilt next start",
+                        tier_b_path.display(),
+                        e
+                    );
+                }
+                VectorIndex::TierB(idx)
+            }
+        };
+        settle_tier_marker(store, &index);
+        index
+    }
+}
+
+/// `meta_state` key holding the tier the workspace last settled in ("tier_b" / "tier_a").
+/// The file's existence alone cannot answer "were we Tier B?" once someone deletes
+/// `ann_tier_b.bin` -- exactly the crash-recovery case PRD 4.14 handles.
+pub const STORAGE_TIER_META_KEY: &str = "storage_tier";
+
+fn settle_tier_marker(store: &crate::storage::sqlite::SqliteStore, index: &VectorIndex) {
+    let value = match index {
+        VectorIndex::TierB(_) => "tier_b",
+        VectorIndex::TierA(_) => "tier_a",
+    };
+    if let Err(e) = store.set_meta(STORAGE_TIER_META_KEY, value) {
+        tracing::warn!("could not record storage_tier={value} in meta_state: {e:#}");
+    }
+}
+
+/// The serving state of the vector index plus everything a degraded session needs to
+/// recover in the background and explain itself in `ace_workspace_status`.
+pub struct TierState {
+    pub index: VectorIndex,
+    /// Set when a background Tier B rebuild was spawned; yields the finished index once.
+    /// Dropping the receiver abandons the rebuild (the thread sends into a closed channel
+    /// and exits).
+    pub rebuild_rx: Option<std::sync::mpsc::Receiver<TierBPartitionedIndex>>,
+    /// Human-readable reason shown by `ace_workspace_status` while serving degraded.
+    pub degraded_reason: Option<String>,
+}
+
+/// Decides the serving tier for a non-empty vector snapshot (PRD 4.14 / 4.15).
+///
+/// Two degradation triggers, both ending in Tier A service with a reason:
+/// - PRD 4.15: the outbox holds more than `storage_tier.outbox_degrade_threshold`
+///   un-embedded events, so Tier B would serve stale vectors as if they were current.
+/// - PRD 4.14: Tier B is warranted but `ann_tier_b.bin` is missing/corrupt/mismatched;
+///   the k-means rebuild runs on a background thread instead of blocking the first
+///   `tools/call`.
+///
+/// `store` must be a writable connection: the tier marker in `meta_state` is both read
+/// (the durable "were we Tier B?" answer) and settled here.
+pub fn open_vector_index(
+    store: &crate::storage::sqlite::SqliteStore,
+    mem_store: MemoryVectorStore,
+    cfg: &ace_core::config::AceConfig,
+    tier_b_path: &Path,
+) -> TierState {
+    let backlog = store.outbox_pending_count().unwrap_or(0);
+    if backlog > cfg.storage_tier.outbox_degrade_threshold {
+        return TierState {
+            index: VectorIndex::TierA(mem_store),
+            rebuild_rx: None,
+            degraded_reason: Some(format!(
+                "outbox backlog {} > storage_tier.outbox_degrade_threshold ({}); \
+                 serving Tier A until the queue drains",
+                backlog, cfg.storage_tier.outbox_degrade_threshold
+            )),
+        };
+    }
+
+    let meta_says_b = matches!(
+        store.get_meta(STORAGE_TIER_META_KEY),
+        Ok(Some(v)) if v == "tier_b"
+    );
+    let currently_tier_b = meta_says_b || tier_b_path.exists();
+    let outcome = VectorIndex::build_with_hysteresis(
+        mem_store,
+        currently_tier_b,
+        &cfg.storage_tier,
+        tier_b_path,
+    );
+    match outcome.rebuild {
+        None => {
+            // Settled: stamp the marker so the next start knows the tier even without
+            // the file. A degraded rebuild-in-flight deliberately leaves the marker
+            // untouched -- logically the workspace is still Tier B.
+            settle_tier_marker(store, &outcome.index);
+            TierState {
+                index: outcome.index,
+                rebuild_rx: None,
+                degraded_reason: None,
+            }
+        }
+        Some(snapshot) => {
+            let rebuild_rx =
+                Some(spawn_tier_b_rebuild(snapshot, &cfg.storage_tier, tier_b_path));
+            TierState {
+                index: outcome.index,
+                rebuild_rx,
+                degraded_reason: Some(
+                    "ann_tier_b.bin is missing or stale; serving Tier A while it is rebuilt in the background"
+                        .to_string(),
+                ),
+            }
+        }
+    }
+}
+
+/// Builds and persists a Tier B index off the request path. The returned receiver yields
+/// the finished index once; on spawn failure there is nothing to poll and the session
+/// stays degraded until its next revision refresh retries.
+pub fn spawn_tier_b_rebuild(
+    snapshot: MemoryVectorStore,
+    cfg: &StorageTierConfig,
+    tier_b_path: &Path,
+) -> std::sync::mpsc::Receiver<TierBPartitionedIndex> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = tier_b_path.to_path_buf();
+    let partitions = cfg.tier_b_partitions;
+    let probe = cfg.tier_b_probe;
+    // A detached builder-spawn failure must not take `serve` down with it; the caller
+    // treats the empty receiver as "still degraded", which is the honest state.
+    let spawned = std::thread::Builder::new()
+        .name("local-ace-tier-b-rebuild".into())
+        .spawn(move || {
+            let idx = TierBPartitionedIndex::build_from_store(&snapshot, partitions, probe);
+            if let Err(e) = idx.save_to_disk(&path) {
+                tracing::warn!(
+                    "could not persist the rebuilt Tier B index to {}: {:#}; it will be rebuilt next start",
+                    path.display(),
+                    e
+                );
+            }
+            // Send last: a dropped receiver means a newer rebuild superseded this one.
+            let _ = tx.send(idx);
+        });
+    if spawned.is_err() {
+        tracing::warn!("could not spawn the Tier B background rebuild thread");
+    }
+    rx
 }
 
 #[cfg(test)]
@@ -494,5 +671,213 @@ mod tests {
         std::fs::write(&tmp_file, &buf).unwrap();
         assert!(TierBPartitionedIndex::load_from_disk(&tmp_file, 1).is_err());
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    // ---- PRD 4.14 / 4.15: degradation, background rebuild, outbox threshold -------------
+
+    use ace_core::config::AceConfig;
+    use crate::storage::sqlite::SqliteStore;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tier_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_tier_{}_{}_{}",
+            name,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tier_cfg(chunk_threshold: usize, outbox_threshold: usize) -> AceConfig {
+        let mut cfg = AceConfig::default();
+        cfg.storage_tier.downgrade_chunk_threshold = chunk_threshold;
+        cfg.storage_tier.upgrade_chunk_threshold = chunk_threshold;
+        cfg.storage_tier.tier_b_partitions = 4;
+        cfg.storage_tier.tier_b_probe = 2;
+        cfg.storage_tier.outbox_degrade_threshold = outbox_threshold;
+        cfg
+    }
+
+    fn vectors(n: usize, dim: usize) -> MemoryVectorStore {
+        let mut s = MemoryVectorStore::new(dim);
+        for i in 0..n as i64 {
+            let mut v = vec![0.0f32; dim];
+            v[(i as usize) % dim] = 1.0;
+            s.upsert_f32(i, &v);
+        }
+        s
+    }
+
+    /// PRD 4.14: a corrupt `ann_tier_b.bin` must not block the first request on a k-means
+    /// rebuild. The session opens instantly on Tier A with a reason, and the background
+    /// rebuild lands the persisted file and yields a working Tier B index.
+    #[test]
+    fn test_a_corrupt_tier_b_file_serves_tier_a_and_rebuilds_in_the_background() {
+        let dir = tier_test_dir("corrupt");
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        let tier_b_path = dir.join("ann_tier_b.bin");
+        std::fs::write(&tier_b_path, b"garbage not an index").unwrap();
+        let cfg = tier_cfg(4, 5000);
+
+        let state = open_vector_index(&store, vectors(8, 4), &cfg, &tier_b_path);
+        assert!(
+            matches!(state.index, VectorIndex::TierA(_)),
+            "a corrupt file must degrade to Tier A, not block on a rebuild"
+        );
+        let reason = state.degraded_reason.expect("degradation must be explained");
+        assert!(reason.contains("background"), "got {reason}");
+        let rx = state.rebuild_rx.expect("a rebuild must be in flight");
+
+        let rebuilt = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the background rebuild must finish");
+        assert!(tier_b_path.is_file(), "the rebuilt index must be persisted");
+        let hits = rebuilt.search_top_k(&[0.0, 0.0, 1.0, 0.0], 1);
+        assert_eq!(hits[0].0, 2, "the rebuilt index must be searchable");
+
+        // Settle the marker the way the session does when it polls the finished rebuild,
+        // then reopen: the persisted file must serve Tier B on the fast path.
+        store.set_meta(STORAGE_TIER_META_KEY, "tier_b").unwrap();
+        let state = open_vector_index(&store, vectors(8, 4), &cfg, &tier_b_path);
+        assert!(matches!(state.index, VectorIndex::TierB(_)));
+        assert!(state.rebuild_rx.is_none());
+        assert!(state.degraded_reason.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dispatch doc's core crash-recovery scenario: `ann_tier_b.bin` is deleted by
+    /// hand while the workspace is Tier B. The `meta_state` marker -- not the file --
+    /// answers "were we Tier B?", so the rebuild still happens and the chunk count never
+    /// has to cross the higher upgrade threshold for it.
+    #[test]
+    fn test_a_deleted_tier_b_file_is_rebuilt_when_the_meta_marker_remembers_tier_b() {
+        let dir = tier_test_dir("deleted");
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        let tier_b_path = dir.join("ann_tier_b.bin");
+        let cfg = tier_cfg(4, 5000);
+
+        // A workspace that settled in Tier B: marker stamped, file on disk.
+        store.set_meta(STORAGE_TIER_META_KEY, "tier_b").unwrap();
+        let outcome =
+            VectorIndex::build_with_hysteresis(vectors(8, 4), true, &cfg.storage_tier, &tier_b_path);
+        outcome
+            .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path);
+        assert!(tier_b_path.is_file());
+
+        // The crash: the file is gone; only the marker survives.
+        std::fs::remove_file(&tier_b_path).unwrap();
+
+        let state = open_vector_index(&store, vectors(8, 4), &cfg, &tier_b_path);
+        assert!(
+            matches!(state.index, VectorIndex::TierA(_)),
+            "a deleted Tier B file must degrade, not serve Tier B from nothing"
+        );
+        let rx = state.rebuild_rx.expect("the meta marker must trigger a rebuild");
+        let rebuilt = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the background rebuild must finish");
+        assert!(rebuilt.search_top_k(&[0.0, 1.0, 0.0, 0.0], 1)[0].0 == 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PRD 4.15: an outbox backlog over the configured threshold forces Tier A even when
+    /// a perfectly good Tier B file is sitting on disk.
+    #[test]
+    fn test_an_outbox_backlog_over_the_threshold_forces_tier_a() {
+        let dir = tier_test_dir("outbox");
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        let tier_b_path = dir.join("ann_tier_b.bin");
+        let cfg = tier_cfg(4, 4);
+
+        // A valid Tier B file on disk that would otherwise be served.
+        let idx = TierBPartitionedIndex::build_from_store(&vectors(8, 4), 4, 2);
+        idx.save_to_disk(&tier_b_path).unwrap();
+        store.set_meta(STORAGE_TIER_META_KEY, "tier_b").unwrap();
+
+        for i in 0..5 {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (?1, 'embed', 0)",
+                    rusqlite::params![i],
+                )
+                .unwrap();
+        }
+        let state = open_vector_index(&store, vectors(8, 4), &cfg, &tier_b_path);
+        assert!(
+            matches!(state.index, VectorIndex::TierA(_)),
+            "a backlogged outbox must force Tier A regardless of the file on disk"
+        );
+        assert!(
+            state.rebuild_rx.is_none(),
+            "no rebuild must be spawned while degraded on outbox"
+        );
+        let reason = state.degraded_reason.expect("degradation must be explained");
+        assert!(reason.contains("outbox"), "got {reason}");
+        // Logically still Tier B: the marker must survive the degradation.
+        assert_eq!(
+            store.get_meta(STORAGE_TIER_META_KEY).unwrap().as_deref(),
+            Some("tier_b")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Below the threshold the backlog must not interfere: the persisted file serves as usual.
+    #[test]
+    fn test_a_small_outbox_backlog_does_not_degrade() {
+        let dir = tier_test_dir("small_backlog");
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        let tier_b_path = dir.join("ann_tier_b.bin");
+        let cfg = tier_cfg(4, 5000);
+        let idx = TierBPartitionedIndex::build_from_store(&vectors(8, 4), 4, 2);
+        idx.save_to_disk(&tier_b_path).unwrap();
+        store.set_meta(STORAGE_TIER_META_KEY, "tier_b").unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (1, 'embed', 0)",
+                rusqlite::params![],
+            )
+            .unwrap();
+
+        let state = open_vector_index(&store, vectors(8, 4), &cfg, &tier_b_path);
+        assert!(matches!(state.index, VectorIndex::TierB(_)));
+        assert!(state.degraded_reason.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leaving Tier B (chunk count under the downgrade threshold) settles the marker to
+    /// `tier_a`; the next open must not resurrect Tier B from a stale marker.
+    #[test]
+    fn test_a_downgrade_to_tier_a_settles_the_meta_marker() {
+        let dir = tier_test_dir("downgrade");
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        let tier_b_path = dir.join("ann_tier_b.bin");
+        let cfg = tier_cfg(4, 5000);
+
+        // Settled in Tier B first.
+        VectorIndex::build_with_hysteresis(vectors(8, 4), true, &cfg.storage_tier, &tier_b_path)
+            .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path);
+        assert!(tier_b_path.is_file());
+
+        // The workspace shrinks below the threshold: reopen settles the marker.
+        let state = open_vector_index(&store, vectors(2, 4), &cfg, &tier_b_path);
+        assert!(matches!(state.index, VectorIndex::TierA(_)));
+        assert!(!tier_b_path.exists(), "the stale Tier B file must be removed");
+        assert_eq!(
+            store.get_meta(STORAGE_TIER_META_KEY).unwrap().as_deref(),
+            Some("tier_a")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

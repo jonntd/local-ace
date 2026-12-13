@@ -1,5 +1,7 @@
+use crate::parse::import_maps::ImportMaps;
 use rusqlite::{params, Transaction};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 /// Resolves imports and AST call edges using the 6-level confidence cascade:
 /// L0 SCIP (1.00, imported separately) -> L1 Import (0.95) -> L2 Same-File (0.90)
@@ -11,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// candidate whose arity matches the call site" tie-break cannot live in a scalar
 /// subquery. Joining first puts both columns in one scope and sidesteps the limitation.
 pub fn resolve_edges_in_tx(tx: &Transaction) -> rusqlite::Result<usize> {
-    resolve_edges_in_tx_scoped(tx, false)
+    resolve_edges_in_tx_scoped(tx, false, None)
 }
 
 /// Filter appended to every level's `WHERE` when resolution is scoped.
@@ -37,7 +39,14 @@ fn with_scope(sql: &str, scoped: bool) -> String {
 ///
 /// `scoped = true` means the caller has filled the temp table `_edge_scope(edge_id)` with the
 /// edges that could have changed; see `SCOPE_FILTER` for why that is a safe restriction.
-pub fn resolve_edges_in_tx_scoped(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
+///
+/// `workspace_root` feeds the config-file import maps (tsconfig/Cargo.toml/go.mod, PRD
+/// §5.19): `None` skips that layer, which is what the in-memory test databases do.
+pub fn resolve_edges_in_tx_scoped(
+    tx: &Transaction,
+    scoped: bool,
+    workspace_root: Option<&Path>,
+) -> rusqlite::Result<usize> {
     // Defensive: an empty scope resolves nothing, which is the safe failure mode. A missing
     // table would be a hard error on every level instead.
     if scoped {
@@ -48,7 +57,7 @@ pub fn resolve_edges_in_tx_scoped(tx: &Transaction, scoped: bool) -> rusqlite::R
     // Imports are deliberately left unscoped: resolving one is a path lookup, the pass costs
     // well under a millisecond, and a new file can make an import in an *unchanged* file
     // resolvable.
-    resolve_imports(tx)?;
+    resolve_imports(tx, workspace_root)?;
 
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _edge_match(
@@ -254,6 +263,12 @@ fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usi
 }
 
 /// L1: resolve through an explicit import whose module path maps to a known file.
+///
+/// The star branch is the include/`using namespace` form (both spell `imported_name='*'`,
+/// `local_alias='*'`): a C/C++ translation unit sees *every* symbol of a file it includes, so
+/// the callee name is matched against the resolved file's symbols directly. It is gated on
+/// `receiver_hint IS NULL` because `store.connect()` depends on the receiver's type, which an
+/// include cannot know -- those belong to L3.
 const L1_SQL: &str = r#"
 SELECT edge_id, sym_id, file_id, 0.95 FROM (
     SELECT e.id       AS edge_id,
@@ -267,11 +282,15 @@ SELECT edge_id, sym_id, file_id, 0.95 FROM (
     FROM edges e
     JOIN imports i
       ON i.file_id = e.src_file_id
-     AND i.local_alias = e.dst_name_hint
      AND i.resolved_file_id IS NOT NULL
+     AND (i.local_alias = e.dst_name_hint
+          OR (i.local_alias = '*'
+              AND i.imported_name = '*'
+              AND e.receiver_hint IS NULL))
     JOIN symbols s
       ON s.file_id = i.resolved_file_id
-     AND s.name = i.imported_name
+     AND (s.name = i.imported_name
+          OR (i.imported_name = '*' AND s.name = e.dst_name_hint))
     WHERE e.dst_symbol_id IS NULL AND e.source = 'ast'{scope}
 ) WHERE rn = 1
 "#;
@@ -609,7 +628,10 @@ fn common_dir_depth(a: &str, b: &str) -> usize {
 }
 
 /// Resolves `imports.resolved_file_id` by turning a module specifier into a repo-relative path.
-fn resolve_imports(tx: &Transaction) -> rusqlite::Result<usize> {
+fn resolve_imports(
+    tx: &Transaction,
+    workspace_root: Option<&Path>,
+) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
         "SELECT i.id, i.raw_specifier, i.imported_name, f.rel_path
            FROM imports i
@@ -632,10 +654,18 @@ fn resolve_imports(tx: &Transaction) -> rusqlite::Result<usize> {
 
     let layout = CrateLayout::build(&files);
     let existing: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
+    // PRD §5.19: tsconfig/Cargo.toml/go.mod mappings are consulted before the layout
+    // heuristic; both live under the same "exists in the index" constraint, so a config
+    // hit can never point outside the indexed files.
+    let mut maps = workspace_root.map(ImportMaps::new);
 
     let mut resolved = 0usize;
     for (id, raw, imported, importer) in pending {
-        let Some(target) = layout.resolve(&importer, &raw, &imported, &existing) else {
+        let target = maps
+            .as_mut()
+            .and_then(|m| m.resolve(&importer, &raw, &existing))
+            .or_else(|| layout.resolve(&importer, &raw, &imported, &existing));
+        let Some(target) = target else {
             continue;
         };
         let fid: Option<i64> = tx
@@ -652,7 +682,7 @@ fn resolve_imports(tx: &Transaction) -> rusqlite::Result<usize> {
     Ok(resolved)
 }
 
-fn parent_dir(path: &str) -> String {
+pub(crate) fn parent_dir(path: &str) -> String {
     match path.rfind('/') {
         Some(i) => path[..i].to_string(),
         None => String::new(),
@@ -702,6 +732,14 @@ impl CrateLayout {
         let spec = spec.trim_start_matches("pub ").trim();
         if spec.is_empty() || spec == "*" || spec.starts_with('<') {
             return None;
+        }
+
+        // A C/C++ `#include` specifier carries its own extension ("engine/store.h"), so it is
+        // a repo path, not a module name. No other language we parse produces a dotted last
+        // segment (JS/TS specs are extensionless, Rust uses `::`, Python dots sit between
+        // package names), so this branch is include-only without a language flag.
+        if spec.rsplit('/').next().is_some_and(|seg| seg.contains('.')) {
+            return resolve_include_path(importer, spec, existing);
         }
 
         let mut bases: Vec<String> = Vec::new();
@@ -805,11 +843,66 @@ impl CrateLayout {
     }
 }
 
-fn normalize_crate_name(name: &str) -> String {
+pub(crate) fn normalize_crate_name(name: &str) -> String {
     name.replace('-', "_").to_ascii_lowercase()
 }
 
-fn module_candidates(prefix: &str, segments: &[String]) -> Vec<String> {
+/// Resolves an `#include` specifier to a repo-relative file.
+///
+/// A quoted include is searched against the including file's directory first -- that is the
+/// compiler's actual lookup order -- then the repo root and the two conventional include
+/// roots. System includes (`<...>`) lose the bracket at extraction and simply miss the
+/// earlier bases, which is also the compiler's order. The trailing suffix match covers repos
+/// whose headers sit deeper than either base (`cpp/include/...` while sources live in
+/// `cpp/src/...`).
+fn resolve_include_path(
+    importer: &str,
+    spec: &str,
+    existing: &HashSet<&str>,
+) -> Option<String> {
+    let importer_dir = parent_dir(importer);
+    for base in [importer_dir.as_str(), "", "include", "src"] {
+        let joined = if base.is_empty() {
+            spec.to_string()
+        } else {
+            format!("{}/{}", base, spec)
+        };
+        let Some(cand) = normalize_repo_path(&joined) else {
+            continue;
+        };
+        if existing.contains(cand.as_str()) {
+            return Some(cand);
+        }
+    }
+    let suffix = format!("/{}", spec);
+    existing
+        .iter()
+        .find(|rel| rel.ends_with(&suffix))
+        .map(|rel| (*rel).to_string())
+}
+
+/// Collapses `.` and `..` segments: `src/app/../engine/store.h` compares equal to the
+/// walker's normalised `src/engine/store.h`. `..` past the root escapes the workspace, which
+/// can never match an indexed path, so it yields `None` rather than a `-prefixed guess.
+fn normalize_repo_path(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            _ => out.push(seg),
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("/"))
+    }
+}
+
+pub(crate) fn module_candidates(prefix: &str, segments: &[String]) -> Vec<String> {
     let rel = segments.join("/");
     let joined = if prefix.is_empty() {
         rel
@@ -1129,12 +1222,6 @@ mod cascade_tests {
         assert_eq!(common_dir_depth("src/x.rs", "lib/y.rs"), 0);
         assert_eq!(common_dir_depth("x.rs", "x.rs"), 0, "file names do not count");
     }
-}
-
-#[cfg(test)]
-use crate::storage::sqlite::SqliteStore;
-
-
 
     /// Level 4 is "全仓唯一公开定义" in the PRD: private definitions in other files are not
     /// reachable, so binding to them produced edges pointing at code the caller could not
@@ -1299,6 +1386,255 @@ use crate::storage::sqlite::SqliteStore;
         ).unwrap();
         assert_eq!(other_conf, 0.75, "L4 still answers the global-unique case");
     }
+
+    /// The PRD §5.19 config-map layer must be wired into the real entry point: an alias
+    /// import that only a tsconfig can explain has to resolve when the workspace root is
+    /// passed, proving `resolve_imports` consults the maps before the layout heuristic.
+    #[test]
+    fn test_config_import_maps_resolve_tsconfig_aliases_end_to_end() {
+        let ws = std::env::temp_dir().join(format!(
+            "ace_resolver_tsconfig_ws_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(ws.join("packages/app/src")).unwrap();
+        std::fs::write(
+            ws.join("tsconfig.json"),
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}"#,
+        )
+        .unwrap();
+
+        let db = std::env::temp_dir().join(format!(
+            "ace_resolver_tsconfig_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = SqliteStore::open(&db).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                    VALUES (1, 'packages/app/src/foo.ts', 'typescript', 1, 1, x'00', 0),
+                           (2, 'src/lib/util.ts', 'typescript', 1, 1, x'00', 0);
+                 INSERT INTO imports(file_id, raw_specifier, imported_name, local_alias, line)
+                    VALUES (1, '@/lib/util', 'util', 'util', 1);",
+            )
+            .unwrap();
+
+        {
+            let tx = store.conn_mut().transaction().unwrap();
+            resolve_edges_in_tx_scoped(&tx, false, Some(&ws)).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let target: i64 = store
+            .conn()
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            target, 2,
+            "the tsconfig @/* alias must resolve through the config-map layer"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_file(&db);
+    }
+}
+
+/// PRD §5.4 (audit 5.7): `#include` is C/C++'s import form, and it is a *star* import -- the
+/// whole included file's names enter scope. These tests pin the two halves that were missing
+/// before: the specifier resolves to a repo file (with `..` normalised), and the bare call
+/// then resolves through L1 instead of falling through to L2/L4/L5 guesses.
+#[cfg(test)]
+mod include_tests {
+    use super::*;
+    use crate::storage::sqlite::SqliteStore;
+
+    fn temp_store(tag: &str) -> SqliteStore {
+        let path = std::env::temp_dir().join(format!(
+            "ace_include_test_{}_{}_{}.db",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        SqliteStore::open(&path).unwrap()
+    }
+
+    #[test]
+    fn test_an_include_resolves_a_bare_c_call_through_l1() {
+        let mut store = temp_store("l1");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/app/main.cpp', 'cpp', 1, 1, x'00', 0),
+                          (2, 'src/engine/store.h', 'c', 1, 1, x'00', 0);
+                 INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature,
+                                     visibility, start_line, end_line, start_byte, end_byte, arity)
+                   VALUES (20, 2, 'connect', 'connect', 'function', 'int connect()', 'unknown',
+                           1, 1, 0, 0, 2);
+                 INSERT INTO imports(file_id, raw_specifier, imported_name, local_alias, line)
+                   VALUES (1, '../engine/store.h', '*', '*', 1);
+                 INSERT INTO edges(id, src_file_id, dst_name_hint, receiver_hint, call_arity,
+                                   edge_kind, call_line, confidence, source)
+                   VALUES (1, 1, 'connect', NULL, 2, 'calls', 5, 0.0, 'ast');",
+            )
+            .unwrap();
+
+        {
+            let tx = store.conn_mut().transaction().unwrap();
+            resolve_edges_in_tx(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let resolved_import: i64 = store
+            .conn()
+            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            resolved_import, 2,
+            "`../engine/store.h` from src/app must normalise to src/engine/store.h"
+        );
+        let (qname, conf): (String, f64) = store
+            .conn()
+            .query_row(
+                "SELECT s.qualified_name, e.confidence FROM edges e
+                   JOIN symbols s ON s.id = e.dst_symbol_id
+                  WHERE e.id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (qname.as_str(), conf),
+            ("connect", 0.95),
+            "an included header's function is an L1 match, not an L4 guess"
+        );
+    }
+
+    /// `pool.connect()` depends on `pool`'s type, which no include can name. The star branch
+    /// must leave it alone; whatever later level picks it up, the confidence has to stay
+    /// below L1's 0.95 or the include has overreached.
+    #[test]
+    fn test_an_include_does_not_resolve_receiver_calls() {
+        let mut store = temp_store("recv");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/app/main.cpp', 'cpp', 1, 1, x'00', 0),
+                          (2, 'src/engine/store.h', 'c', 1, 1, x'00', 0);
+                 INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature,
+                                     visibility, start_line, end_line, start_byte, end_byte, arity)
+                   VALUES (20, 2, 'connect', 'connect', 'function', 'int connect()', 'unknown',
+                           1, 1, 0, 0, 2);
+                 INSERT INTO imports(file_id, raw_specifier, resolved_file_id,
+                                     imported_name, local_alias, line)
+                   VALUES (1, 'engine/store.h', 2, '*', '*', 1);
+                 INSERT INTO edges(id, src_file_id, dst_name_hint, receiver_hint, call_arity,
+                                   edge_kind, call_line, confidence, source)
+                   VALUES (1, 1, 'connect', 'pool', 2, 'calls', 5, 0.0, 'ast');",
+            )
+            .unwrap();
+
+        {
+            let tx = store.conn_mut().transaction().unwrap();
+            resolve_edges_in_tx(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let conf: f64 = store
+            .conn()
+            .query_row("SELECT confidence FROM edges WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            conf < 0.95,
+            "the include is a star import, not a type mapping; got confidence {conf}"
+        );
+    }
+
+    /// The compiler searches a quoted include against the including file's directory first.
+    /// A same-tailed header elsewhere in the repo must not steal the match from the
+    /// neighbour file.
+    #[test]
+    fn test_a_quoted_include_prefers_the_including_files_directory() {
+        let mut store = temp_store("quote");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/app/main.cpp', 'cpp', 1, 1, x'00', 0),
+                          (2, 'src/app/util.h', 'c', 1, 1, x'00', 0),
+                          (3, 'include/util.h', 'c', 1, 1, x'00', 0);",
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO imports(file_id, raw_specifier, imported_name, local_alias, line)
+                 VALUES (1, 'util.h', '*', '*', 1)",
+                [],
+            )
+            .unwrap();
+
+        let tx = store.conn_mut().transaction().unwrap();
+        resolve_imports(&tx, None).unwrap();
+        tx.commit().unwrap();
+
+        let target: i64 = store
+            .conn()
+            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(target, 2, "src/app/util.h outranks include/util.h for a quoted include");
+    }
+
+    /// `..` past the repo root can never name an indexed file, so it must resolve to nothing
+    /// rather than wrap around into a path that does not exist.
+    #[test]
+    fn test_an_include_escaping_the_repo_root_stays_unresolved() {
+        let mut store = temp_store("escape");
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/a.c', 'c', 1, 1, x'00', 0),
+                          (2, 'vendor/x.h', 'c', 1, 1, x'00', 0);",
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO imports(file_id, raw_specifier, imported_name, local_alias, line)
+                 VALUES (1, '../../vendor/x.h', '*', '*', 1)",
+                [],
+            )
+            .unwrap();
+
+        let tx = store.conn_mut().transaction().unwrap();
+        resolve_imports(&tx, None).unwrap();
+        tx.commit().unwrap();
+
+        let target: Option<i64> = store
+            .conn()
+            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .ok();
+        assert_eq!(target, None, "`..` past the root must not match anything");
+    }
+}
 
 #[cfg(test)]
 mod reexport_tests {

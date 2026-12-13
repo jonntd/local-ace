@@ -39,6 +39,12 @@ pub struct ExtractedCall {
     pub receiver_hint: Option<String>,
     pub call_arity: Option<u32>,
     pub call_line: u32,
+    /// PRD §5.8 edge kind. `calls` for a call site; `extends` / `implements` / `instantiates` /
+    /// `references` for the type-level relations. The resolver is kind-agnostic (it resolves
+    /// every unresolved row by name), so this only has to be right for the graph consumers:
+    /// `load_weighted_file_graph` weights each kind differently, and `find_callers` filters to
+    /// `calls` so `ace_find_references` keeps reporting call sites only.
+    pub edge_kind: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -515,6 +521,63 @@ fn parse_import_statement(lang: &str, raw: &str, line: u32, out: &mut Vec<Extrac
                 });
             }
         }
+        // PRD §5.4: an include pulls every name of the target file into scope, which is a
+        // star import, not a named one. `imported_name`/`local_alias` are `*` so L1 can match
+        // any callee against the resolved file's symbols (see the star branch in `L1_SQL`).
+        // The specifier must carry an extension: `#include FOO` is a macro, and treating its
+        // operand as a path would let it alias a same-named crate.
+        "cpp" | "c" => {
+            if let Some(rest) = clean.strip_prefix("#include") {
+                let spec = rest.trim().trim_matches(['<', '>', '"']).trim();
+                // A parent-relative include (`../shared/util.h`) is legitimate; the resolver,
+                // not the extractor, decides whether it escapes the indexed root.
+                let has_extension = spec
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name != "." && name != ".." && name.contains('.'));
+                if has_extension {
+                    out.push(ExtractedImport {
+                        raw_specifier: spec.to_string(),
+                        imported_name: "*".to_string(),
+                        local_alias: "*".to_string(),
+                        is_reexport: false,
+                        line,
+                    });
+                }
+            } else if let Some(rest) = clean.strip_prefix("using namespace") {
+                // `using namespace mylib;` also pulls a whole namespace in, so it is a star
+                // import too; resolution decides whether the name maps to a repo file.
+                let ns = rest.trim();
+                if !ns.is_empty() && ns.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+                    out.push(ExtractedImport {
+                        raw_specifier: ns.to_string(),
+                        imported_name: "*".to_string(),
+                        local_alias: "*".to_string(),
+                        is_reexport: false,
+                        line,
+                    });
+                }
+            } else if let Some(rest) = clean.strip_prefix("using") {
+                // `using std::string;` binds the bare name `string` -- the one C/C++ import
+                // form that is a named import. `using Foo = Bar;` is an alias declaration
+                // (a different node) and the `=` guard keeps it out anyway.
+                let target = rest.trim();
+                if !target.is_empty() && !target.contains('=') {
+                    let name = target.rsplit("::").next().unwrap_or(target).trim();
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        out.push(ExtractedImport {
+                            raw_specifier: target.to_string(),
+                            imported_name: name.to_string(),
+                            local_alias: name.to_string(),
+                            is_reexport: false,
+                            line,
+                        });
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -539,6 +602,7 @@ fn walk_node(
             | ("javascript" | "typescript" | "tsx", "import_statement" | "export_statement")
             | ("go", "import_spec")
             | ("java", "import_declaration")
+            | ("cpp" | "c", "preproc_include" | "using_declaration")
     );
     if is_import {
         parse_import_statement(
@@ -701,9 +765,113 @@ fn walk_node(
                     receiver_hint,
                     call_arity: infer_call_arity(node),
                     call_line: (node.start_position().row + 1) as u32,
+                    edge_kind: "calls",
                 });
             }
         }
+    }
+
+    // 4. Type-level relations: extends / implements / instantiates / references.
+    //
+    // These are the edges PRD §5.8 asks for and the only ones that make the per-kind weights in
+    // `load_weighted_file_graph` reachable. Before this, every writer stored the literal
+    // 'calls', so the five other PRD weights were dead branches and the graph only ever knew
+    // about call sites -- a subclass contributed nothing to its base class's relatedness.
+    //
+    // `next_sym_idx` here is the enclosing symbol (the class for a heritage clause, the
+    // function for `new`), which is exactly the source the resolver expects.
+    match kind {
+        // TS/TSX: `class A extends B implements C` -> class_heritage { extends_clause, ... }.
+        "extends_clause" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                push_type_edge(out, "extends", value, bytes, next_sym_idx);
+            }
+        }
+        // JS has no extends_clause: the heritage node holds the expression directly.
+        "class_heritage" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() != "extends_clause" && child.kind() != "implements_clause" {
+                    push_type_edge(out, "extends", child, bytes, next_sym_idx);
+                }
+            }
+        }
+        "implements_clause" => {
+            // No fields on this node: each named child is one implemented type.
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                push_type_edge(out, "implements", child, bytes, next_sym_idx);
+            }
+        }
+        // Java: `class A extends B implements C, D`.
+        "superclass" => {
+            if let Some(child) = node.named_child(0) {
+                push_type_edge(out, "extends", child, bytes, next_sym_idx);
+            }
+        }
+        "super_interfaces" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "type_list" {
+                    let mut inner = child.walk();
+                    for t in child.named_children(&mut inner) {
+                        push_type_edge(out, "implements", t, bytes, next_sym_idx);
+                    }
+                } else {
+                    push_type_edge(out, "implements", child, bytes, next_sym_idx);
+                }
+            }
+        }
+        // C++: `class A : public B, private C`.
+        "base_class_clause" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() != "access_specifier" {
+                    push_type_edge(out, "extends", child, bytes, next_sym_idx);
+                }
+            }
+        }
+        // Python spells inheritance as a positional argument list on the class node.
+        "class_definition" => {
+            if let Some(supers) = node.child_by_field_name("superclasses") {
+                let mut cursor = supers.walk();
+                for child in supers.named_children(&mut cursor) {
+                    push_type_edge(out, "extends", child, bytes, next_sym_idx);
+                }
+            }
+        }
+        // Construction is a dependency at least as strong as a call: the type must exist and
+        // its constructor must keep its signature.
+        "new_expression" | "object_creation_expression" => {
+            if let Some(ty) = node
+                .child_by_field_name("constructor")
+                .or_else(|| node.child_by_field_name("type"))
+            {
+                push_type_edge(out, "instantiates", ty, bytes, next_sym_idx);
+            }
+        }
+        "composite_literal" => {
+            if let Some(ty) = node.child_by_field_name("type") {
+                push_type_edge(out, "instantiates", ty, bytes, next_sym_idx);
+            }
+        }
+        // A decorator is a reference: `@app.route(...)` couples this handler to `route`.
+        "decorator" => {
+            if let Some(child) = node.named_child(0) {
+                push_type_edge(out, "references", child, bytes, next_sym_idx);
+            }
+        }
+        // JSX component usage (`<Foo />`). Lowercase names are host elements (`<div>`), not
+        // symbols, so `push_type_edge` rejects anything that does not start uppercase.
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                let raw = node_text(name, bytes);
+                if raw.trim_start().starts_with(|c: char| c.is_ascii_uppercase()) {
+                    push_type_edge(out, "references", name, bytes, next_sym_idx);
+                }
+            }
+        }
+        _ => {}
     }
 
     let mut cursor = node.walk();
@@ -712,9 +880,161 @@ fn walk_node(
     }
 }
 
+/// Records one non-call edge, reducing the source text to the declared type name.
+///
+/// The resolver matches `dst_name_hint` against `symbols.name`, so anything left in the hint
+/// that is not the bare name — `Foo<T>`, `ns.Foo`, `crate::a::B`, `[]Bar`, `*Baz`, `@app.route(...)`
+/// — makes the edge permanently unresolvable and it shows up as a bare edge forever.
+fn push_type_edge(
+    out: &mut AstExtractResult,
+    edge_kind: &'static str,
+    node: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    caller_symbol_idx: Option<usize>,
+) {
+    let raw = node_text(node, bytes);
+    let Some(name) = normalize_type_ref(raw) else {
+        return;
+    };
+    // A decorator's receiver is meaningful (`@app.route` -> `route` on `app`, which is exactly
+    // what L3 wants); everywhere else the qualifier is a path or package, not a receiver.
+    let receiver_hint = if edge_kind == "references" {
+        decorator_receiver(raw)
+    } else {
+        None
+    };
+    out.calls.push(ExtractedCall {
+        caller_symbol_idx,
+        callee_name: name,
+        receiver_hint,
+        call_arity: None,
+        call_line: (node.start_position().row + 1) as u32,
+        edge_kind,
+    });
+}
+
+/// `Foo<T>` / `ns.Foo` / `crate::a::B` / `[]Bar` / `*Baz` / `app.route(...)` -> the last name.
+fn normalize_type_ref(raw: &str) -> Option<String> {
+    let mut head = raw.trim();
+    if let Some(i) = head.find('<') {
+        head = &head[..i];
+    }
+    if let Some(i) = head.find('(') {
+        head = &head[..i];
+    }
+    let name = head
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|s| !s.is_empty())?;
+    // No case requirement: Go and C declare unexported types in lower case, so rejecting
+    // lower-case names here would silently drop legitimate edges. JSX host elements are the one
+    // place where a lower-case name is not a symbol, and that check lives at the JSX site.
+    if name.is_empty()
+        || name.len() > 64
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// `@app.route(...)` -> `Some("app")`; `@dataclass` -> `None`.
+fn decorator_receiver(raw: &str) -> Option<String> {
+    let head = raw.trim().trim_start_matches('@');
+    let head = head.split('(').next().unwrap_or(head);
+    let (recv, _) = head.rsplit_once('.')?;
+    let recv = recv.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+    if recv.is_empty() || recv.len() > 64 {
+        return None;
+    }
+    Some(recv.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PRD §5.8: inheritance, implementation and construction are edges, not just call sites.
+    ///
+    /// The graph only ever stored `calls`, so `load_weighted_file_graph`'s per-kind weights were
+    /// unreachable and a subclass contributed nothing to its base class's relatedness.
+    #[test]
+    fn test_type_relations_are_extracted_as_edges() {
+        let ts = r#"
+            class Animal {}
+            interface Flyer {}
+            class Dog extends Animal {}
+            class Robin extends Animal implements Flyer {}
+            const d = new Dog();
+        "#;
+        let res = extract_symbols_and_calls("typescript", ts);
+        let kinds = |name: &str, kind: &str| {
+            res.calls
+                .iter()
+                .filter(|c| c.callee_name == name && c.edge_kind == kind)
+                .count()
+        };
+        assert_eq!(kinds("Animal", "extends"), 2, "{:?}", res.calls);
+        assert_eq!(kinds("Flyer", "implements"), 1, "{:?}", res.calls);
+        assert_eq!(kinds("Dog", "instantiates"), 1, "{:?}", res.calls);
+
+        // Java spells the same relations with different nodes.
+        let java = "class B {} interface C {} class A extends B implements C {}";
+        let res = extract_symbols_and_calls("java", java);
+        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "extends").count(), 1);
+        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "implements").count(), 1);
+
+        // Python: the base list is an ordinary argument list on the class node.
+        let py = "class Cat(Animal):\n    pass\n";
+        let res = extract_symbols_and_calls("python", py);
+        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "extends").count(), 1);
+        assert_eq!(res.calls[0].callee_name, "Animal");
+
+        // C++: `class D : public B {}`.
+        let cpp = "class B {}; class D : public B {};";
+        let res = extract_symbols_and_calls("cpp", cpp);
+        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "extends").count(), 1);
+        assert_eq!(res.calls[0].callee_name, "B");
+
+        // Go: a composite literal constructs its element type.
+        let go = "package p\nfunc f() { x := Foo{}; _ = x }\n";
+        let res = extract_symbols_and_calls("go", go);
+        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "instantiates").count(), 1);
+        assert_eq!(res.calls[0].callee_name, "Foo");
+    }
+
+    /// Generic arguments, module paths and decorator calls must reduce to the declared name,
+    /// or the resolver's name lookup never matches and the edge stays bare forever.
+    #[test]
+    fn test_type_relation_names_are_reduced_to_the_declared_symbol() {
+        assert_eq!(normalize_type_ref("Foo<T, U>").as_deref(), Some("Foo"));
+        assert_eq!(normalize_type_ref("ns.Foo").as_deref(), Some("Foo"));
+        assert_eq!(normalize_type_ref("crate::a::B").as_deref(), Some("B"));
+        assert_eq!(normalize_type_ref("[]Bar").as_deref(), Some("Bar"));
+        assert_eq!(normalize_type_ref("*Baz").as_deref(), Some("Baz"));
+        assert_eq!(normalize_type_ref("app.route(\"/x\")").as_deref(), Some("route"));
+        assert_eq!(normalize_type_ref("<T>"), None);
+
+        assert_eq!(decorator_receiver("@app.route(\"/x\")").as_deref(), Some("app"));
+        assert_eq!(decorator_receiver("@dataclass"), None);
+    }
+
+    /// `<Foo />` is a reference to a component; `<div />` is a host element with no symbol
+    /// behind it, so only the capitalised form becomes an edge.
+    #[test]
+    fn test_jsx_host_elements_do_not_become_edges() {
+        let tsx = r#"
+            const a = <div className="x" />;
+            const b = <Panel />;
+        "#;
+        let res = extract_symbols_and_calls("tsx", tsx);
+        let refs: Vec<&str> = res
+            .calls
+            .iter()
+            .filter(|c| c.edge_kind == "references")
+            .map(|c| c.callee_name.as_str())
+            .collect();
+        assert_eq!(refs, vec!["Panel"], "{:?}", res.calls);
+    }
 
     #[test]
     fn test_ast_extracts_imports_receivers_and_arity() {
@@ -788,6 +1108,57 @@ mod tests {
     fn test_param_arity_ignores_commas_and_parens_inside_strings() {
         assert_eq!(infer_param_arity(r#"def fmt(sep=",", end=")", count=1)"#), Some(3));
         assert_eq!(infer_param_arity(r#"def fmt(a='x,y', b="(z)")"#), Some(2));
+    }
+
+    /// PRD §5.4 (audit 5.7): C/C++ imports. An `#include` and a `using namespace` pull a
+    /// whole file's or namespace's names into scope -- star imports -- while `using ns::name;`
+    /// is the one named form. A macro operand (`#include GLOBAL_HEADER`) has no extension and
+    /// must not become a path, and `using Foo = Bar;` is an alias declaration, not an import.
+    #[test]
+    fn test_cpp_includes_and_using_declarations_are_extracted() {
+        let src = r#"
+            #include <stdio.h>
+            #include "engine/store.h"
+            #include "../shared/util.h"
+            #include GLOBAL_HEADER
+            using namespace std;
+            using std::string;
+            using Foo = ns::Bar;
+        "#;
+        let res = extract_symbols_and_calls("cpp", src);
+        let got: Vec<(&str, &str, &str)> = res
+            .imports
+            .iter()
+            .map(|i| {
+                (
+                    i.raw_specifier.as_str(),
+                    i.imported_name.as_str(),
+                    i.local_alias.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("stdio.h", "*", "*"),
+                ("engine/store.h", "*", "*"),
+                ("../shared/util.h", "*", "*"),
+                ("std", "*", "*"),
+                ("std::string", "string", "string"),
+            ],
+            "{:?}",
+            res.imports
+        );
+    }
+
+    /// The same extraction must fire for `.c` files, which share the cpp grammar but map to
+    /// the `c` language tag.
+    #[test]
+    fn test_c_files_extract_includes_the_same_way() {
+        let res = extract_symbols_and_calls("c", "#include \"store.h\"\n");
+        assert_eq!(res.imports.len(), 1);
+        assert_eq!(res.imports[0].raw_specifier, "store.h");
+        assert_eq!(res.imports[0].imported_name, "*");
     }
 
     #[test]

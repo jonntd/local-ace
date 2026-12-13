@@ -7,8 +7,8 @@
 | **产品名称** | Local-ACE（Local Augment-class Context Engine） | 
 | **文档版本** | v2.3（RTen 默认化修订版；在 v2.2 工程落地版基础上引入纯 Rust 本地推理默认后端） | 
 | **交付形态** | 全平台单静态二进制 CLI + 本地 MCP Server（`local-ace` / `local-ace.exe`，含 Linux musl） | 
-| **MCP 协议基线** | MCP `2026-07-28` 规范（基于官方 `rmcp 3.x` crate），首版仅开放 `stdio` 传输 | 
-| **核心技术栈** | `rmcp 3.x` + `rusqlite (bundled)` + `tree-sitter` + `astchunk` + `scip` + `gix` + 内存 f16 精确 SIMD（大仓按需升档 `usearch` / `tantivy`）+ `RTen`（v2.3 起为默认内嵌本地 CPU 推理引擎） | 
+| **MCP 协议基线** | MCP `2026-07-28` 规范（手写 `stdio` JSON-RPC 实现，依赖选型见 §10.1），首版仅开放 `stdio` 传输 | 
+| **核心技术栈** | 手写 stdio JSON-RPC + `rusqlite (bundled)` + `tree-sitter` + 手写 Protobuf 解析（SCIP）+ `gix` + 内存 f16 精确 SIMD（大仓按需升档自研 f16 分区索引，见 ADR-0001）+ `RTen`（v2.3 起为默认内嵌本地 CPU 推理引擎）；替代选型见 §10.1 | 
 | **核心设计铁律** | 单 SQLite SSOT 零漂移；永不私自拉起实时 LSP；5 工具静态门面锁死 Prompt Cache；本地推理默认内嵌纯 Rust RTen 引擎，C++ ML 运行时（ONNX Runtime/CUDA）一律剥离至显式 feature | 
 
 ## 1. 产品定位、高 ROI 边界与硬性 SLO
@@ -43,7 +43,7 @@ Local-ACE 是一款**零外部数据库、完全本地运行、亚百毫秒响�
 | ----- | ----- | ----- | ----- | ----- | ----- | ----- | 
 | **小型仓** | $< 500$ 文件 / $< 3{,}000$ 块 | $\le 500\text{ ms}$ | $\le 40\text{ ms}$ | $\le 15\text{ ms}$ | $\le 35\text{ MB}$ | Tier A（单 SQLite + 内存 f16 SIMD） | 
 | **中型仓** | $2{,}000$ 文件 / $\approx 12{,}000$ 块 | $\le 3\text{ s}$ | $\le 150\text{ ms}$ | $\le 35\text{ ms}$ | $\le 80\text{ MB}$ | Tier A（单 SQLite + 内存 f16 SIMD） | 
-| **大型仓（Phase 2）** | $30{,}000$ 文件 / $\approx 150{,}000$ 块 | $\le 45\text{ s}$ | $\le 400\text{ ms}$（大仓图更新 $\le 4\text{ s}$） | $\le 80\text{ ms}$ | $\le 350\text{ MB}$ | Tier B（SQLite SSOT + USearch mmap + Tantivy） | 
+| **大型仓（Phase 2）** | $30{,}000$ 文件 / $\approx 150{,}000$ 块 | $\le 45\text{ s}$ | $\le 400\text{ ms}$（大仓图更新 $\le 4\text{ s}$） | $\le 80\text{ ms}$ | $\le 350\text{ MB}$ | Tier B（SQLite SSOT + 自研 f16 分区索引，见 ADR-0001） | 
 
 * **单二进制体积**：默认静态发行包（含 Linux musl）严格控制在 $18\text{–}25\text{ MB}$（v2.3 起默认内嵌 RTen 引擎，Windows MSVC 实测 $22.1\text{ MB}$，仍在 SLO 区间内）。
 
@@ -57,7 +57,7 @@ Local-ACE 是一款**零外部数据库、完全本地运行、亚百毫秒响�
 
 1. **第一层：AI 代理接入与装配层（Interface & Harness Layer）**
 
-   * `rmcp 3.x` stdio 服务门面：仅注册 5 个静态不变的核心 MCP 工具，支持通过 `--root` 或 MCP `roots/list` 自动识别工作区根目录。
+   * stdio JSON-RPC 服务门面：仅注册 5 个静态不变的核心 MCP 工具，支持通过 `--root` 或 MCP `roots/list` 自动识别工作区根目录。
 
    * `local-ace setup` 自动装配器与 `local-ace hook pre-grep` 跨平台原生钩子。
 
@@ -71,13 +71,13 @@ Local-ACE 是一款**零外部数据库、完全本地运行、亚百毫秒响�
 
    * 三层本地保鲜器：防抖文件监听 + 脏窗口期单文件陈旧横幅（Staleness Banner） + 启动/重连 mtime/size/blake3 追赶对账。
 
-   * 多源分析器：Tree-sitter 流式提取 + `astchunk` cAST 切块 + 6 级置信度调用消歧 + 离线 `index.scip` 边融合 + 零 LLM 成本 `gix` Git 决策溯源。
+   * 多源分析器：Tree-sitter 流式提取 + 按符号边界切块 + 6 级置信度调用消歧 + 离线 `index.scip` 边融合 + 零 LLM 成本 `gix` Git 决策溯源。
 
 4. **第四层：分层嵌入式本地存储底座（Tiered Storage Layer）**
 
    * **Tier A（默认，有效块数** $< 20{,}000$**）**：单文件 SQLite（WAL 模式）承载文件元数据、符号与调用图、预分词 FTS5（含零体积 CJK）、`blake3` 内容指纹 f16 向量缓存；查询时直接内存精确 SIMD 余弦扫描（召回率 $1.000$，零建图耗时，单文件 ACID）。
 
-   * **Tier B（Phase 2 自动升档，有效块数** $\ge 20{,}000$**）**：SQLite 仍为 SSOT，按需激活 `USearch`（i8/BF16 mmap 视图）与 `Tantivy`，配合 `outbox_events` 实现崩溃自愈与零漂移同步。
+   * **Tier B（Phase 2 自动升档，有效块数** $\ge 20{,}000$**）**：SQLite 仍为 SSOT，按需激活自研 f16 分区索引（`.local-ace/ann_tier_b.bin`：球面 k-means 分区 + top-P 质心探测 + 分区内精确 f16 重排；不引入 USearch/Tantivy，理由与再评估触发条件见 ADR-0001），配合 `outbox_events` 实现崩溃自愈与零漂移同步。
 
 ### 2.2 工作区根目录解析与 Monorepo 策略
 
@@ -105,41 +105,42 @@ local-ace/
 │   │       ├── model.rs            # FileRecord, Chunk, Symbol, Edge, SearchResult, DecisionCommit
 │   │       ├── compression.rs      # 响应级公共路径前缀压缩（@dirs）与轻量 Token 估算
 │   │       ├── sanitizer.rs        # 远程 Embedding 前的高熵密钥/凭证正则脱敏
+│   │       ├── text.rs             # CJK/标识符判定等共享文本工具
 │   │       └── error.rs            # 统一结构化错误码（thiserror）
 │   ├── ace-engine/                 # 核心引擎：存储、解析、图谱、保鲜、检索、嵌入、SCIP、Git
 │   │   └── src/
 │   │       ├── storage/
-│   │       │   ├── sqlite.rs       # 单写者通道 + 只读连接池、DDL 迁移、单事务原子更新
+│   │       │   ├── sqlite.rs       # 单写者 + 只读连接、DDL 迁移、FTS5/BM25 查询、单事务原子更新
 │   │       │   ├── simd.rs         # f16 解包与 AVX2/NEON/标量自适应精确余弦扫描
-│   │       │   └── tiered.rs       # Phase 2 规模阈值检测、USearch/Tantivy 升档与 Outbox 自愈
+│   │       │   └── ann_tier_b.rs   # Phase 2 规模阈值检测、自研 f16 分区索引升档与 Outbox 自愈
 │   │       ├── parse/
-│   │       │   ├── filter.rs       # 准入过滤状态机（ignore + 生成文件 + 大文件护栏）
-│   │       │   ├── languages.rs    # Tier 1 七语言静态语法注册与流式提取器
-│   │       │   ├── chunker.rs      # astchunk cAST 递归先分后合切块
+│   │       │   ├── ast.rs          # Tier 1 七语言静态语法注册、流式符号/导入/调用提取
+│   │       │   ├── chunker.rs      # 按符号边界对齐的字符预算切块 + 生成文件识别
 │   │       │   ├── tokenizer.rs    # CodeTokenizer（驼峰/下划线双轨）+ 零体积 CJK N-gram(1,2)
+│   │       │   ├── glossary.rs     # 中英代码术语表（CJK 查询扩展）
+│   │       │   ├── import_maps.rs  # tsconfig paths / Cargo.toml / go.mod 配置映射（L1 前置）
 │   │       │   └── resolver.rs     # 跨语言路径别名解析 + 6 级置信度调用消歧
 │   │       ├── sync/
 │   │       │   ├── watcher.rs      # notify 防抖监听 + DashMap 脏文件窗口追踪
-│   │       │   └── reconcile.rs    # 启动/重连 mtime+size+blake3 追赶对账与悬空边重连
+│   │       │   └── reconcile.rs    # 启动/重连 mtime+size+blake3 追赶对账 + 准入过滤状态机 + 悬空边重连
 │   │       ├── embed/
 │   │       │   ├── client.rs       # OpenAI 兼容 HTTP / Ollama 客户端 + 滑窗加权池化
 │   │       │   └── local.rs        # 三后端条件编译分发：rten_impl（默认）> onnx_impl（ORT/CUDA）> candle_impl；onnx_common 共享模型解析与微批管线
+│   │       ├── git/
+│   │       │   └── scanner.rs      # gix 纯 Rust 零 LLM 成本决策提交提取与共变衰减统计
 │   │       ├── graph/
 │   │       │   ├── pagerank.rs     # 符号依赖图 + Git 共变个性化 PageRank
-│   │       │   ├── scip_import.rs  # scip 0.10 Protobuf 解析与高置信度边融合
-│   │       │   └── git_lineage.rs  # gix 纯 Rust 零 LLM 成本决策提交提取与共变衰减统计
+│   │       │   └── scip_import.rs  # 手写 Protobuf 解析（SCIP dump 格式）与高置信度边融合
 │   │       └── retrieval/
-│   │           ├── pipeline.rs     # 意图分类、多视图并发召回、动态加权 RRF、1-Hop 扩展
-│   │           ├── lexical.rs      # FTS5 BM25 + 确定性字面/正则极速检索通道
-│   │           ├── reader.rs       # O(1) 磁盘字节偏移直读 + UTF-8/漂移安全回退
+│   │           ├── pipeline.rs     # 意图分类、多通道召回（lex/sym/sem）、动态加权 RRF、embed 并行调度
+│   │           ├── hop.rs          # 受控 1-Hop 图扩展（top-3 种子 + 衰减 + 扩容量上限）
 │   │           └── packer.rs       # 覆盖率感知贪心装箱与 peek/full 裁剪
-│   └── ace-cli/                    # 二进制入口：rmcp 3.x 服务 + CLI + setup + hook + bench
+│   └── ace-cli/                    # 二进制入口：stdio JSON-RPC 服务 + CLI + setup + hook + bench
 │       └── src/
 │           ├── main.rs             # clap 路由（serve / index / setup / import-scip / hook / bench / doctor）
-│           ├── mcp_server.rs       # rmcp 3.x #[tool_router] 极简 5 工具静态门面
+│           ├── mcp_server.rs       # 手写 stdio JSON-RPC 极简 5 工具静态门面（含 O(1) 直读）
 │           ├── setup.rs            # 多客户端配置探测、可逆块写入、Hook 注册
 │           ├── hook.rs             # 跨平台原生 local-ace hook pre-grep 实现
-│           ├── doctor.rs           # 数据库完整性、API 连通性、Hook 与权限诊断
 │           └── bench.rs            # 双层离线评测器（SCIP F1、7 步增量压测、防作弊召回评测）
 
 ```
@@ -415,11 +416,11 @@ CREATE TABLE IF NOT EXISTS outbox_events (
 
 ### 4.4 Phase 2 分层升档与崩溃自愈状态机（Tier A $\leftrightarrow$ Tier B）
 
-1. **升档触发**：有效块数 $\ge 20{,}000$ 时，后台线程异步构建 `.local-ace/ann.usearch.tmp`（i8/BF16）与 `.local-ace/tantivy.tmp`，同时在 `meta_state` 记录构建起始 `outbox_seq`。
+1. **升档触发**：有效块数 $\ge 20{,}000$ 时，后台线程异步构建 `.local-ace/ann_tier_b.bin.tmp`（自研 f16 分区索引，见 ADR-0001），同时在 `meta_state` 记录构建起始 `outbox_seq`。
 
-2. **原子切换**：构建完成后，追平构建期间新增的 `outbox_events`，执行原子 `rename`，将 `meta_state.storage_tier` 更新为 `tier_b_tiered_ann` 并释放 `MemoryVectorStore` 内存。
+2. **原子切换**：构建完成后，追平构建期间新增的 `outbox_events`，执行原子 `rename`，将 `meta_state.storage_tier` 更新为 `tier_b` 并释放 `MemoryVectorStore` 内存。
 
-3. **崩溃自愈**：启动时若发现 `tier_b_tiered_ann` 但 `ann.usearch` 缺失/校验失败，或未消费 `outbox_events` 超过 $5{,}000$ 条，立即安全降级回 Tier A 提供服务，同时后台重建 Tier B 索引，绝不阻断 MCP 响应。
+3. **崩溃自愈**：启动时若发现 `meta_state.storage_tier = 'tier_b'` 但 `ann_tier_b.bin` 缺失/校验失败，或未消费 `outbox_events` 超过 $5{,}000$ 条，立即安全降级回 Tier A 提供服务，同时后台重建 Tier B 索引，绝不阻断 MCP 响应。
 
 ## 5. 解析、分块、分词与跨文件调用图算法详设
 
@@ -635,7 +636,16 @@ $$
 
 ## 10. Rust 依赖锁表、静态发布与安全基线
 
-* **核心 Crate**：`rmcp 3.9+`（`server`, `transport-io`, `macros`）、`rusqlite 0.32+`（`bundled`, `modern_sqlite`）、`tree-sitter 0.24+`（7 种 Tier 1 静态语法）、`astchunk 0.2.0`、`scip 0.10.0`、`gix`（纯 Rust 无子进程）、`ignore`、`notify`、`blake3`、`half`、`reqwest`（强制 `rustls-tls` 禁 OpenSSL）、`tokio`、`rayon`、`dashmap`、`toml_edit`。
+* **核心 Crate（实际）**：`rusqlite 0.32+`（`bundled`, `modern_sqlite`）、`tree-sitter 0.24+`（7 种 Tier 1 静态语法）、`gix 0.91`（纯 Rust 无子进程，最小 feature 集）、`ignore`、`notify`、`blake3`、`half`、`reqwest`（强制 `rustls-tls` 禁 OpenSSL）、`tokio`、`rayon`、`dashmap`、`toml`/`toml_edit`、`clap`、`serde`/`serde_json`。
+
+* **期望 / 实际替代 / 理由**（评审以此为准，不要按原始 crate 名称做能力假设）：
+
+  | 期望（早期版本） | 实际替代 | 理由 |
+  |---|---|---|
+  | `rmcp 3.x` | 手写 stdio JSON-RPC | 工具面固定 5 个静态工具，无需框架；少一层异步服务依赖，二进制更小 |
+  | `astchunk 0.2` | 自研按符号边界切块 | 与 tree-sitter 提取共用一次解析，避免二次 AST 遍历的依赖 |
+  | `scip 0.10` | 手写 Protobuf 解析（varint/wire-type） | 免 `prost` 依赖树；只需读取边的子集 |
+  | `usearch` + `tantivy`（Tier B） | 自研 f16 分区索引 | 单二进制无 C++ 工具链、RSS 与延迟 SLO 有实测余量，见 ADR-0001 |
 
 * **发布矩阵（`cargo-dist`）**：`x86_64/aarch64-unknown-linux-musl`、`aarch64/x86_64-apple-darwin`、`x86_64-pc-windows-msvc`；Phase 2 追加极薄 `npx @local-ace/cli` 自动下载包装器。
 
@@ -663,8 +673,8 @@ $$
 
 | 阶段 | 周期 | 核心交付物与里程碑 | 
 | ----- | ----- | ----- | 
-| **Phase 1：单 SQLite 零漂移 MVP** | 第 1–2 周 | 搭建 3-Crate 工作区；完成 SQLite DDL + 触发器 + 单写者通道；实现 7 语言流式 Tree-sitter + `astchunk` + 6 级消歧 + Code/CJK FTS5 + 内存 f16 SIMD；接入 OpenAI/Ollama 嵌入（滑窗池化 + 脱敏）；交付 `rmcp 3.x` 5 工具门面、三层保鲜、路径压缩、`setup` 与原生 `hook pre-grep`。 | 
-| **Phase 2：编译器级精度与大仓升档** | 第 3–5 周 | 实现 `import-scip` 离线边融合与 `gix` Git 决策/共变溯源；实现 $\ge 20{,}000$ 块自动升档 `USearch (i8/BF16)` + `Tantivy` + Outbox 自愈；上线 `local-ace bench`、`doctor` 与 `cargo-dist` 全平台静态包 + `npx` 包装。 | 
+| **Phase 1：单 SQLite 零漂移 MVP** | 第 1–2 周 | 搭建 3-Crate 工作区；完成 SQLite DDL + 触发器 + 单写者通道；实现 7 语言流式 Tree-sitter + 按符号边界切块 + 6 级消歧 + Code/CJK FTS5 + 内存 f16 SIMD；接入 OpenAI/Ollama 嵌入（滑窗池化 + 脱敏）；交付 5 工具静态门面（手写 stdio JSON-RPC）、三层保鲜、路径压缩、`setup` 与原生 `hook pre-grep`。 | 
+| **Phase 2：编译器级精度与大仓升档** | 第 3–5 周 | 实现 `import-scip` 离线边融合与 `gix` Git 决策/共变溯源；实现 $\ge 20{,}000$ 块自动升档自研 f16 分区索引 + Outbox 自愈（见 ADR-0001）；上线 `local-ace bench`、`doctor` 与 `cargo-dist` 全平台静态包 + `npx` 包装。 | 
 | **Phase 3：高阶离线与条件精排** | 按需迭代 | 开放 `--features local-candle`（Metal/CUDA）与 `--features local-onnx`；实现可选 Rerank / 查询拆解开关，仅在双层评测证明端到端净收益时转正。v2.3 已交付：`local-rten` 转正为默认后端，实测优于 ORT CPU EP（见 §6.4）。 | 
 
 ## 12. 修订记录

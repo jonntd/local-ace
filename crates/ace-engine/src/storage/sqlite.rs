@@ -32,7 +32,6 @@ CREATE TABLE IF NOT EXISTS files (
     mtime_ns INTEGER NOT NULL,
     content_hash BLOB NOT NULL,
     status TEXT NOT NULL DEFAULT 'ready',
-    line_count INTEGER NOT NULL DEFAULT 0,
     indexed_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
@@ -50,13 +49,11 @@ CREATE TABLE IF NOT EXISTS symbols (
     end_line INTEGER NOT NULL,
     start_byte INTEGER NOT NULL,
     end_byte INTEGER NOT NULL,
-    arity INTEGER,
-    scip_symbol TEXT
+    arity INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
-CREATE INDEX IF NOT EXISTS idx_symbols_scip ON symbols(scip_symbol) WHERE scip_symbol IS NOT NULL;
 -- Both columns are foreign keys that point *at* a symbol, so SQLite needs them indexed to
 -- honour the cascade. Without an index, deleting one symbol scans all of `symbols` (for
 -- children) and all of `chunks` (for `ON DELETE SET NULL`) -- and `chunks.content` makes that
@@ -70,12 +67,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     primary_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
     rel_path TEXT NOT NULL,
     symbol_name TEXT NOT NULL DEFAULT '',
-    chunk_hash BLOB NOT NULL,
     content_only_hash BLOB NOT NULL,
     start_line INTEGER NOT NULL,
     end_line INTEGER NOT NULL,
-    start_byte INTEGER NOT NULL,
-    end_byte INTEGER NOT NULL,
     non_ws_chars INTEGER NOT NULL,
     content TEXT NOT NULL,
     pretokenized TEXT NOT NULL
@@ -252,7 +246,13 @@ fn path_prefix_filters(prefix: &str) -> (String, String) {
     (trimmed, dir_like)
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+/// Bumped to 3 when five columns that were written but never read were dropped:
+/// `files.line_count`, `symbols.scip_symbol` (plus its index), `chunks.chunk_hash`,
+/// `chunks.start_byte` and `chunks.end_byte`. `CREATE TABLE IF NOT EXISTS` cannot remove
+/// columns from an existing file, so a version-2 index keeps them and every statement that
+/// names them would still work -- which is exactly why the version has to move: without it a
+/// stale index would look current while carrying a shape this build no longer describes.
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Row cap for one `find_callers` / `find_callees` query.
 ///
@@ -404,17 +404,19 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(
-                // PRD §7.3 edge weights: implements/extends 1.4, reexports 1.2, calls 1.0,
-                // imports 0.7, references 0.6, each scaled by the edge's confidence.
+                // PRD §7.3 gives each edge kind its own weight: implements/extends 1.4,
+                // reexports 1.2, calls 1.0, imports 0.7, references 0.6. Only the kinds the
+                // writers actually emit are listed here -- an unlisted kind falls through to
+                // 1.0, which is the `calls` weight. `reexports` and `imports` have no writer
+                // yet; if one is added, its weight has to be added here in the same commit,
+                // otherwise it silently ranks like a call.
                 "SELECT sf.rel_path, df.rel_path,
                         SUM(e.confidence * CASE e.edge_kind
-                              WHEN 'implements' THEN 1.4
-                              WHEN 'extends'    THEN 1.4
-                              WHEN 'reexports'  THEN 1.2
-                              WHEN 'calls'      THEN 1.0
-                              WHEN 'imports'    THEN 0.7
-                              WHEN 'references' THEN 0.6
-                              ELSE 0.6 END)
+                            WHEN 'implements'   THEN 1.4
+                            WHEN 'extends'      THEN 1.4
+                            WHEN 'instantiates' THEN 1.0
+                            WHEN 'references'   THEN 0.6
+                            ELSE 1.0 END)
                  FROM edges e
                  JOIN files sf ON sf.id = e.src_file_id
                  JOIN files df ON df.id = e.dst_file_id
@@ -439,18 +441,37 @@ impl SqliteStore {
             .conn
             .prepare("SELECT file_a, file_b, weight FROM git_cochange")
             .map_err(|e| AceError::Storage(e.to_string()))?;
-        let co_rows = co_stmt
+        let co_rows: Vec<(String, String, f64)> = co_stmt
             .query_map([], |r| {
-                // PRD §7.3: normalised Git co-change weight enters with coefficient 0.35.
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)? * 0.35,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
             })
+            .map_err(|e| AceError::Storage(e.to_string()))?
+            .collect::<Result<_, _>>()
             .map_err(|e| AceError::Storage(e.to_string()))?;
-        for r in co_rows {
-            edges_vec.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        // PRD §7.3: the co-change weight enters *normalised*, with coefficient 0.35. The
+        // stored value is a decayed commit count with no upper bound, so a pair touched by
+        // 200 commits used to weigh 70 against structural edges that sit around 1.0-2.0 and
+        // owned the whole walk. Dividing by the larger endpoint's total co-change mass maps
+        // every pair into (0, 1] and keeps the relation symmetric (the pagerank walks each
+        // edge in both directions), which also caps each file's outgoing co-change pull at
+        // 0.35. A per-destination sum alone would not do that: a hub co-changed only with
+        // single-partner leaves would push 100 * 0.35 out of its own node. A global maximum
+        // instead of per-endpoint sums would zero every weight in a cold repository whose
+        // history holds a single pair.
+        let mut cochange_mass: HashMap<String, f64> = HashMap::new();
+        for (a, b, w) in &co_rows {
+            *cochange_mass.entry(a.clone()).or_insert(0.0) += *w;
+            *cochange_mass.entry(b.clone()).or_insert(0.0) += *w;
+        }
+        for (a, b, w) in co_rows {
+            let denom = cochange_mass
+                .get(&a)
+                .copied()
+                .unwrap_or(0.0)
+                .max(cochange_mass.get(&b).copied().unwrap_or(0.0));
+            if denom > 0.0 {
+                edges_vec.push((a, b, (w / denom) * 0.35));
+            }
         }
         Ok(edges_vec)
     }
@@ -824,6 +845,183 @@ impl SqliteStore {
         Ok(results)
     }
 
+    /// Definition chunks of every symbol whose name matches the query, independent
+    /// of the BM25 pool -- the recall source of the `sym` RRF channel (A3).
+    ///
+    /// A definition crowded out of the top-40 lexical pool by its own call sites
+    /// (forty short `save()` callers outrank the long `fn save` body under BM25
+    /// length normalisation) is still returned here. The lookup deliberately
+    /// rides `idx_symbols_name` + `idx_chunks_primary_symbol`: matching
+    /// `chunks.symbol_name` directly has no index, and a lowercase-equality scan
+    /// over every chunk cost milliseconds on a 26k-chunk corpus where this stays
+    /// an index hit.
+    ///
+    /// Name variants tried, in order: the query as typed, its lowercase form,
+    /// and its underscore form (`personalized pagerank` -> `personalized_pagerank`).
+    /// A mixed-case symbol name queried in different casing misses this channel
+    /// (`Save` for query "save"); the fast path still catches such a definition
+    /// case-insensitively when the lexical pool already holds it.
+    pub fn symbol_search(
+        &self,
+        query: &str,
+        q_lower: &str,
+        q_ident: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> AceResult<Vec<ChunkRecord>> {
+        // Dedup while preserving order: `IN` with repeated values still probes the
+        // index once per value, and a single-word query makes all three identical.
+        let mut variants: Vec<&str> = Vec::with_capacity(3);
+        for v in [query.trim(), q_lower, q_ident] {
+            if !v.is_empty() && !variants.contains(&v) {
+                variants.push(v);
+            }
+        }
+        if variants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let v0 = variants[0];
+        // Padding with the first variant keeps the statement shape fixed at three
+        // name slots; a repeated value matches the same rows, not more rows.
+        let v1 = *variants.get(1).unwrap_or(&v0);
+        let v2 = *variants.get(2).unwrap_or(&v0);
+        let sql = if path_prefix.is_some() {
+            "SELECT c.id, c.file_id, c.primary_symbol_id, c.rel_path, c.symbol_name,
+                    c.start_line, c.end_line, c.non_ws_chars, c.content, c.pretokenized
+             FROM symbols s
+             JOIN chunks c ON c.primary_symbol_id = s.id
+             WHERE s.name IN (?1, ?2, ?3)
+               AND (c.rel_path = ?4 OR c.rel_path LIKE ?5 ESCAPE '\\')
+             ORDER BY c.id ASC
+             LIMIT ?6"
+        } else {
+            "SELECT c.id, c.file_id, c.primary_symbol_id, c.rel_path, c.symbol_name,
+                    c.start_line, c.end_line, c.non_ws_chars, c.content, c.pretokenized
+             FROM symbols s
+             JOIN chunks c ON c.primary_symbol_id = s.id
+             WHERE s.name IN (?1, ?2, ?3)
+             ORDER BY c.id ASC
+             LIMIT ?4"
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let map_row = |row: &rusqlite::Row| -> rusqlite::Result<ChunkRecord> {
+            Ok(ChunkRecord {
+                id: row.get(0)?,
+                file_id: row.get(1)?,
+                primary_symbol_id: row.get(2)?,
+                rel_path: row.get(3)?,
+                symbol_name: row.get(4)?,
+                start_line: row.get(5)?,
+                end_line: row.get(6)?,
+                non_ws_chars: row.get::<_, i64>(7)? as usize,
+                content: row.get(8)?,
+                pretokenized: row.get(9)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(prefix) = path_prefix {
+            let (exact, dir_like) = path_prefix_filters(prefix);
+            let rows = stmt
+                .query_map(params![v0, v1, v2, exact, dir_like, limit as i64], map_row)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+            }
+        } else {
+            let rows = stmt
+                .query_map(params![v0, v1, v2, limit as i64], map_row)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One-hop graph neighbors of `seeds`, as their definition chunks.
+    ///
+    /// Both directions count as one hop: a callee (`A` calls `B`) and a caller
+    /// (`C` calls `A`) are each adjacent to `A`. Rows carry the edge confidence
+    /// and the seed they connect to, so the caller can decay each neighbor by
+    /// its own parent's score instead of the whole set's best. `MAX(conf)` per
+    /// (chunk, seed) stands in for "strongest edge" when several edges connect
+    /// the same pair -- the neighbor channel only needs one number.
+    ///
+    /// Ordered by confidence then chunk id so the per-query cap that the caller
+    /// applies downstream keeps a deterministic set. Both predicates ride
+    /// `idx_edges_src_sym` / `idx_edges_dst_sym`.
+    pub fn neighbor_chunks(
+        &self,
+        seeds: &[i64],
+        limit: usize,
+    ) -> AceResult<Vec<(ChunkRecord, f64, i64)>> {
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = std::iter::repeat_n("?", seeds.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT chunk_id, MAX(conf) AS conf, seed FROM (
+                 SELECT c.id AS chunk_id, e.confidence AS conf, e.src_symbol_id AS seed
+                 FROM edges e JOIN chunks c ON c.primary_symbol_id = e.dst_symbol_id
+                 WHERE e.src_symbol_id IN ({ph}) AND e.dst_symbol_id IS NOT NULL
+                 UNION ALL
+                 SELECT c.id AS chunk_id, e.confidence AS conf, e.dst_symbol_id AS seed
+                 FROM edges e JOIN chunks c ON c.primary_symbol_id = e.src_symbol_id
+                 WHERE e.dst_symbol_id IN ({ph}) AND e.src_symbol_id IS NOT NULL
+             )
+             GROUP BY chunk_id, seed
+             ORDER BY conf DESC, chunk_id ASC
+             LIMIT ?",
+            ph = placeholders
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(
+                    seeds
+                        .iter()
+                        .chain(seeds.iter())
+                        .copied()
+                        .chain(std::iter::once(limit as i64)),
+                ),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut ranked: Vec<(i64, f64, i64)> = Vec::new();
+        for r in rows {
+            ranked.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ranked.iter().map(|(id, _, _)| *id).collect();
+        let chunks = self.get_chunks_by_ids(&ids)?;
+        let mut out = Vec::with_capacity(ranked.len());
+        for (id, conf, seed) in ranked {
+            // Cloned rather than removed: the same chunk can legitimately appear
+            // once per adjacent seed, and the caller picks the better-scoring
+            // pair. A chunk deleted between the two statements is dropped.
+            if let Some(chunk) = chunks.get(&id) {
+                out.push((chunk.clone(), conf, seed));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn regex_search(
         &self,
         pattern: &str,
@@ -839,11 +1037,11 @@ impl SqliteStore {
         let re = regex::Regex::new(pattern).map_err(|e| AceError::RegexInvalid(e.to_string()))?;
         let sql = if path_prefix.is_some() {
             "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
-                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                    start_line, end_line, non_ws_chars, content, pretokenized
              FROM chunks WHERE rel_path = ?1 OR rel_path LIKE ?2 ESCAPE '\\'"
         } else {
             "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
-                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                    start_line, end_line, non_ws_chars, content, pretokenized
              FROM chunks"
         };
         let mut stmt = self.conn.prepare(sql).map_err(|e| AceError::Storage(e.to_string()))?;
@@ -856,11 +1054,9 @@ impl SqliteStore {
                 symbol_name: row.get(4)?,
                 start_line: row.get(5)?,
                 end_line: row.get(6)?,
-                start_byte: row.get::<_, i64>(7)? as usize,
-                end_byte: row.get::<_, i64>(8)? as usize,
-                non_ws_chars: row.get::<_, i64>(9)? as usize,
-                content: row.get(10)?,
-                pretokenized: row.get(11)?,
+                non_ws_chars: row.get::<_, i64>(7)? as usize,
+                content: row.get(8)?,
+                pretokenized: row.get(9)?,
             })
         };
 
@@ -921,7 +1117,7 @@ impl SqliteStore {
             .prepare(
                 "SELECT s.id, s.file_id, f.rel_path, s.parent_symbol_id, s.name, s.qualified_name,
                         s.kind, s.signature, s.visibility, s.start_line, s.end_line,
-                        s.start_byte, s.end_byte, s.arity, s.scip_symbol
+                        s.start_byte, s.end_byte, s.arity
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE f.rel_path = ?1 OR f.rel_path LIKE ?2 ESCAPE '\\'
@@ -945,7 +1141,6 @@ impl SqliteStore {
                     start_byte: row.get::<_, i64>(11)? as usize,
                     end_byte: row.get::<_, i64>(12)? as usize,
                     arity: row.get(13)?,
-                    scip_symbol: row.get(14)?,
                 })
             })
             .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -961,7 +1156,7 @@ impl SqliteStore {
             .conn
             .prepare(
                 "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
-                        start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                        start_line, end_line, non_ws_chars, content, pretokenized
                  FROM chunks WHERE id = ?1",
             )
             .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -975,11 +1170,9 @@ impl SqliteStore {
                     symbol_name: row.get(4)?,
                     start_line: row.get(5)?,
                     end_line: row.get(6)?,
-                    start_byte: row.get::<_, i64>(7)? as usize,
-                    end_byte: row.get::<_, i64>(8)? as usize,
-                    non_ws_chars: row.get::<_, i64>(9)? as usize,
-                    content: row.get(10)?,
-                    pretokenized: row.get(11)?,
+                    non_ws_chars: row.get::<_, i64>(7)? as usize,
+                    content: row.get(8)?,
+                    pretokenized: row.get(9)?,
                 })
             })
             .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -1013,7 +1206,7 @@ impl SqliteStore {
                 .join(",");
             let sql = format!(
                 "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
-                        start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                        start_line, end_line, non_ws_chars, content, pretokenized
                  FROM chunks WHERE id IN ({})",
                 placeholders
             );
@@ -1031,11 +1224,9 @@ impl SqliteStore {
                         symbol_name: row.get(4)?,
                         start_line: row.get(5)?,
                         end_line: row.get(6)?,
-                        start_byte: row.get::<_, i64>(7)? as usize,
-                        end_byte: row.get::<_, i64>(8)? as usize,
-                        non_ws_chars: row.get::<_, i64>(9)? as usize,
-                        content: row.get(10)?,
-                        pretokenized: row.get(11)?,
+                        non_ws_chars: row.get::<_, i64>(7)? as usize,
+                        content: row.get(8)?,
+                        pretokenized: row.get(9)?,
                     })
                 })
                 .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -1047,7 +1238,7 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Batch counterpart of [`Self::get_symbol_by_id`], for `ace_symbol_outline(symbol_ids=[...])`.
+    /// Symbols by id, for `ace_symbol_outline(symbol_ids=[...])`.
     pub fn get_symbols_by_ids(&self, ids: &[i64]) -> AceResult<HashMap<i64, SymbolRecord>> {
         let mut out: HashMap<i64, SymbolRecord> = HashMap::with_capacity(ids.len());
         if ids.is_empty() {
@@ -1061,7 +1252,7 @@ impl SqliteStore {
             let sql = format!(
                 "SELECT s.id, s.file_id, f.rel_path, s.parent_symbol_id, s.name, s.qualified_name,
                         s.kind, s.signature, s.visibility, s.start_line, s.end_line,
-                        s.start_byte, s.end_byte, s.arity, s.scip_symbol
+                        s.start_byte, s.end_byte, s.arity
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
                  WHERE s.id IN ({})",
@@ -1088,7 +1279,6 @@ impl SqliteStore {
                         start_byte: row.get::<_, i64>(11)? as usize,
                         end_byte: row.get::<_, i64>(12)? as usize,
                         arity: row.get(13)?,
-                        scip_symbol: row.get(14)?,
                     })
                 })
                 .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -1098,46 +1288,6 @@ impl SqliteStore {
             }
         }
         Ok(out)
-    }
-
-    pub fn get_symbol_by_id(&self, id: i64) -> AceResult<Option<SymbolRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT s.id, s.file_id, f.rel_path, s.parent_symbol_id, s.name, s.qualified_name,
-                        s.kind, s.signature, s.visibility, s.start_line, s.end_line,
-                        s.start_byte, s.end_byte, s.arity, s.scip_symbol
-                 FROM symbols s
-                 JOIN files f ON f.id = s.file_id
-                 WHERE s.id = ?1",
-            )
-            .map_err(|e| AceError::Storage(e.to_string()))?;
-        let mut rows = stmt
-            .query_map(params![id], |row| {
-                Ok(SymbolRecord {
-                    id: row.get(0)?,
-                    file_id: row.get(1)?,
-                    rel_path: row.get(2)?,
-                    parent_symbol_id: row.get(3)?,
-                    name: row.get(4)?,
-                    qualified_name: row.get(5)?,
-                    kind: row.get(6)?,
-                    signature: row.get(7)?,
-                    visibility: row.get(8)?,
-                    start_line: row.get(9)?,
-                    end_line: row.get(10)?,
-                    start_byte: row.get::<_, i64>(11)? as usize,
-                    end_byte: row.get::<_, i64>(12)? as usize,
-                    arity: row.get(13)?,
-                    scip_symbol: row.get(14)?,
-                })
-            })
-            .map_err(|e| AceError::Storage(e.to_string()))?;
-        if let Some(r) = rows.next() {
-            Ok(Some(r.map_err(|e| AceError::Storage(e.to_string()))?))
-        } else {
-            Ok(None)
-        }
     }
 
     /// Chunks of `file_id` whose line span overlaps `[start_line, end_line]`.
@@ -1155,7 +1305,7 @@ impl SqliteStore {
             .conn
             .prepare(
                 "SELECT id, file_id, primary_symbol_id, rel_path, symbol_name,
-                        start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized
+                        start_line, end_line, non_ws_chars, content, pretokenized
                  FROM chunks
                  WHERE file_id = ?1 AND end_line >= ?2 AND start_line <= ?3
                  ORDER BY start_line ASC",
@@ -1171,11 +1321,9 @@ impl SqliteStore {
                     symbol_name: row.get(4)?,
                     start_line: row.get(5)?,
                     end_line: row.get(6)?,
-                    start_byte: row.get::<_, i64>(7)? as usize,
-                    end_byte: row.get::<_, i64>(8)? as usize,
-                    non_ws_chars: row.get::<_, i64>(9)? as usize,
-                    content: row.get(10)?,
-                    pretokenized: row.get(11)?,
+                    non_ws_chars: row.get::<_, i64>(7)? as usize,
+                    content: row.get(8)?,
+                    pretokenized: row.get(9)?,
                 })
             })
             .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -1261,6 +1409,25 @@ impl SqliteStore {
             .map_err(|e| AceError::Storage(e.to_string()))
     }
 
+    /// Empty the queue. For use when no embedding provider is configured.
+    ///
+    /// `reconcile` already refuses to enqueue work without a provider, but a workspace that
+    /// had one and then had it switched off keeps whatever was queued at that moment --
+    /// nothing drains it, because both drain paths require a live client. The rows then sit
+    /// there forever and `outbox_pending` (surfaced by `ace_workspace_status`) reports work
+    /// that will never happen. Measured on this repo: 78 rows survived a provider switch,
+    /// 70 of them already carrying a cached vector.
+    ///
+    /// This does not lose vectors. Queued rows are a "still needs a vector" marker, and the
+    /// vectors themselves live in `embedding_cache`; a provider that comes back finds its
+    /// work through `get_unembedded_chunks`, which scans `chunks` directly rather than
+    /// reading the queue.
+    pub fn clear_outbox(&self) -> AceResult<usize> {
+        self.conn
+            .execute("DELETE FROM outbox_events", [])
+            .map_err(|e| AceError::Storage(e.to_string()))
+    }
+
     /// Callers of `symbol_name`. When `file_hint` is given, only callers of the definition
     /// that lives in that file are returned -- without it, a name defined in several files
     /// merges every definition's call sites into one indistinguishable list.
@@ -1268,6 +1435,11 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
+                // `edge_kind = 'calls'` keeps this tool reporting call sites, which is what its
+                // output promises. Subtype edges (`extends` / `implements` / `instantiates` /
+                // `references`) exist for the PageRank coupling graph; presenting a subclass as
+                // a "caller" would be a different claim, and changing the rendered output is a
+                // separate decision from enriching the graph.
                 "SELECT sf.rel_path, ss.name, df.rel_path, e.dst_name_hint,
                         e.edge_kind, e.call_line, e.confidence, e.source
                  FROM edges e
@@ -1275,7 +1447,8 @@ impl SqliteStore {
                  LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
                  LEFT JOIN files df ON df.id = e.dst_file_id
                  LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
-                 WHERE (e.dst_name_hint = ?1 OR ds.name = ?1 OR ds.qualified_name = ?1)
+                 WHERE e.edge_kind = 'calls'
+                   AND (e.dst_name_hint = ?1 OR ds.name = ?1 OR ds.qualified_name = ?1)
                    AND (?2 IS NULL OR df.rel_path = ?2)
                  ORDER BY e.confidence DESC, sf.rel_path ASC
                  LIMIT {}",
@@ -1308,13 +1481,15 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
+                // Mirrors `find_callers`: call sites only, for the same reason.
                 "SELECT sf.rel_path, ss.name, df.rel_path, e.dst_name_hint,
                         e.edge_kind, e.call_line, e.confidence, e.source
                  FROM edges e
                  JOIN files sf ON sf.id = e.src_file_id
                  JOIN symbols ss ON ss.id = e.src_symbol_id
                  LEFT JOIN files df ON df.id = e.dst_file_id
-                 WHERE (ss.name = ?1 OR ss.qualified_name = ?1)
+                 WHERE e.edge_kind = 'calls'
+                   AND (ss.name = ?1 OR ss.qualified_name = ?1)
                    AND (?2 IS NULL OR sf.rel_path = ?2)
                  ORDER BY e.confidence DESC, e.call_line ASC
                  LIMIT {}",
@@ -1533,6 +1708,261 @@ mod tests {
         (store, dir)
     }
 
+    /// PRD §7.3: each edge kind carries its own weight into the coupling graph.
+    ///
+    /// Before this, every writer stored `'calls'`, so the weights were unreachable and a
+    /// subclass counted exactly as much as a call site. The assertion compares two kinds at
+    /// equal confidence, so it fails if the CASE collapses back to a plain sum.
+    #[test]
+    fn test_file_graph_weights_edges_by_kind() {
+        let (store, dir) = temp_store("edge_weights");
+        let conn = store.conn();
+        for (id, path) in [(1, "a.rs"), (2, "b.rs")] {
+            conn.execute(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+                 VALUES (?1, ?2, 'rust', 1, 0, X'00', 'ready', 0)",
+                params![id, path],
+            )
+            .unwrap();
+        }
+        let insert = |kind: &str, confidence: f64| {
+            conn.execute(
+                "INSERT INTO edges(src_file_id, dst_file_id, dst_name_hint, edge_kind, call_line, confidence, source)
+                 VALUES (1, 2, 'x', ?1, 1, ?2, 'ast')",
+                params![kind, confidence],
+            )
+            .unwrap();
+        };
+        insert("extends", 0.5);
+        let weighted = store
+            .load_weighted_file_graph()
+            .unwrap()
+            .into_iter()
+            .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
+            .map(|(_, _, w)| w)
+            .expect("edge must appear in the graph");
+        assert!(
+            (weighted - 0.7).abs() < 1e-9,
+            "extends at 0.5 confidence must weigh 0.7, got {weighted}"
+        );
+
+        // Same confidence, different kind: the weight has to move.
+        conn.execute("DELETE FROM edges", []).unwrap();
+        insert("references", 0.5);
+        let weighted = store
+            .load_weighted_file_graph()
+            .unwrap()
+            .into_iter()
+            .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
+            .map(|(_, _, w)| w)
+            .unwrap();
+        assert!(
+            (weighted - 0.3).abs() < 1e-9,
+            "references at 0.5 confidence must weigh 0.3, got {weighted}"
+        );
+
+        // The todo gate verbatim: `extends` at 0.9 confidence vs `calls` at 0.5 -- the
+        // former must weigh 1.26, the latter 0.5, i.e. the kind multiplier is 1.4 vs 1.0.
+        conn.execute("DELETE FROM edges", []).unwrap();
+        insert("extends", 0.9);
+        let extends_w = store
+            .load_weighted_file_graph()
+            .unwrap()
+            .into_iter()
+            .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
+            .map(|(_, _, w)| w)
+            .unwrap();
+        conn.execute("DELETE FROM edges", []).unwrap();
+        insert("calls", 0.5);
+        let calls_w = store
+            .load_weighted_file_graph()
+            .unwrap()
+            .into_iter()
+            .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
+            .map(|(_, _, w)| w)
+            .unwrap();
+        assert!((extends_w - 1.26).abs() < 1e-9, "extends@0.9 -> 1.26, got {extends_w}");
+        assert!((calls_w - 0.5).abs() < 1e-9, "calls@0.5 -> 0.5, got {calls_w}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PRD §7.3: co-change weight enters the graph normalised, then scaled by 0.35.
+    ///
+    /// The stored weight is a decayed commit count, so 30 recent co-commits used to push an
+    /// edge of 10.5 into a graph whose structural edges sit near 1.0 -- git history owned the
+    /// whole walk. Normalisation has to bound the contribution without flattening a cold
+    /// repository (a global maximum would leave a single-pair history at zero forever).
+    #[test]
+    fn test_cochange_weight_is_normalised_before_the_coefficient() {
+        let (store, dir) = temp_store("cochange_norm");
+        let conn = store.conn();
+        let insert_pair = |a: &str, b: &str, w: f64| {
+            conn.execute(
+                "INSERT INTO git_cochange(file_a, file_b, cochange_count, weight) VALUES (?1, ?2, 30, ?3)",
+                params![a, b, w],
+            )
+            .unwrap();
+        };
+        // A cold repository: one pair, 30 recent co-changes. Normalised to 1.0, so the
+        // contribution is exactly the coefficient -- the loudest git history can ever be.
+        insert_pair("a.rs", "b.rs", 30.0);
+        let graph = store.load_weighted_file_graph().unwrap();
+        let get = |s: &str, d: &str| {
+            graph
+                .iter()
+                .find(|(x, y, _)| x == s && y == d)
+                .map(|(_, _, w)| *w)
+                .unwrap()
+        };
+        assert!(
+            (get("a.rs", "b.rs") - 0.35).abs() < 1e-9,
+            "a lone pair must contribute exactly 0.35, got {}",
+            get("a.rs", "b.rs")
+        );
+
+        // A busier history: a also moved with c. Shares of the same 0.35 budget, in
+        // proportion, and never above it.
+        insert_pair("a.rs", "c.rs", 3.0);
+        let graph = store.load_weighted_file_graph().unwrap();
+        let get = |s: &str, d: &str| {
+            graph
+                .iter()
+                .find(|(x, y, _)| x == s && y == d)
+                .map(|(_, _, w)| *w)
+                .unwrap()
+        };
+        // mass(a) = 33 is the larger endpoint total for both pairs.
+        assert!((get("a.rs", "b.rs") - 0.35 * 30.0 / 33.0).abs() < 1e-9);
+        assert!((get("a.rs", "c.rs") - 0.35 * 3.0 / 33.0).abs() < 1e-9);
+        assert!(
+            get("a.rs", "b.rs") <= 0.35 + 1e-9,
+            "30 co-changes must not outweigh the 0.35 coefficient"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ace_find_references` reports call sites; a subclass is not a caller.
+    ///
+    /// The filter is what keeps the rendered output identical now that the graph also stores
+    /// subtype edges. Without it the tool would list `class Dog` under "callers" of `Animal`.
+    #[test]
+    fn test_find_callers_reports_call_sites_only() {
+        let (store, dir) = temp_store("callers_only");
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+             VALUES (1, 'a.rs', 'rust', 1, 0, X'00', 'ready', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+             VALUES (10, 1, 'Dog', 'Dog', 'class', 'class Dog', 'public', 1, 2, 0, 10)",
+            [],
+        )
+        .unwrap();
+        for kind in ["calls", "extends"] {
+            conn.execute(
+                "INSERT INTO edges(src_file_id, src_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source)
+                 VALUES (1, 10, 'Animal', NULL, 0, ?1, 3, 0.9, 'ast')",
+                params![kind],
+            )
+            .unwrap();
+        }
+        let callers = store.find_callers("Animal", None).unwrap();
+        assert_eq!(callers.len(), 1, "only the call site is a caller");
+        assert_eq!(callers[0].edge_kind, "calls");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `sym` channel's recall source: name variants must all resolve (query as typed,
+    /// lowercase, underscore form) and `path_prefix` must filter, because the channel runs
+    /// on the hybrid hot path where a caller may scope the search to one directory.
+    #[test]
+    fn test_symbol_search_matches_name_variants_and_respects_path_prefix() {
+        let (store, dir) = temp_store("symbol_search");
+        let conn = store.conn();
+        conn.execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+               VALUES (1, 'src/graph.rs', 'rust', 1, 0, X'01', 'ready', 0),
+                      (2, 'src/store.rs', 'rust', 1, 0, X'02', 'ready', 0);
+             INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+               VALUES (10, 1, 'personalized_pagerank', 'personalized_pagerank', 'function', 'fn', 'public', 1, 2, 0, 10),
+                      (11, 2, 'save', 'Store::save', 'function', 'fn', 'public', 1, 2, 0, 10);
+             INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+               VALUES (20, 1, 10, 'src/graph.rs', 'personalized_pagerank', X'03', 1, 2, 4, 'fn personalized_pagerank() {}', 'fn personalized pagerank'),
+                      (21, 2, 11, 'src/store.rs', 'save', X'04', 1, 2, 4, 'fn save() {}', 'fn save');",
+        )
+        .unwrap();
+
+        // `personalized pagerank` (q_lower) resolves nothing on its own -- the underscore
+        // form is what names the symbol.
+        let hits = store
+            .symbol_search("personalized pagerank", "personalized pagerank", "personalized_pagerank", None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "the underscore form must name the symbol");
+        assert_eq!(hits[0].rel_path, "src/graph.rs");
+
+        let scoped = store
+            .symbol_search("save", "save", "save", Some("src/store.rs"), 10)
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].symbol_name, "save");
+
+        let excluded = store
+            .symbol_search("save", "save", "save", Some("src/graph.rs"), 10)
+            .unwrap();
+        assert!(excluded.is_empty(), "a path_prefix that matches no definition must return nothing");
+
+        let none = store.symbol_search("", "", "", None, 10).unwrap();
+        assert!(none.is_empty(), "an empty query must not scan");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 1-Hop channel's store half: both edge directions are one hop, each row
+    /// names the seed it hangs off (so the caller decays by its own parent), and
+    /// the edge confidence survives for that decay.
+    #[test]
+    fn test_neighbor_chunks_returns_both_directions_with_confidence_and_seed() {
+        let (store, dir) = temp_store("neighbor_chunks");
+        let conn = store.conn();
+        conn.execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+               VALUES (1, 'src/a.rs', 'rust', 1, 0, X'01', 'ready', 0);
+             INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+               VALUES (100, 1, 'a', 'a', 'function', 'fn a()', 'public', 1, 2, 0, 10),
+                      (101, 1, 'b', 'b', 'function', 'fn b()', 'public', 3, 4, 11, 20),
+                      (102, 1, 'c', 'c', 'function', 'fn c()', 'public', 5, 6, 21, 30);
+             INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+               VALUES (10, 1, 100, 'src/a.rs', 'a', X'02', 1, 2, 4, 'fn a() {}', 'fn a'),
+                      (11, 1, 101, 'src/a.rs', 'b', X'03', 3, 4, 4, 'fn b() {}', 'fn b'),
+                      (12, 1, 102, 'src/a.rs', 'c', X'04', 5, 6, 4, 'fn c() {}', 'fn c');
+             INSERT INTO edges(src_file_id, src_symbol_id, dst_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source) VALUES
+               (1, 100, 101, 'b', NULL, 0, 'calls', 1, 0.9, 'ast'),
+               (1, 102, 100, 'a', NULL, 0, 'calls', 5, 0.8, 'ast');",
+        )
+        .unwrap();
+
+        let rows = store.neighbor_chunks(&[100], 10).unwrap();
+        assert_eq!(rows.len(), 2, "a callee and a caller are both one hop");
+        // Confidence desc: the callee (0.9) before the caller (0.8).
+        assert_eq!(rows[0].0.symbol_name, "b");
+        assert!((rows[0].1 - 0.9).abs() < 1e-12);
+        assert_eq!(rows[0].2, 100, "the row must name the seed it connects to");
+        assert_eq!(rows[1].0.symbol_name, "c");
+        assert!((rows[1].1 - 0.8).abs() < 1e-12);
+        assert_eq!(rows[1].2, 100);
+
+        assert!(store.neighbor_chunks(&[], 10).unwrap().is_empty());
+        assert!(store.neighbor_chunks(&[999], 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `./src/main.rs` and `/src/main.rs` were compared verbatim against `rel_path`, which
     /// carries neither prefix, so both silently matched nothing.
     #[test]
@@ -1552,7 +1982,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
         let mut cfg = ace_core::config::AceConfig::default();
-        cfg.embedding.provider = "openai".to_string();
+        cfg.embedding.provider = "openai_compat".to_string();
         crate::sync::reconcile::reconcile_workspace(&mut store, &dir, &cfg).unwrap();
 
         for prefix in ["src/a.rs", "./src/a.rs", "/src/a.rs"] {
@@ -1574,7 +2004,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
         let mut cfg = ace_core::config::AceConfig::default();
-        cfg.embedding.provider = "openai".to_string();
+        cfg.embedding.provider = "openai_compat".to_string();
         let mut store = store;
         crate::sync::reconcile::reconcile_workspace(&mut store, &dir, &cfg).unwrap();
 
@@ -1778,11 +2208,11 @@ mod tests {
                (2, 'crates/ace-cli/lib.rs', 'rust', 10, 1, X'02', 1),
                (3, 'src/a_b/mod.rs', 'rust', 10, 1, X'03', 1),
                (4, 'src/axb/mod.rs', 'rust', 10, 1, X'04', 1);
-             INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized) VALUES
-               (10, 1, 'crates/ace/lib.rs', 'alpha', X'10', X'10', 1, 1, 0, 5, 5, 'alpha', 'alpha'),
-               (20, 2, 'crates/ace-cli/lib.rs', 'alpha', X'20', X'20', 1, 1, 0, 5, 5, 'alpha', 'alpha'),
-               (30, 3, 'src/a_b/mod.rs', 'beta', X'30', X'30', 1, 1, 0, 4, 4, 'beta', 'beta'),
-               (40, 4, 'src/axb/mod.rs', 'beta', X'40', X'40', 1, 1, 0, 4, 4, 'beta', 'beta');"
+             INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES
+               (10, 1, 'crates/ace/lib.rs', 'alpha', X'10', 1, 1, 5, 'alpha', 'alpha'),
+               (20, 2, 'crates/ace-cli/lib.rs', 'alpha', X'20', 1, 1, 5, 'alpha', 'alpha'),
+               (30, 3, 'src/a_b/mod.rs', 'beta', X'30', 1, 1, 4, 'beta', 'beta'),
+               (40, 4, 'src/axb/mod.rs', 'beta', X'40', 1, 1, 4, 'beta', 'beta');"
         ).unwrap();
 
         let fts_ace = store.fts_search("\"alpha\"", Some("crates/ace"), 10).unwrap();
@@ -1812,9 +2242,9 @@ mod tests {
             .execute_batch(
                 "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at) VALUES
                    (1, 'src/a.rs', 'rust', 30, 1, X'01', 1);
-                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized) VALUES
-                   (10, 1, 'src/a.rs', 'alpha', X'02', X'02', 1, 2, 0, 12, 9, 'fn alpha() {}', 'fn alpha'),
-                   (11, 1, 'src/a.rs', 'beta',  X'03', X'03', 4, 5, 13, 25, 8, 'fn beta() {}',  'fn beta');
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES
+                   (10, 1, 'src/a.rs', 'alpha', X'02', 1, 2, 9, 'fn alpha() {}', 'fn alpha'),
+                   (11, 1, 'src/a.rs', 'beta',  X'03', 4, 5, 8, 'fn beta() {}',  'fn beta');
                  INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte) VALUES
                    (100, 1, 'alpha', 'alpha', 'function', 'fn alpha()', 'public', 1, 2, 0, 12);",
             )
@@ -1858,9 +2288,9 @@ mod tests {
         let mut stmt = store
             .conn()
             .prepare(
-                "INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash,
-                                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized)
-                 VALUES (?1, 1, 'src/big.rs', 'sym', X'02', X'02', ?1, ?1, 0, 1, 1, 'x', 'x')",
+                "INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash,
+                                    start_line, end_line, non_ws_chars, content, pretokenized)
+                 VALUES (?1, 1, 'src/big.rs', 'sym', X'02', ?1, ?1, 1, 'x', 'x')",
             )
             .unwrap();
         let ids: Vec<i64> = (1..=1_200).collect();
@@ -1884,9 +2314,9 @@ mod tests {
             .execute_batch(
                 "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
                    VALUES (1, 'src/auth.rs', 'rust', 32, 1, X'01', 1);
-                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash,
-                                    start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized)
-                   VALUES (10, 1, 'src/auth.rs', 'verify_token', X'AA', X'BB', 1, 3, 0, 24, 18,
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash,
+                                    start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 'src/auth.rs', 'verify_token', X'BB', 1, 3, 18,
                            'fn verify_token() {}', 'fn verify token');
                  INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (10, 'upsert', 1);",
             )
@@ -1913,7 +2343,7 @@ mod tests {
         let db_path = dir.join("index.db");
         assert_eq!(
             store.get_meta("schema_version").unwrap().as_deref(),
-            Some("2")
+            Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
         );
 
         store.set_meta("schema_version", "1").unwrap();

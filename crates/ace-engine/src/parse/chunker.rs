@@ -6,8 +6,6 @@ pub struct ExtractedChunk {
     pub symbol_name: String,
     pub start_line: u32,
     pub end_line: u32,
-    pub start_byte: usize,
-    pub end_byte: usize,
     pub non_ws_chars: usize,
     pub content: String,
     pub pretokenized: String,
@@ -130,13 +128,6 @@ pub fn chunk_source_with_scopes(
     if lines.is_empty() {
         return Vec::new();
     }
-    let mut line_byte_offsets = Vec::with_capacity(lines.len() + 1);
-    let mut offset = 0usize;
-    for line in &lines {
-        line_byte_offsets.push(offset);
-        offset += line.len() + 1;
-    }
-    line_byte_offsets.push(source.len());
 
     let mut chunks = Vec::new();
     for (seg_start, seg_end, name, scope_label) in segments(lines.len(), symbols) {
@@ -150,8 +141,6 @@ pub fn chunk_source_with_scopes(
         }
         push_window_chunks(
             &lines,
-            &line_byte_offsets,
-            source.len(),
             rel_path,
             seg_start,
             seg_end,
@@ -243,8 +232,6 @@ fn segments<'a>(n: usize, symbols: &'a [SymbolSpan]) -> Vec<(usize, usize, &'a s
 #[allow(clippy::too_many_arguments)]
 fn push_window_chunks(
     lines: &[&str],
-    line_byte_offsets: &[usize],
-    source_len: usize,
     rel_path: &str,
     seg_start: usize,
     seg_end: usize,
@@ -271,8 +258,6 @@ fn push_window_chunks(
                 break;
             }
         }
-        let start_byte = line_byte_offsets[start_idx];
-        let end_byte = line_byte_offsets[end_idx].min(source_len);
         let content = lines[start_idx..end_idx].join("\n");
         let scope = if scope_label.is_empty() {
             None
@@ -299,12 +284,23 @@ fn push_window_chunks(
                 .unwrap_or(false);
             if mergeable {
                 let prev = out.last_mut().expect("checked above");
-                prev.content.push('\n');
-                prev.content.push_str(&content);
-                prev.end_line = end_idx as u32;
-                prev.end_byte = end_byte;
-                prev.non_ws_chars += acc_non_ws;
-                prev.pretokenized = pretokenize_text(&format!("{}{}", header, prev.content));
+                // The piece usually starts `fallback_overlap_lines` before the previous piece
+                // ended, so appending `content` verbatim writes those lines into the same chunk
+                // twice. That breaks the one invariant the rest of the pipeline relies on:
+                // packer.rs numbers a chunk's lines as `start_line + offset`, so a duplicated
+                // prefix makes every following line carry the wrong file line number in the
+                // answer. `non_ws_chars` understated the real size for the same reason.
+                let prev_end_idx = prev.end_line as usize;
+                let append_from = start_idx.max(prev_end_idx.min(end_idx));
+                if append_from < end_idx {
+                    let extra_non_ws: usize =
+                        lines[append_from..end_idx].iter().map(|l| non_ws_len(l)).sum();
+                    prev.content.push('\n');
+                    prev.content.push_str(&lines[append_from..end_idx].join("\n"));
+                    prev.end_line = end_idx as u32;
+                    prev.non_ws_chars += extra_non_ws;
+                    prev.pretokenized = pretokenize_text(&format!("{}{}", header, prev.content));
+                }
                 if end_idx >= seg_end {
                     break;
                 }
@@ -321,8 +317,6 @@ fn push_window_chunks(
             symbol_name: symbol_name.to_string(),
             start_line: (start_idx + 1) as u32,
             end_line: end_idx as u32,
-            start_byte,
-            end_byte,
             non_ws_chars: acc_non_ws,
             content,
             pretokenized,
@@ -352,12 +346,64 @@ mod tests {
     }
 
     fn cfg_with_min(min_non_ws: usize) -> ChunkingConfig {
+        cfg_with(min_non_ws, 0)
+    }
+
+    fn cfg_with(min_non_ws: usize, overlap: usize) -> ChunkingConfig {
         ChunkingConfig {
             min_non_ws_chars: min_non_ws,
             target_non_ws_chars: 300,
             max_non_ws_chars: 400,
-            fallback_overlap_lines: 0,
+            fallback_overlap_lines: overlap,
         }
+    }
+
+    /// The chunk's text must be exactly the file lines in `start_line..=end_line`, in order.
+    /// packer.rs derives a line number as `start_line + offset`, so any drift here turns into
+    /// code attributed to the wrong line in the answer the model reads.
+    fn assert_text_matches_declared_range(src: &str, chunks: &[ExtractedChunk]) {
+        let src_lines: Vec<&str> = src.lines().collect();
+        for c in chunks {
+            let actual: Vec<&str> = c.content.lines().collect();
+            let expected = &src_lines[c.start_line as usize - 1..c.end_line as usize];
+            assert_eq!(
+                actual, expected,
+                "chunk {}..{} does not hold those lines",
+                c.start_line, c.end_line
+            );
+            assert_eq!(
+                non_ws_len(&c.content),
+                c.non_ws_chars,
+                "non_ws_chars must describe the text the chunk actually carries"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_merged_tail_does_not_repeat_the_overlap_lines() {
+        // Production runs with a non-zero `fallback_overlap_lines`, so the tail piece starts
+        // inside the previous piece. Folding it back must append only the lines the previous
+        // piece did not already cover -- otherwise the merged chunk carries the shared prefix
+        // twice and every line after it is off by the overlap length.
+        let src = splittable_source();
+        let spans = vec![SymbolSpan {
+            name: "big".to_string(),
+            kind: "function".to_string(),
+            start_line: 1,
+            end_line: 42,
+            scope_label: String::new(),
+        }];
+
+        let with_overlap = chunk_source_with_symbols("src/a.rs", &src, &cfg_with(120, 3), &spans);
+        let no_merge = chunk_source_with_symbols("src/a.rs", &src, &cfg_with(0, 3), &spans);
+        assert!(
+            with_overlap.len() < no_merge.len(),
+            "the fixture must actually trigger the merge: {} vs {}",
+            with_overlap.len(),
+            no_merge.len()
+        );
+        assert_text_matches_declared_range(&src, &with_overlap);
+        assert_text_matches_declared_range(&src, &no_merge);
     }
 
     #[test]

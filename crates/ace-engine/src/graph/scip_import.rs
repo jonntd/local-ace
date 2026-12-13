@@ -10,7 +10,7 @@ pub struct ScipEdgeDump {
     pub edges: Vec<ScipEdgeItem>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct ScipEdgeItem {
     pub src_path: String,
     /// 1-based line of the call, matching `edges.call_line` and every editor gutter.
@@ -44,7 +44,9 @@ pub struct ScipImportReport {
 /// modules, `.` for namespaces, and `#` for method descriptors
 /// (`crate::b::beta().`, `MyType#beta().`). Our `symbols.name` column stores the
 /// bare identifier, so an exact match against the full descriptor never fires.
-fn short_symbol_name(symbol: &str) -> &str {
+/// Public because `bench scip --root --scip` normalises truth edges through the
+/// same rule it compares against `edges.dst_name_hint`.
+pub fn short_symbol_name(symbol: &str) -> &str {
     // Trim the trailing descriptor noise (`().`) *before* looking for separators.
     // `MyType#beta().` ends in a `.`, so splitting first would yield an empty tail
     // and silently fall back to the fully-qualified string.
@@ -169,7 +171,9 @@ fn import_scip_edges(store: &mut SqliteStore, edges: Vec<ScipEdgeItem>) -> AceRe
 }
 
 struct ScipOccurrence {
-    start_line: u32,
+    /// `None` when the occurrence carries no usable position (scip.proto allows
+    /// range-less occurrences); such entries must not become edges.
+    start_line: Option<u32>,
     symbol: String,
     symbol_roles: i32,
 }
@@ -247,7 +251,8 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> AceResult<()> {
 
 fn parse_occurrence(buf: &[u8]) -> AceResult<ScipOccurrence> {
     let mut pos = 0usize;
-    let mut start_line: Option<u32> = None;
+    let mut legacy_line: Option<u32> = None;
+    let mut typed_line: Option<u32> = None;
     let mut symbol = String::new();
     let mut symbol_roles = 0i32;
     while pos < buf.len() {
@@ -261,16 +266,16 @@ fn parse_occurrence(buf: &[u8]) -> AceResult<ScipOccurrence> {
                 let mut rpos = 0usize;
                 if rpos < raw.len() {
                     let line = read_varint(raw, &mut rpos)? as i32;
-                    if start_line.is_none() && line >= 0 {
-                        start_line = Some(line as u32);
+                    if legacy_line.is_none() && line >= 0 {
+                        legacy_line = Some(line as u32);
                     }
                 }
             }
             (1, 0) => {
                 // unpacked repeated int32 range
                 let line = read_varint(buf, &mut pos)? as i32;
-                if start_line.is_none() && line >= 0 {
-                    start_line = Some(line as u32);
+                if legacy_line.is_none() && line >= 0 {
+                    legacy_line = Some(line as u32);
                 }
             }
             (2, 2) => {
@@ -280,14 +285,40 @@ fn parse_occurrence(buf: &[u8]) -> AceResult<ScipOccurrence> {
             (3, 0) => {
                 symbol_roles = read_varint(buf, &mut pos)? as i32;
             }
+            // scip-go >= 0.2 emits the typed `single_line_range` / `multi_line_range`
+            // oneof instead of the deprecated `repeated int32` form. The protobuf spec
+            // says the typed form takes precedence when both are present.
+            (8, 2) | (9, 2) => {
+                let raw = read_bytes(buf, &mut pos)?;
+                if let Some(line) = parse_range_start_line(raw)? {
+                    typed_line = Some(line);
+                }
+            }
             _ => skip_field(buf, &mut pos, wire)?,
         }
     }
     Ok(ScipOccurrence {
-        start_line: start_line.unwrap_or(0),
+        start_line: typed_line.or(legacy_line),
         symbol,
         symbol_roles,
     })
+}
+
+/// Both typed SCIP range variants (`SingleLineRange`, `MultiLineRange`) keep the
+/// starting line in sub-message field 1.
+fn parse_range_start_line(buf: &[u8]) -> AceResult<Option<u32>> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        if field == 1 && wire == 0 {
+            let line = read_varint(buf, &mut pos)? as i32;
+            return Ok(if line >= 0 { Some(line as u32) } else { None });
+        }
+        skip_field(buf, &mut pos, wire)?;
+    }
+    Ok(None)
 }
 
 fn parse_document(buf: &[u8]) -> AceResult<ScipDocument> {
@@ -319,7 +350,11 @@ fn parse_document(buf: &[u8]) -> AceResult<ScipDocument> {
 /// Decodes a native binary SCIP `Index` protobuf into call/reference edges.
 ///
 /// SCIP `Occurrence.symbol_roles` bit 0 (`0x1`) marks a Definition; all other occurrences
-/// referencing a known non-local definition symbol become 1-based edges.
+/// referencing a known non-local definition symbol become 1-based edges. Occurrences may
+/// carry their position either in the deprecated `repeated int32` range or in the typed
+/// `single_line_range` / `multi_line_range` messages (scip-go >= 0.2 emits only the typed
+/// form); the typed form wins. Occurrences with no position at all are dropped instead of
+/// being pinned to line 1.
 pub fn decode_scip_protobuf_edges(bytes: &[u8]) -> AceResult<Vec<ScipEdgeItem>> {
     let mut pos = 0usize;
     let mut docs = Vec::new();
@@ -366,10 +401,16 @@ pub fn decode_scip_protobuf_edges(bytes: &[u8]) -> AceResult<Vec<ScipEdgeItem>> 
             {
                 continue;
             }
+            // A range-less occurrence names a symbol but not a source position. An edge
+            // anchored to nothing would surface as a fabricated call at line 1 -- every
+            // scip-go edge used to come out as `auth.go:1 -> ...` because of this.
+            let Some(start_line) = occ.start_line else {
+                continue;
+            };
             if let Some(dst_path) = defs.get(&occ.symbol) {
                 edges.push(ScipEdgeItem {
                     src_path: doc.relative_path.clone(),
-                    src_line: occ.start_line.saturating_add(1),
+                    src_line: start_line.saturating_add(1),
                     dst_path: dst_path.clone(),
                     dst_symbol: occ.symbol.clone(),
                 });
@@ -568,6 +609,40 @@ mod tests {
         occ
     }
 
+    /// `SingleLineRange` sub-message: line(1), start_character(2), end_character(3).
+    fn encode_single_line_range(line: u32, start_char: u32, end_char: u32) -> Vec<u8> {
+        let mut r = Vec::new();
+        for (field, value) in [(1u64, line), (2, start_char), (3, end_char)] {
+            encode_varint(field << 3, &mut r);
+            encode_varint(value as u64, &mut r);
+        }
+        r
+    }
+
+    /// `MultiLineRange` sub-message: start_line(1), start_character(2), end_line(3),
+    /// end_character(4).
+    fn encode_multi_line_range(start_line: u32, start_char: u32, end_line: u32, end_char: u32) -> Vec<u8> {
+        let mut r = Vec::new();
+        for (field, value) in [(1u64, start_line), (2, start_char), (3, end_line), (4, end_char)] {
+            encode_varint(field << 3, &mut r);
+            encode_varint(value as u64, &mut r);
+        }
+        r
+    }
+
+    /// scip-go >= 0.2 occurrence: typed range in field 8 (single-line) or 9 (multi-line),
+    /// no deprecated `repeated int32` range.
+    fn encode_typed_occurrence(range_field: u64, range: &[u8], symbol: &str, roles: i32) -> Vec<u8> {
+        let mut occ = Vec::new();
+        encode_bytes_field(range_field, range, &mut occ);
+        encode_bytes_field(2, symbol.as_bytes(), &mut occ);
+        if roles != 0 {
+            encode_varint(3 << 3, &mut occ);
+            encode_varint(roles as u64, &mut occ);
+        }
+        occ
+    }
+
     fn encode_document(rel_path: &str, occs: &[Vec<u8>]) -> Vec<u8> {
         let mut doc = Vec::new();
         encode_bytes_field(1, rel_path.as_bytes(), &mut doc);
@@ -608,6 +683,82 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// scip-go >= 0.2 puts positions in the typed `single_line_range` (field 8) instead of
+    /// the deprecated `repeated int32` range, and the typed form wins when both exist.
+    /// Before this was decoded, every scip-go edge came out with `start_line: 0` because
+    /// field 8 was silently skipped.
+    #[test]
+    fn test_typed_single_line_range_wins_over_the_deprecated_range() {
+        let sym = "rust-analyzer cargo probe 0.1.0 b/beta().";
+        let doc_b = encode_document(
+            "src/b.rs",
+            &[encode_typed_occurrence(8, &encode_single_line_range(0, 0, 4), sym, 0x1)],
+        );
+        // Deprecated range claims line 99, typed range claims line 6 -> edge at 7.
+        let mut occ = encode_occurrence(99, sym, 0x0);
+        let typed = encode_single_line_range(6, 4, 9);
+        encode_bytes_field(8, &typed, &mut occ);
+        let doc_a = encode_document("src/a.rs", &[occ]);
+
+        let mut index_pb = Vec::new();
+        encode_bytes_field(2, &doc_b, &mut index_pb);
+        encode_bytes_field(2, &doc_a, &mut index_pb);
+
+        let edges = decode_scip_protobuf_edges(&index_pb).unwrap();
+        assert_eq!(edges.len(), 1, "got {:?}", edges);
+        assert_eq!(edges[0].src_path, "src/a.rs");
+        assert_eq!(edges[0].src_line, 7);
+        assert_eq!(edges[0].dst_path, "src/b.rs");
+    }
+
+    /// The multi-line variant of the typed range keeps its start line in the same
+    /// sub-message field; the edge must anchor there, not at line 1.
+    #[test]
+    fn test_typed_multi_line_range_uses_its_start_line() {
+        let sym = "rust-analyzer cargo probe 0.1.0 b/beta().";
+        let doc_b = encode_document(
+            "src/b.rs",
+            &[encode_typed_occurrence(9, &encode_multi_line_range(0, 0, 3, 1), sym, 0x1)],
+        );
+        let doc_a = encode_document(
+            "src/a.rs",
+            &[encode_typed_occurrence(
+                9,
+                &encode_multi_line_range(5, 2, 6, 8),
+                sym,
+                0x8, // ReadAccess in scip >= 0.10: a plain reference, not a definition
+            )],
+        );
+
+        let mut index_pb = Vec::new();
+        encode_bytes_field(2, &doc_b, &mut index_pb);
+        encode_bytes_field(2, &doc_a, &mut index_pb);
+
+        let edges = decode_scip_protobuf_edges(&index_pb).unwrap();
+        assert_eq!(edges.len(), 1, "got {:?}", edges);
+        assert_eq!(edges[0].src_line, 6);
+    }
+
+    /// scip.proto allows occurrences with no range at all. Pinning them to line 1
+    /// fabricated call sites out of position-less entries.
+    #[test]
+    fn test_a_rangeless_occurrence_is_dropped_not_pinned_to_line_1() {
+        let sym = "rust-analyzer cargo probe 0.1.0 b/beta().";
+        let doc_b = encode_document("src/b.rs", &[encode_occurrence(0, sym, 0x1)]);
+        let mut bare = Vec::new();
+        encode_bytes_field(2, sym.as_bytes(), &mut bare);
+        encode_varint(3 << 3, &mut bare);
+        encode_varint(0x8, &mut bare);
+        let doc_a = encode_document("src/a.rs", &[bare]);
+
+        let mut index_pb = Vec::new();
+        encode_bytes_field(2, &doc_b, &mut index_pb);
+        encode_bytes_field(2, &doc_a, &mut index_pb);
+
+        let edges = decode_scip_protobuf_edges(&index_pb).unwrap();
+        assert!(edges.is_empty(), "got {:?}", edges);
+    }
+
     /// Nine continuation bytes then a terminator decode to `u64::MAX`, so the field claims to
     /// be larger than the address space. `*pos + len` wrapped to a small number, passed the
     /// bounds check, and panicked on the slice -- a crash instead of an error message.

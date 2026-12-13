@@ -116,7 +116,8 @@ type TruthEdge = (String, u32, String);
 ///
 /// The fixture is small on purpose: the metric is only meaningful when the truth is exact,
 /// and a hand-written truth file is exact by construction. Real repositories plug in their
-/// own dump via `local-ace import-scip`; this suite guards the cascade from regressing.
+/// own dump via `bench scip --root <repo> --scip <index.scip>` (`run_scip_bench_repo`);
+/// this suite guards the cascade from regressing.
 pub fn run_scip_bench() -> Result<()> {
     let base = std::env::temp_dir().join(format!("local_ace_scip_{}", std::process::id()));
     if base.exists() {
@@ -156,7 +157,96 @@ pub fn run_scip_bench() -> Result<()> {
     let truth = read_truth(&truth_path)?;
     let predicted = dump_resolved(&store)?;
 
-    let tp = truth.intersection(&predicted).count();
+    let (precision, recall, _f1) = print_prf(&truth, &predicted, "SCIP bench (fixture)");
+    println!("  truth edges      {}", truth.len());
+    println!("  predicted edges  {}", predicted.len());
+
+    let _ = std::fs::remove_dir_all(&base);
+    if precision < 0.9 || recall < 0.9 {
+        anyhow::bail!(
+            "SCIP bench below gate: precision={:.3} recall={:.3}",
+            precision,
+            recall
+        );
+    }
+    println!("SCIP bench: above gate (precision >= 0.90, recall >= 0.90).");
+    Ok(())
+}
+
+/// Real-repository SCIP evaluation: `bench scip --root <repo> --scip <index.scip>`.
+///
+/// Decodes a compiler-grade SCIP index (e.g. `scip-python index .` over django),
+/// builds our AST cascade over the same checkout in a throwaway store, and reports
+/// Precision / Recall / F1 of the resolver against the SCIP edges as truth. The
+/// store lives in a temp dir: a bench must not clobber the repo's own index.
+///
+/// Report-only on purpose. The hard gate stays on the hand-written fixture, where
+/// the truth is exact; here the truth is compiler-grade, not exact -- SCIP sees
+/// dynamic calls we cannot see statically, and the cascade emits edge kinds SCIP
+/// does not model -- so a fixed threshold would encode a lie.
+pub fn run_scip_bench_repo(root: &Path, scip: &Path) -> Result<()> {
+    use ace_engine::graph::scip_import::{decode_scip_protobuf_edges, short_symbol_name};
+
+    let root = root.canonicalize()?;
+    anyhow::ensure!(root.is_dir(), "--root {} is not a directory", root.display());
+    anyhow::ensure!(scip.is_file(), "--scip {} is not a file", scip.display());
+
+    let bytes = std::fs::read(scip)?;
+    let decoded = decode_scip_protobuf_edges(&bytes)?;
+    anyhow::ensure!(
+        !decoded.is_empty(),
+        "no edges decoded from {}; is it a native SCIP protobuf index (not a JSON dump)?",
+        scip.display()
+    );
+
+    // Truth tuples are normalised to the bare callee name -- the same shape
+    // `dump_resolved_edge_keys` produces; SCIP's fully-qualified strings would
+    // otherwise never match `edges.dst_name_hint`.
+    let truth: BTreeSet<TruthEdge> = decoded
+        .iter()
+        .map(|e| {
+            (
+                e.src_path.clone(),
+                e.src_line,
+                short_symbol_name(&e.dst_symbol).to_string(),
+            )
+        })
+        .collect();
+
+    let base = std::env::temp_dir().join(format!("local_ace_scip_repo_{}", std::process::id()));
+    if base.exists() {
+        std::fs::remove_dir_all(&base)?;
+    }
+    std::fs::create_dir_all(&base)?;
+    let cfg = AceConfig::default();
+    let mut store = SqliteStore::open(&base.join("index.db"))?;
+    let t = Instant::now();
+    reconcile_workspace(&mut store, &root, &cfg)?;
+    let predicted = dump_resolved(&store)?;
+
+    println!(
+        "repo {} indexed in {:.1}s: {} chunks",
+        root.display(),
+        t.elapsed().as_secs_f64(),
+        store.chunk_count()?
+    );
+    let (_precision, _recall, _f1) = print_prf(&truth, &predicted, "SCIP bench (real repo)");
+    println!("  scip edges       {} (from {})", truth.len(), scip.display());
+    println!("  predicted edges  {}", predicted.len());
+    println!("  note: report-only; the 0.90 gate runs on the synthetic fixture");
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+/// Prints precision / recall / F1 plus the first misses and ghosts, and returns the
+/// triple. Shared by the fixture and real-repo SCIP benches so both report the same
+/// way.
+fn print_prf(
+    truth: &BTreeSet<TruthEdge>,
+    predicted: &BTreeSet<TruthEdge>,
+    title: &str,
+) -> (f64, f64, f64) {
+    let tp = truth.intersection(predicted).count();
     let precision = if predicted.is_empty() {
         0.0
     } else {
@@ -173,30 +263,18 @@ pub fn run_scip_bench() -> Result<()> {
         2.0 * precision * recall / (precision + recall)
     };
 
-    println!("SCIP bench (fixture):");
-    println!("  truth edges      {}", truth.len());
-    println!("  predicted edges  {}", predicted.len());
+    println!("{title}:");
     println!("  true positives   {}", tp);
     println!("  precision        {:.3}", precision);
     println!("  recall           {:.3}", recall);
     println!("  F1               {:.3}", f1);
-    for miss in truth.difference(&predicted) {
+    for miss in truth.difference(predicted).take(10) {
         println!("  missed: {}:{} -> {}", miss.0, miss.1, miss.2);
     }
-    for ghost in predicted.difference(&truth) {
+    for ghost in predicted.difference(truth).take(10) {
         println!("  ghost:  {}:{} -> {}", ghost.0, ghost.1, ghost.2);
     }
-
-    let _ = std::fs::remove_dir_all(&base);
-    if precision < 0.9 || recall < 0.9 {
-        anyhow::bail!(
-            "SCIP bench below gate: precision={:.3} recall={:.3}",
-            precision,
-            recall
-        );
-    }
-    println!("SCIP bench: above gate (precision >= 0.90, recall >= 0.90).");
-    Ok(())
+    (precision, recall, f1)
 }
 
 fn read_truth(path: &Path) -> Result<BTreeSet<TruthEdge>> {
@@ -428,6 +506,7 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
                     &cfg.storage_tier,
                     &tier_b_path,
                 )
+                .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path)
             })
     } else {
         None
@@ -872,6 +951,45 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
         }
     }
 
+    // ---- 4. Vector scan at PRD Tier-A scale -------------------------------------------
+    // PRD §4.9 promises a 20 000 x 1024 f16 sweep under 6 ms. This builds that store
+    // synthetically (the same LCG trick the simd tests use, no rand dependency) and
+    // times the dispatched kernel end to end, so `bench hot` shows a regression next
+    // to the number it would move. ~41 MB of f16 data, by design.
+    let (scan_ms, scan_n, scan_dim) = {
+        const N: usize = 20_000;
+        const DIM: usize = 1024;
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        let mut mem = MemoryVectorStore::new(DIM);
+        let mut unit = vec![0.0f32; DIM];
+        for i in 0..N {
+            for v in unit.iter_mut() {
+                *v = next();
+            }
+            mem.upsert_f32(i as i64, &unit);
+        }
+        let mut q = vec![0.0f32; DIM];
+        for v in q.iter_mut() {
+            *v = next();
+        }
+        let _ = mem.search_top_k(&q, 40); // warm caches, first call pages the store in
+        let reps = rounds.max(3);
+        let t = Instant::now();
+        for _ in 0..reps {
+            let _ = mem.search_top_k(&q, 40);
+        }
+        (t.elapsed().as_secs_f64() * 1000.0 / reps as f64, N, DIM)
+    };
+    println!(
+        "vector scan: {scan_n} x {scan_dim} search_top_k(40): {scan_ms:.2} ms/query (PRD SLO < 6 ms)"
+    );
+
     println!(
         "{}",
         serde_json::json!({
@@ -885,6 +1003,7 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
                 "prose_queries_taken": prose_fast
             },
             "query_cache_entries": cfg.embedding.query_cache_entries,
+            "vector_scan_ms_per_query": scan_ms,
         })
     );
     Ok(())
@@ -916,7 +1035,6 @@ mod tests {
             symbol_id: None,
             rel_path: path.to_string(),
             symbol_name: String::new(),
-            signature: String::new(),
             start_line: 1,
             end_line: 2,
             content: String::new(),

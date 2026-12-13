@@ -249,8 +249,20 @@ fn url_is_loopback(base_url: &str) -> bool {
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 
 impl EmbeddingClient {
-    pub fn new(cfg: EmbeddingConfig) -> AceResult<Self> {
-        let backend = if cfg.provider.eq_ignore_ascii_case("local") {
+    pub fn new(mut cfg: EmbeddingConfig) -> AceResult<Self> {
+        // Normalise here as well, not only in `load_config`: this constructor is public, and a
+        // caller that builds a config by hand must not reach the HTTP path with a provider
+        // nothing dispatches on. An unknown value is a *configuration* error -- reporting it
+        // as a request failure later is how a typo used to look like a network problem.
+        cfg.provider = cfg.provider.trim().to_ascii_lowercase();
+        if !ace_core::config::EMBEDDING_PROVIDERS.contains(&cfg.provider.as_str()) {
+            return Err(AceError::Internal(format!(
+                "[ERR_CONFIG] embedding.provider={:?} is not one of: {}",
+                cfg.provider,
+                ace_core::config::EMBEDDING_PROVIDERS.join(", ")
+            )));
+        }
+        let backend = if cfg.provider == "local" {
             EmbedBackend::Local(Arc::new(LocalEmbedder::load(&cfg)?))
         } else {
             EmbedBackend::Http
@@ -661,6 +673,40 @@ mod tests {
     #[test]
     fn test_pack_batches_empty() {
         assert!(pack_batches(Vec::new(), 32, 1000).is_empty());
+    }
+
+    /// PRD §3.8: `provider` is a closed set. The constructor is public, so a hand-built
+    /// config must be rejected here too, not only by `load_config` -- otherwise a typo
+    /// reaches the HTTP path and reports itself as a network error.
+    #[test]
+    fn test_unknown_provider_is_rejected_at_construction() {
+        let cfg = EmbeddingConfig {
+            provider: "openai".to_string(), // plausible, but not a valid provider name
+            ..EmbeddingConfig::default()
+        };
+        let err = match EmbeddingClient::new(cfg) {
+            Ok(_) => panic!("an unknown provider must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("[ERR_CONFIG]"), "{err}");
+        assert!(err.contains("openai"), "must echo the bad value: {err}");
+        for valid in ace_core::config::EMBEDDING_PROVIDERS {
+            assert!(err.contains(valid), "must list {valid}: {err}");
+        }
+    }
+
+    /// `"Disabled"` used to satisfy `!= "disabled"` (case-sensitive) and enable HTTP
+    /// embedding while every *disabled* path also missed it; normalisation must land before
+    /// the enabled check.
+    #[test]
+    fn test_case_variants_normalise_before_the_enabled_check() {
+        let cfg = EmbeddingConfig {
+            provider: "Disabled".to_string(),
+            ..EmbeddingConfig::default()
+        };
+        let client = EmbeddingClient::new(cfg).unwrap();
+        assert!(!client.is_enabled());
+        assert_eq!(client.cfg.provider, "disabled");
     }
 
     #[test]

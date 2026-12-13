@@ -56,6 +56,9 @@ reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# tsconfig parsing stays with serde_json; this is only for Cargo.toml import maps and is
+# already compiled into the binary via ace-core's config layer, so it adds no new crate.
+toml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tree-sitter.workspace = true
@@ -66,4 +69,10 @@ tree-sitter-typescript.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-java.workspace = true
 tree-sitter-cpp.workspace = true
-gix = "0.91.0"
+# Only `git/scanner.rs` touches gix, and it needs exactly four things: `open`, `head_id`,
+# `rev_walk`, and tree/commit object access. Every one of those is ungated. The default
+# feature set pulls in 61 gix-* crates (archive, blame, protocol, credentials, negotiate,
+# merge, status, submodule, pack, ...) for machinery the scanner deliberately avoids --
+# `scanner.rs` recurses over trees by hand instead of using gix's diff engine, so shipping
+# that engine costs build time and binary size for code that never runs.
+gix = { version = "0.91.0", default-features = false, features = ["sha1"] }

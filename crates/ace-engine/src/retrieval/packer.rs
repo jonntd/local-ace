@@ -57,7 +57,7 @@ pub fn format_peek(
             cp,
             h.start_line,
             h.end_line,
-            if h.signature.is_empty() { &h.symbol_name } else { &h.signature },
+            h.symbol_name,
             h.score,
             h.sources.join(","),
             snippet
@@ -370,7 +370,6 @@ mod tests {
             symbol_id: Some(start as i64),
             rel_path: format!("src/f{}.rs", file),
             symbol_name: format!("s{}", start),
-            signature: String::new(),
             start_line: start,
             end_line: end,
             content: body.to_string(),

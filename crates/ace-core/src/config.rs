@@ -184,6 +184,10 @@ pub struct StorageTierConfig {
     pub downgrade_chunk_threshold: usize,
     pub tier_b_partitions: usize,
     pub tier_b_probe: usize,
+    /// PRD 4.15: serving Tier B semantics while more than this many outbox events are
+    /// un-embedded reads a stale vector index as if it were current. Degrade to Tier A
+    /// until the queue drains.
+    pub outbox_degrade_threshold: usize,
 }
 
 impl Default for StorageTierConfig {
@@ -193,6 +197,7 @@ impl Default for StorageTierConfig {
             downgrade_chunk_threshold: 15_000,
             tier_b_partitions: 64,
             tier_b_probe: 6,
+            outbox_degrade_threshold: 5_000,
         }
     }
 }
@@ -217,26 +222,109 @@ impl Default for GitConfig {
     }
 }
 
+/// Which platform's path rules judge a canonical workspace root. The judgement itself is a
+/// pure string test (`forbidden_root_reason`), so the Windows rules stay testable on the
+/// Unix CI runners where `Path` cannot even hold a `\\?\C:\...` root.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RootPlatform {
+    Unix,
+    Windows,
+}
+
+impl RootPlatform {
+    /// The platform this binary is running on.
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+}
+
+/// Why a canonical workspace root is refused, if it is; `None` means the blacklist is
+/// satisfied (marker files are checked separately, they need the filesystem).
+///
+/// The engine writes a database next to whatever root it is pointed at, so roots that hold
+/// an operating system are refused outright. On Windows this used to be a Unix-only list
+/// that never matched, letting `--allow-unmarked-root C:\Windows` through. Inputs are
+/// *canonicalised* strings: on Windows `canonicalize` yields `\` separators plus a `\\?\`
+/// verbatim prefix, which is stripped here because no user ever types it; comparison is
+/// case-insensitive there because the filesystem is.
+pub fn forbidden_root_reason(
+    canonical: &str,
+    home: Option<&str>,
+    platform: RootPlatform,
+) -> Option<String> {
+    const VERBATIM_PREFIX: &str = r"\\?\";
+    let (path, sep, forbidden): (String, &str, Vec<&str>) = match platform {
+        RootPlatform::Unix => (
+            canonical.to_string(),
+            "/",
+            vec!["/", "/usr", "/etc", "/var", "/tmp", "/System", "/Applications"],
+        ),
+        RootPlatform::Windows => {
+            let stripped = canonical.strip_prefix(VERBATIM_PREFIX).unwrap_or(canonical);
+            (
+                stripped.to_ascii_lowercase(),
+                "\\",
+                vec!["c:\\windows", "c:\\program files", "c:\\program files (x86)"],
+            )
+        }
+    };
+
+    if forbidden.iter().any(|f| *f == path) {
+        return Some(path);
+    }
+
+    // A bare drive root slips the list above -- nobody thinks to blacklist `c:\`, but a
+    // binary that writes next to whatever it is pointed at must refuse it anyway.
+    if platform == RootPlatform::Windows {
+        let b = path.as_bytes();
+        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return Some(path);
+        }
+    }
+
+    if let Some(home) = home {
+        // Both sides went through `canonicalize`, so on Windows both carry the verbatim
+        // prefix and both need the same normalisation before comparing.
+        let home = match platform {
+            RootPlatform::Windows => home
+                .strip_prefix(VERBATIM_PREFIX)
+                .unwrap_or(home)
+                .to_ascii_lowercase(),
+            RootPlatform::Unix => home.to_string(),
+        };
+        if path == home {
+            return Some(path);
+        }
+        for leaf in ["Desktop", "Downloads"] {
+            // Windows compares case-insensitively (`DEV\Desktop` is the same folder);
+            // Unix filesystems are case-sensitive, so the candidate stays as typed there.
+            let candidate = match platform {
+                RootPlatform::Windows => format!("{home}{sep}{leaf}").to_ascii_lowercase(),
+                RootPlatform::Unix => format!("{home}{sep}{leaf}"),
+            };
+            if path == candidate {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 pub fn validate_workspace_root(root: &Path, allow_unmarked: bool) -> AceResult<PathBuf> {
     let canonical = root
         .canonicalize()
         .map_err(|e| AceError::ForbiddenRoot(format!("{} ({})", root.display(), e)))?;
 
     let s = canonical.to_string_lossy();
-    let forbidden_unix = ["/", "/usr", "/etc", "/var", "/tmp", "/System", "/Applications"];
-    if forbidden_unix.iter().any(|f| s == *f) {
-        return Err(AceError::ForbiddenRoot(s.into_owned()));
-    }
-
-    if let Some(home) = dirs::home_dir() {
-        if let Ok(home_c) = home.canonicalize() {
-            if canonical == home_c
-                || canonical == home_c.join("Desktop")
-                || canonical == home_c.join("Downloads")
-            {
-                return Err(AceError::ForbiddenRoot(s.into_owned()));
-            }
-        }
+    let home = dirs::home_dir()
+        .and_then(|h| h.canonicalize().ok())
+        .map(|h| h.to_string_lossy().into_owned());
+    if let Some(reason) = forbidden_root_reason(&s, home.as_deref(), RootPlatform::current()) {
+        return Err(AceError::ForbiddenRoot(reason));
     }
 
     if !allow_unmarked {
@@ -398,10 +486,51 @@ pub fn load_config(workspace_root: &Path) -> AceConfig {
     for warning in apply_env_overrides(&mut cfg) {
         eprintln!("{}", warning);
     }
+    for warning in normalize_provider(&mut cfg) {
+        eprintln!("{}", warning);
+    }
     for warning in validate_numeric_settings(&mut cfg) {
         eprintln!("{}", warning);
     }
     cfg
+}
+
+/// Every provider name the engine dispatches on (PRD §3.8).
+pub const EMBEDDING_PROVIDERS: [&str; 4] = ["disabled", "openai_compat", "ollama", "local"];
+
+/// Normalise and validate `embedding.provider`.
+///
+/// The value is hand-written config, and every unknown string used to flow straight into
+/// `{base_url}/embeddings`, so a typo surfaced as a *network* error at request time and
+/// `"Disabled"` (capitalised) silently enabled HTTP embedding while `is_enabled` compared
+/// case-sensitively. The value is normalised to lower case so every later comparison agrees,
+/// the historical `openai_compatible` spelling is accepted as an alias, and anything else is
+/// reported at startup and falls back to `disabled`: embedding is optional, so the lexical
+/// and graph channels keep working while the misconfiguration is visible immediately.
+fn normalize_provider(cfg: &mut AceConfig) -> Vec<String> {
+    let mut messages = Vec::new();
+    let raw = cfg.embedding.provider.trim().to_ascii_lowercase();
+    let normalized = match raw.as_str() {
+        "openai_compatible" => {
+            messages.push(
+                "embedding.provider=\"openai_compatible\" is accepted as an alias; prefer \"openai_compat\""
+                    .to_string(),
+            );
+            "openai_compat".to_string()
+        }
+        "disabled" | "openai_compat" | "ollama" | "local" => raw,
+        other => {
+            messages.push(format!(
+                "[ERR_CONFIG] embedding.provider={other:?} is not one of: {}. \
+                 Falling back to \"disabled\" for this run; fix the value in config.toml \
+                 or LOCAL_ACE_EMBEDDING_PROVIDER.",
+                EMBEDDING_PROVIDERS.join(", ")
+            ));
+            "disabled".to_string()
+        }
+    };
+    cfg.embedding.provider = normalized;
+    messages
 }
 
 /// Reject numbers that parse but cannot be used, resetting them to the built-in default.
@@ -673,6 +802,9 @@ pub fn apply_env_overrides(cfg: &mut AceConfig) -> Vec<String> {
     set!(storage_tier, tier_b_probe, |s: &str| s
         .parse::<usize>()
         .map_err(|e| e.to_string()));
+    set!(storage_tier, outbox_degrade_threshold, |s: &str| s
+        .parse::<usize>()
+        .map_err(|e| e.to_string()));
 
     set!(git, enabled, parse_bool);
     set!(git, max_commits_scan, |s: &str| s
@@ -900,6 +1032,102 @@ mod tests {
             cfg
         });
         assert_eq!(cfg.embedding.model, "text-embedding-3-small");
+    }
+
+    /// PRD §3.8: `provider` is a closed set. A typo used to flow into `{base_url}/embeddings`
+    /// and report itself as a network error; `"Disabled"` used to *enable* HTTP embedding
+    /// because the enabled check was case-sensitive.
+    #[test]
+    fn test_unknown_provider_falls_back_to_disabled_with_a_config_error() {
+        let vars = [
+            ("LOCAL_ACE_EMBEDDING_PROVIDER", "typo"),
+            ("LOCAL_ACE_EMBEDDING_BASE_URL", "https://api.example.com/v1"),
+        ];
+        let cfg = with_env(&vars, || {
+            let dir = temp_dir("provider_typo");
+            let cfg = load_config(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            cfg
+        });
+        assert_eq!(
+            cfg.embedding.provider, "disabled",
+            "an unknown provider must never reach the HTTP path"
+        );
+
+        let mut cfg = AceConfig::default();
+        cfg.embedding.provider = "typo".to_string();
+        let messages = normalize_provider(&mut cfg);
+        assert_eq!(messages.len(), 1, "{:?}", messages);
+        assert!(messages[0].contains("[ERR_CONFIG]"), "{:?}", messages);
+        for valid in EMBEDDING_PROVIDERS {
+            assert!(messages[0].contains(valid), "must list {valid}: {:?}", messages);
+        }
+    }
+
+    /// Case and the historical alias are accepted, so existing configs keep working.
+    #[test]
+    fn test_provider_normalisation_accepts_case_and_the_compatible_alias() {
+        let mut cfg = AceConfig::default();
+        cfg.embedding.provider = "Disabled".to_string();
+        assert!(normalize_provider(&mut cfg).is_empty());
+        assert_eq!(cfg.embedding.provider, "disabled");
+
+        cfg.embedding.provider = "LOCAL".to_string();
+        assert!(normalize_provider(&mut cfg).is_empty());
+        assert_eq!(cfg.embedding.provider, "local");
+
+        cfg.embedding.provider = "openai_compatible".to_string();
+        let messages = normalize_provider(&mut cfg);
+        assert_eq!(cfg.embedding.provider, "openai_compat");
+        assert_eq!(messages.len(), 1, "the alias must be announced: {:?}", messages);
+        assert!(messages[0].contains("alias"), "{:?}", messages);
+    }
+
+    /// The Unix blacklist used to be the *only* blacklist, so on Windows every root fell
+    /// through to the marker check and `--allow-unmarked-root C:\Windows` was accepted.
+    /// These are pure string tests so the Windows half runs on the Unix CI runners too.
+    #[test]
+    fn test_windows_system_roots_are_refused() {
+        let refused = [
+            r"\\?\C:\Windows",
+            r"\\?\C:\WINDOWS",                        // case-insensitive filesystem
+            r"\\?\C:\Program Files",
+            r"\\?\C:\Program Files (x86)",
+            r"\\?\C:\",                               // bare drive root
+            r"\\?\D:\",                               // any drive, not just C:
+            "C:\\Windows",                            // canonicalize is expected, but be tolerant
+        ];
+        for root in refused {
+            let why = forbidden_root_reason(root, None, RootPlatform::Windows);
+            assert!(why.is_some(), "{root} must be refused on Windows");
+        }
+        // A drive letter alone is not a root; a repo one level down is fine.
+        assert_eq!(forbidden_root_reason(r"\\?\C:\dev\repo", None, RootPlatform::Windows), None);
+    }
+
+    #[test]
+    fn test_windows_home_desktop_and_downloads_are_refused() {
+        let home = r"\\?\C:\Users\dev";
+        for root in [r"\\?\C:\Users\dev", r"\\?\C:\Users\DEV\Desktop", r"\\?\C:\Users\dev\Downloads"] {
+            let why = forbidden_root_reason(root, Some(home), RootPlatform::Windows);
+            assert!(why.is_some(), "{root} must be refused when it is the home or a dump folder");
+        }
+        // Other users' folders are not the caller's home.
+        assert_eq!(
+            forbidden_root_reason(r"\\?\C:\Users\other\Desktop", Some(home), RootPlatform::Windows),
+            None
+        );
+    }
+
+    #[test]
+    fn test_unix_blacklist_still_refuses_exact_system_roots() {
+        for root in ["/", "/usr", "/etc", "/var", "/System", "/Applications"] {
+            let why = forbidden_root_reason(root, None, RootPlatform::Unix);
+            assert!(why.is_some(), "{root} must be refused on Unix");
+        }
+        // Only exact matches: `/usr/local` and `/etcx` are legitimate roots.
+        assert_eq!(forbidden_root_reason("/usr/local", None, RootPlatform::Unix), None);
+        assert_eq!(forbidden_root_reason("/etcx", None, RootPlatform::Unix), None);
     }
 
     /// PRD §3.1 item 2 sits above item 3, so the environment wins over the file.

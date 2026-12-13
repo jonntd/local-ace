@@ -82,15 +82,6 @@ pub fn reconcile_workspace(
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut report = ReconcileReport::default();
 
-    // A cold build has to resolve everything, so scoping would only add a filter over the whole
-    // edge table. An incremental run must not, or every edit pays for the whole repository.
-    let mut scope = ScopeBuilder::new(!store.is_empty()?);
-
-    let tx = store
-        .conn_mut()
-        .transaction()
-        .map_err(|e| AceError::Storage(e.to_string()))?;
-
     // `extra_ignore_globs` is a user-facing promise: a project that lists `**/fixtures/**`
     // expects those files to stay out of the index. It used to be parsed and dropped, so
     // the setting looked applied and did nothing.
@@ -173,6 +164,42 @@ pub fn reconcile_workspace(
         });
     }
 
+    // Every path the index knows about but the walk did not see. Decided out here, before any
+    // write, because "nothing changed" is the run that must not write at all.
+    let vanished: Vec<String> = existing
+        .keys()
+        .filter(|rel| !seen_paths.contains(*rel))
+        .cloned()
+        .collect();
+
+    // A tree whose every file matched on size and mtime, with nothing deleted, has nothing to
+    // record: no file row, no symbol, no edge, no outbox entry. This used to open a write
+    // transaction unconditionally -- if only to prune outbox orphans -- and build the edge
+    // scope temp tables, on every `serve` start. Measured on a 555-file tree, that costs
+    // 1.3 ms per no-op run (3.75 ms -> 2.43 ms p50, release build) and it is pure overhead:
+    // a `DELETE` that matches zero rows dirties no page, so the file was left byte-identical
+    // either way. Relying on that is exactly the fragile part -- one future statement that
+    // touches a page turns every start into a write -- so the skip is made explicit instead.
+    //
+    // The per-file `stat` above still happens; it is the only way to know a file's contents
+    // did not move, and it costs no writes.
+    //
+    // The caller sees the same `ReconcileReport` either way: `added_or_updated`, `deleted` and
+    // `total_chunks` are zero because nothing was written, and `unchanged` counts the files the
+    // walk cleared.
+    if candidates.is_empty() && vanished.is_empty() {
+        return Ok(report);
+    }
+
+    // A cold build has to resolve everything, so scoping would only add a filter over the whole
+    // edge table. An incremental run must not, or every edit pays for the whole repository.
+    let mut scope = ScopeBuilder::new(!store.is_empty()?);
+
+    let tx = store
+        .conn_mut()
+        .transaction()
+        .map_err(|e| AceError::Storage(e.to_string()))?;
+
     let threads = reconcile_threads(cfg.sync.reconcile_threads);
     // Below this size the pool costs more to spawn than the work it saves.
     let pool = (candidates.len() >= PARALLEL_MIN_FILES)
@@ -202,29 +229,27 @@ pub fn reconcile_workspace(
         }
     }
 
-    for old_rel in existing.keys() {
-        if !seen_paths.contains(old_rel) {
-            if scope.enabled {
-                // Same reason as a rewritten file: the names it used to define are gone, and
-                // that can make a previously ambiguous call globally unique.
-                let old: Vec<String> = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT s.name FROM symbols s JOIN files fl ON fl.id = s.file_id
-                              WHERE fl.rel_path = ?1",
-                        )
-                        .map_err(|e| AceError::Storage(e.to_string()))?;
-                    let rows = stmt
-                        .query_map(params![old_rel], |r| r.get::<_, String>(0))
-                        .map_err(|e| AceError::Storage(e.to_string()))?;
-                    rows.flatten().collect()
-                };
-                scope.names.extend(old);
-            }
-            tx.execute("DELETE FROM files WHERE rel_path = ?1", params![old_rel])
-                .map_err(|e| AceError::Storage(e.to_string()))?;
-            report.deleted += 1;
+    for old_rel in &vanished {
+        if scope.enabled {
+            // Same reason as a rewritten file: the names it used to define are gone, and
+            // that can make a previously ambiguous call globally unique.
+            let old: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT s.name FROM symbols s JOIN files fl ON fl.id = s.file_id
+                          WHERE fl.rel_path = ?1",
+                    )
+                    .map_err(|e| AceError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![old_rel], |r| r.get::<_, String>(0))
+                    .map_err(|e| AceError::Storage(e.to_string()))?;
+                rows.flatten().collect()
+            };
+            scope.names.extend(old);
         }
+        tx.execute("DELETE FROM files WHERE rel_path = ?1", params![old_rel])
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        report.deleted += 1;
     }
 
     // Materialise the scope as a temp table the resolver's SQL can join against. It is built
@@ -233,15 +258,18 @@ pub fn reconcile_workspace(
         build_edge_scope(&tx, &scope)?;
     }
 
-    // Chunks belonging to deleted or re-chunked files leave orphaned queue entries behind.
-    // Without this the outbox grows forever and `outbox_pending` stops meaning anything.
-    tx.execute(
-        "DELETE FROM outbox_events WHERE chunk_id NOT IN (SELECT id FROM chunks)",
-        [],
-    )
-    .map_err(|e| AceError::Storage(e.to_string()))?;
-
     if report.added_or_updated > 0 || report.deleted > 0 {
+        // Chunks belonging to deleted or re-chunked files leave orphaned queue entries behind.
+        // Without this the outbox grows forever and `outbox_pending` stops meaning anything.
+        // It lives inside this branch because that is the only way an orphan can appear: the
+        // queue rows and the chunks they point at are written in this same transaction, so a
+        // run that writes nothing cannot have produced one.
+        tx.execute(
+            "DELETE FROM outbox_events WHERE chunk_id NOT IN (SELECT id FROM chunks)",
+            [],
+        )
+        .map_err(|e| AceError::Storage(e.to_string()))?;
+
         // Re-parsing or deleting a file drops its symbols, and the FK cascade nulls
         // `dst_symbol_id` / `dst_file_id` on every edge that pointed at them -- but it leaves
         // `confidence` behind. Those edges then look resolved (they sort above genuine L5
@@ -258,7 +286,7 @@ pub fn reconcile_workspace(
             [],
         )
         .map_err(|e| AceError::Storage(e.to_string()))?;
-        resolve_edges_in_tx_scoped(&tx, scope.enabled)
+        resolve_edges_in_tx_scoped(&tx, scope.enabled, Some(workspace_root))
             .map_err(|e| AceError::Storage(e.to_string()))?;
     }
 
@@ -421,7 +449,6 @@ struct ChangedFile {
     mtime: i64,
     hash: [u8; 32],
     status: &'static str,
-    line_count: i64,
     ast: AstExtractResult,
     /// Each chunk paired with the index of the symbol whose body contains it. The id is not
     /// known yet -- symbol rows are only inserted in the write phase -- so the attribution is
@@ -479,7 +506,6 @@ fn prepare_file(
             mtime: c.mtime,
             hash: *h.finalize().as_bytes(),
             status: "skipped_large",
-            line_count: 0,
             ast: AstExtractResult::default(),
             chunks: Vec::new(),
         }));
@@ -523,7 +549,6 @@ fn prepare_file(
     };
 
     let text = String::from_utf8_lossy(&bytes);
-    let line_count = text.lines().count() as i64;
 
     let (ast, chunks) = if status == "ready" {
         let ast = extract_symbols_and_calls(lang, &text);
@@ -587,7 +612,6 @@ fn prepare_file(
         mtime: c.mtime,
         hash: *hash.as_bytes(),
         status,
-        line_count,
         ast,
         chunks,
     }))
@@ -656,8 +680,8 @@ fn write_changed(
         .map_err(|e| AceError::Storage(e.to_string()))?;
 
     tx.execute(
-        "INSERT INTO files(rel_path, language, size_bytes, mtime_ns, content_hash, status, line_count, indexed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO files(rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             f.rel,
             f.lang,
@@ -665,7 +689,6 @@ fn write_changed(
             f.mtime,
             f.hash.as_slice(),
             f.status,
-            f.line_count,
             now_ts
         ],
     )
@@ -683,8 +706,8 @@ fn write_changed(
     let mut sym_ids = Vec::with_capacity(f.ast.symbols.len());
     for sym in &f.ast.symbols {
         tx.prepare_cached(
-            "INSERT INTO symbols(file_id, parent_symbol_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte, arity, scip_symbol)
-             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)",
+            "INSERT INTO symbols(file_id, parent_symbol_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte, arity)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .map_err(|e| AceError::Storage(e.to_string()))?
         .execute(params![
@@ -772,7 +795,7 @@ fn write_changed(
         // would leak into per-file relatedness scores.
         tx.prepare_cached(
             "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source)
-             VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, 'calls', ?6, 0.0, 'ast')",
+             VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?7, ?6, 0.0, 'ast')",
         )
         .map_err(|e| AceError::Storage(e.to_string()))?
         .execute(params![
@@ -782,6 +805,7 @@ fn write_changed(
             call.receiver_hint,
             call.call_arity,
             call.call_line,
+            call.edge_kind,
         ])
         .map_err(|e| AceError::Storage(e.to_string()))?;
     }
@@ -796,8 +820,8 @@ fn write_changed(
         // otherwise, and a cold index runs this query once per chunk. The cache lives on the
         // connection, so it survives across files and across reconciles.
         tx.prepare_cached(
-            "INSERT INTO chunks(file_id, primary_symbol_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO chunks(file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .map_err(|e| AceError::Storage(e.to_string()))?
         .execute(params![
@@ -808,8 +832,6 @@ fn write_changed(
             ch_hash.as_bytes().as_slice(),
             c.start_line,
             c.end_line,
-            c.start_byte as i64,
-            c.end_byte as i64,
             c.non_ws_chars as i64,
             c.content,
             c.pretokenized
@@ -975,11 +997,11 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
 
         let mut cfg = AceConfig::default();
-        cfg.embedding.provider = "openai".to_string();
+        cfg.embedding.provider = "openai_compat".to_string();
         let mut store = store_for(&dir);
         reconcile_workspace(&mut store, &dir, &cfg).unwrap();
 
-        let chunks = store.stats("ws", "openai", 0).unwrap().total_chunks;
+        let chunks = store.stats("ws", "openai_compat", 0).unwrap().total_chunks;
         assert!(chunks > 0, "fixture must produce chunks");
         assert_eq!(
             store.outbox_pending_count().unwrap(),
@@ -998,6 +1020,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fingerprints of the database and its write-ahead log.
+    ///
+    /// `-shm` is deliberately excluded: it is shared memory, rewritten by any reader. Hashes
+    /// rather than raw bytes so a failure prints a diff instead of a wall of binary.
+    fn db_fingerprint(dir: &Path) -> Vec<(String, usize, String)> {
+        ["index.db", "index.db-wal"]
+            .iter()
+            .filter_map(|name| {
+                std::fs::read(dir.join(".local-ace").join(name)).ok().map(|b| {
+                    (
+                        name.to_string(),
+                        b.len(),
+                        blake3::hash(&b).to_hex().to_string(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Number of tables in the connection's temp schema.
+    ///
+    /// `build_edge_scope` creates its three tables there, and only a run that actually reaches
+    /// the write phase does. Counting them is the only in-process way to tell "returned early"
+    /// from "opened a transaction that happened to change nothing": the file bytes are equal in
+    /// both cases, because a `DELETE` matching zero rows dirties no page.
+    fn temp_tables(store: &SqliteStore) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT count(*) FROM sqlite_temp_master", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A reconcile that finds the tree exactly as the index recorded it must not write.
+    ///
+    /// Two separate claims, because one of them is easy to get wrong: the database and its WAL
+    /// must be byte-identical afterwards, and the run must have returned before opening a
+    /// transaction at all. The byte comparison alone would pass on the old code -- a no-op
+    /// `DELETE` writes nothing -- so the temp-table count is what pins the skip down.
+    #[test]
+    fn test_a_reconcile_that_finds_no_change_writes_nothing() {
+        let dir = temp_workspace("nowrite");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() { beta(); }\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
+
+        // A provider is configured so the outbox is populated: the run that must stay quiet is
+        // the one with pending embedding work sitting in the queue, not a special empty case.
+        let mut cfg = AceConfig::default();
+        cfg.embedding.provider = "openai_compat".to_string();
+        let mut store = store_for(&dir);
+        let first = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(first.added_or_updated, 2, "fixture must index both files");
+        assert!(store.outbox_pending_count().unwrap() > 0);
+        // The resolver keeps two working tables in the temp schema for the rest of the
+        // connection, so the baseline is not zero; what matters is that it does not grow.
+        let cold_tables = temp_tables(&store);
+
+        let before = db_fingerprint(&dir);
+        let second = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(second.added_or_updated, 0);
+        assert_eq!(second.deleted, 0);
+        assert_eq!(second.unchanged, 2, "the walk must still clear every file");
+        assert_eq!(
+            db_fingerprint(&dir),
+            before,
+            "a no-op reconcile must not touch the database or its WAL"
+        );
+        assert_eq!(
+            temp_tables(&store),
+            cold_tables,
+            "a no-op reconcile must return before the write phase, not open a transaction"
+        );
+
+        // A deletion is a real change, and the run after it has to be quiet again -- otherwise
+        // the skip only ever worked for trees that had never been modified.
+        std::fs::remove_file(dir.join("src/b.rs")).unwrap();
+        let third = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(third.deleted, 1);
+        assert!(
+            temp_tables(&store) > cold_tables,
+            "a real change must build the edge-scope tables, or the guard above proves nothing"
+        );
+        let changed_tables = temp_tables(&store);
+        let before = db_fingerprint(&dir);
+        let fourth = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(fourth.unchanged, 1);
+        assert_eq!(fourth.deleted, 0);
+        assert_eq!(
+            db_fingerprint(&dir),
+            before,
+            "the reconcile after a deletion must not write either"
+        );
+        assert_eq!(
+            temp_tables(&store),
+            changed_tables,
+            "the skip must not rebuild the scope either"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_outbox_stays_empty_without_a_provider() {
         let dir = temp_workspace("noprovider");
@@ -1010,6 +1132,72 @@ mod tests {
             0,
             "no provider means no embedding work to queue"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `clear_outbox` must not touch `embedding_cache`. The queue is a "still needs a vector"
+    /// marker; the vectors themselves are keyed by content hash in the cache table, and a
+    /// provider that comes back finds its work by scanning `chunks` directly.
+    #[test]
+    fn test_clearing_the_outbox_keeps_the_vectors_already_paid_for() {
+        let dir = temp_workspace("clear_outbox");
+        let store = store_for(&dir);
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/auth.rs', 'rust', 32, 1, X'01', 1);
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash,
+                                    start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 'src/auth.rs', 'verify_token', X'BB', 1, 3, 18,
+                           'fn verify_token() {}', 'fn verify token');
+                 INSERT INTO embedding_cache(content_only_hash, model_id, dim, vector_f16, updated_at)
+                   VALUES (X'BB', 'test-model', 2, X'0001', 1);
+                 INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (10, 'embed', 1);",
+            )
+            .unwrap();
+
+        assert_eq!(store.clear_outbox().unwrap(), 1);
+        assert_eq!(store.outbox_pending_count().unwrap(), 0);
+
+        let cached: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached, 1, "a paid-for vector must survive the queue being emptied");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `prune_outbox` only removes rows whose chunk is gone. Rows whose chunk is alive but
+    /// already has a vector are `clear_embedded_outbox`'s business, and rows whose chunk is
+    /// alive with no vector are legitimate pending work. This pins which is which, so a
+    /// future "just delete everything" cannot quietly drop resumable work.
+    #[test]
+    fn test_pruning_the_outbox_only_removes_rows_whose_chunk_is_gone() {
+        let dir = temp_workspace("prune_scope");
+        let store = store_for(&dir);
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/auth.rs', 'rust', 32, 1, X'01', 1);
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash,
+                                    start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 'src/auth.rs', 'verify_token', X'BB', 1, 3, 18,
+                           'fn verify_token() {}', 'fn verify token');
+                 INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (10, 'embed', 1);
+                 INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (999, 'embed', 1);",
+            )
+            .unwrap();
+
+        assert_eq!(store.prune_outbox().unwrap(), 1, "only the orphaned row goes");
+        assert_eq!(
+            store.outbox_pending_count().unwrap(),
+            1,
+            "the row whose chunk still exists must stay queued"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1271,6 +1459,46 @@ mod tests {
         for dir in &dirs {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// PRD §5.8: a subtype edge must survive the write path and resolve to the base class.
+    ///
+    /// The AST test only proves extraction. This one covers the part that actually starved the
+    /// graph: the INSERT hard-coded `'calls'`, so even a correctly extracted `extends` would
+    /// have landed as a call site and no per-kind weight could ever see it.
+    #[test]
+    fn test_a_subclass_edge_keeps_its_kind_and_resolves_to_the_base_class() {
+        let dir = temp_workspace("extends_edge");
+        std::fs::write(dir.join("src/animal.ts"), "export class Animal {}\n").unwrap();
+        std::fs::write(
+            dir.join("src/dog.ts"),
+            "import { Animal } from './animal';\nexport class Dog extends Animal {}\n",
+        )
+        .unwrap();
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let (kind, confidence, dst): (String, f64, String) = store
+            .conn()
+            .query_row(
+                "SELECT e.edge_kind, e.confidence, COALESCE(f.rel_path, '')
+                   FROM edges e
+                   LEFT JOIN symbols s ON s.id = e.dst_symbol_id
+                   LEFT JOIN files f ON f.id = s.file_id
+                  WHERE e.dst_name_hint = 'Animal'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "extends");
+        assert_eq!(dst, "src/animal.ts", "the edge must resolve to the base class");
+        assert!(
+            confidence >= 0.95,
+            "an import-backed resolution is L1 (0.95), got {confidence}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Dump every edge as (source file, line, callee, target file, target symbol, confidence).

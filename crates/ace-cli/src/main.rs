@@ -1,4 +1,5 @@
 mod bench;
+mod conn_pool;
 mod hook;
 mod mcp_server;
 mod setup;
@@ -84,7 +85,19 @@ enum BenchSuite {
     /// Incremental vs cold rebuild equivalence, step by step.
     Incremental,
     /// Precision / Recall / F1 of the AST cascade against a SCIP truth dump.
-    Scip,
+    ///
+    /// With no arguments this runs the synthetic fixture (offline, gated at 0.90).
+    /// With `--root` + `--scip` it evaluates a real repository against a native
+    /// SCIP protobuf index produced by e.g. `scip-python index .` (manual,
+    /// network/repo size make it unfit for CI).
+    Scip {
+        /// Repository checkout to index with the AST cascade.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Native binary SCIP index (protobuf), the truth source.
+        #[arg(long)]
+        scip: Option<PathBuf>,
+    },
     /// Bilingual (30 EN + 30 ZH) retrieval quality on an existing index.
     Recall {
         #[arg(long, default_value = ".")]
@@ -129,7 +142,11 @@ fn main() -> Result<()> {
         },
         Commands::Bench { suite } => match suite {
             BenchSuite::Incremental => bench::run_incremental_bench()?,
-            BenchSuite::Scip => bench::run_scip_bench()?,
+            BenchSuite::Scip { root, scip } => match (root, scip) {
+                (Some(root), Some(scip)) => bench::run_scip_bench_repo(&root, &scip)?,
+                (None, None) => bench::run_scip_bench()?,
+                _ => anyhow::bail!("bench scip: --root and --scip must be given together"),
+            },
             BenchSuite::Recall {
                 root,
                 rerank,
@@ -203,13 +220,28 @@ fn main() -> Result<()> {
 
             let outcome = (|| -> Result<()> {
                 let report = reconcile_workspace(&mut store, &ws, &cfg)?;
-                let git_rep = scan_git_history(&mut store, &ws, &cfg.git).unwrap_or_default();
+                // A failed scan must not stop the index, but it also must not be mistaken for a
+                // successful one: the scanner records `git_head` only when its transaction
+                // commits, so a failure here leaves the key untouched and the next run retries.
+                let git_rep = match scan_git_history(&mut store, &ws, &cfg.git) {
+                    Ok(rep) => rep,
+                    Err(e) => {
+                        eprintln!("[ERR_GIT_SCAN] git history scan failed: {:#}", e);
+                        Default::default()
+                    }
+                };
 
                 let mut embedded_new = 0usize;
-                if !no_embed {
-                    if let Ok(client) = EmbeddingClient::new(cfg.embedding.clone()) {
-                        let client = std::sync::Arc::new(client);
-                        if client.is_enabled() {
+                // Whether a provider is *configured*, not whether this run embedded anything.
+                // `--no-embed` skips the work, but `serve` still drains the queue later, so
+                // those rows must survive. Only a workspace with no provider at all has
+                // nowhere for the queue to drain to.
+                let mut provider_configured = false;
+                if let Ok(client) = EmbeddingClient::new(cfg.embedding.clone()) {
+                    let client = std::sync::Arc::new(client);
+                    if client.is_enabled() {
+                        provider_configured = true;
+                        if !no_embed {
                             let unembedded = store.get_unembedded_chunks(&cfg.embedding.model)?;
                             if !unembedded.is_empty() {
                                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -229,16 +261,22 @@ fn main() -> Result<()> {
                             // stays there for the next run to pick up.
                             store.clear_embedded_outbox(&cfg.embedding.model)?;
                             let mem_store = store.load_vector_store(&cfg.embedding.model)?;
-                            let _ = VectorIndex::build_with_hysteresis(
+                            VectorIndex::build_with_hysteresis(
                                 mem_store,
                                 tier_b_path.exists(),
                                 &cfg.storage_tier,
                                 &tier_b_path,
-                            );
+                            )
+                            .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path);
                         }
                     }
                 }
                 store.prune_outbox()?;
+                // With no provider configured nothing will ever drain the queue, so rows left
+                // behind by an earlier enabled run would be reported as pending work forever.
+                if !provider_configured {
+                    store.clear_outbox()?;
+                }
 
                 eprintln!(
                     "Reconciled in {:.2}s: updated={}, deleted={}, unchanged={}, chunks={}, new_embeddings={}, git_decisions={}, cochange_pairs={} -> {}",

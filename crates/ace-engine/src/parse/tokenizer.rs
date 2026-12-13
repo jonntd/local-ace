@@ -55,7 +55,7 @@ pub fn tokenize_code_and_cjk(input: &str) -> Vec<String> {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             flush_cjk(&mut cjk_buf, &mut tokens);
             ascii_buf.push(ch);
-        } else if is_cjk(ch) {
+        } else if ace_core::text::is_cjk(ch) {
             flush_ascii(&mut ascii_buf, &mut tokens);
             cjk_buf.push(ch);
         } else {
@@ -84,14 +84,6 @@ pub fn build_safe_fts5_query(query: &str) -> String {
         .join(" OR ")
 }
 
-#[inline]
-fn is_cjk(ch: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
-        || ('\u{3400}'..='\u{4DBF}').contains(&ch)
-        || ('\u{3040}'..='\u{30FF}').contains(&ch)
-        || ('\u{AC00}'..='\u{D7AF}').contains(&ch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +95,19 @@ mod tests {
         assert!(toks.contains(&"request".to_string()));
         assert!(toks.contains(&"鉴权".to_string()));
         assert!(toks.contains(&"回调".to_string()));
+    }
+
+    /// The tokenizer used to be the one place that got this right, and the pipeline's copy
+    /// disagreed with it. Both now read `ace_core::text::is_cjk`; this pins the tokenizer
+    /// half of that agreement so a future divergence breaks a test instead of recall.
+    #[test]
+    fn test_japanese_and_korean_are_tokenized_as_cjk() {
+        for ch in ['あ', 'ア', '한'] {
+            let toks = tokenize_code_and_cjk(&format!("fn_{ch}_end"));
+            assert!(
+                toks.contains(&ch.to_string()),
+                "{ch:?} must be emitted as its own token, got {toks:?}"
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::parse::tokenizer::{build_safe_fts5_query, tokenize_code_and_cjk};
+use crate::retrieval::hop::expand_one_hop;
 use crate::storage::ann_tier_b::VectorIndex;
 use crate::storage::sqlite::SqliteStore;
 use ace_core::error::AceResult;
@@ -110,7 +111,7 @@ pub fn classify_query_weights(query: &str, has_semantic: bool) -> RrfWeights {
     if !has_semantic {
         return RrfWeights { lex: 0.60, sem: 0.0, sym: 0.40 };
     }
-    let has_cjk = query.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cjk = ace_core::text::contains_cjk(query);
     let word_count = query.split_whitespace().count();
     let looks_like_symbol = word_count == 1
         && (query.contains('_') || query.contains("::") || query.chars().any(|c| c.is_ascii_uppercase()));
@@ -145,9 +146,9 @@ fn is_single_identifier(query: &str) -> bool {
 ///
 /// The definition is deliberately not required to be the BM25 top hit: a two-line call site
 /// scores higher than a long function body because BM25 normalises by length, which is
-/// exactly how `persist() { save() }` outranks `fn save() { ... }`. That is the same reason
-/// the fused path applies a symbol multiplier, and the reason this path promotes the
-/// definition instead of trusting the lexical order.
+    /// exactly how `persist() { save() }` outranks `fn save() { ... }`. That is the same reason
+    /// the fused path runs a dedicated symbol channel, and the reason this path promotes the
+    /// definition instead of trusting the lexical order.
 ///
 /// Anything else returns `None` and the caller runs the full hybrid path, so this can only
 /// make a search cheaper, never less accurate for the queries it declines to take.
@@ -196,9 +197,11 @@ fn fast_path_hits(
                 if chunk.primary_symbol_id.is_some()
                     && chunk.symbol_name.eq_ignore_ascii_case(q_ident)
                 {
-                    // Same multiplier the fused path applies to an exact symbol hit, so the
-                    // fast path's ordering matches what fusion would have produced.
-                    score *= 1.0 + 3.0 * weights.sym;
+                    // The fused path scores an exact symbol hit through its own RRF
+                    // channel (an additive term at that channel's rank 1, where the
+                    // definition this path promoted lands). Keep the same shape here
+                    // so the fast path's scores stay comparable to fusion's.
+                    score += weights.sym / (rrf_k + 1.0);
                     sources.push("sym".to_string());
                 }
                 sources.push("fast".to_string());
@@ -208,7 +211,6 @@ fn fast_path_hits(
                     symbol_id: chunk.primary_symbol_id,
                     rel_path: chunk.rel_path.clone(),
                     symbol_name: chunk.symbol_name.clone(),
-                    signature: String::new(),
                     start_line: chunk.start_line,
                     end_line: chunk.end_line,
                     content: chunk.content.clone(),
@@ -250,6 +252,13 @@ pub fn search_codebase(
 /// When `opts.decompose` splits a multi-clause query, each clause is embedded independently
 /// so its semantic channel retrieves chunks relevant to that clause instead of reusing the
 /// blended full-query vector.
+///
+/// When the fast path provably cannot fire (a multi-word query, or `fast_path` disabled),
+/// the query embedding — the most expensive single step when a semantic provider is
+/// configured — runs on a scoped thread concurrently with the lexical, symbol and hop
+/// channels instead of after them. The spawned closure gets a `&mut` to the embedder and is
+/// joined before the semantic channel needs its result; a panicking embedder degrades to "no
+/// semantic channel", exactly like a failed embed call.
 #[allow(clippy::too_many_arguments)]
 pub fn search_codebase_with_embedder<F>(
     store: &SqliteStore,
@@ -263,7 +272,7 @@ pub fn search_codebase_with_embedder<F>(
     mut embed_query: F,
 ) -> AceResult<Vec<SearchHit>>
 where
-    F: FnMut(&str) -> Option<Vec<f32>>,
+    F: FnMut(&str) -> Option<Vec<f32>> + Send,
 {
     if mode == "regex" {
         let chunks = store.regex_search(query, path_prefix, top_k)?;
@@ -276,7 +285,6 @@ where
                 symbol_id: c.primary_symbol_id,
                 rel_path: c.rel_path,
                 symbol_name: c.symbol_name,
-                signature: String::new(),
                 start_line: c.start_line,
                 end_line: c.end_line,
                 content: c.content,
@@ -341,172 +349,230 @@ where
         }
     }
 
-    // The query vector is *not* built here. It is the expensive step, and the lexical fast
-    // path below decides whether it is needed at all. Weights are computed from `can_embed`
-    // (whether a semantic channel could exist) rather than from a successful embedding, so
-    // the lexical scoring does not depend on a call that may never happen.
-    let weights = classify_query_weights(query, can_embed).with_semantic_cap(opts.max_semantic_weight);
-    let mut fused: HashMap<i64, SearchHit> = HashMap::new();
-    let q_lower = query.to_ascii_lowercase();
-    // `personalized pagerank` must still match the identifier `personalized_pagerank`.
-    // Without this, natural-language phrasing of an exact symbol name loses to chunks that
-    // merely mention both words.
-    let q_ident = q_lower.replace([' ', '-'], "_");
-
-    // Channel 1: FTS5 Lexical BM25 + Exact Symbol Boost
-    //
-    // Chinese queries carry a second set of terms: the glossary's translation of the
-    // question into the words that appear in identifiers and comments. A Chinese question
-    // against an English repository used to score Hit@5 = 0.000, because the CJK bigrams
-    // in the query had nothing to match -- the corpus contains no Chinese.
-    //
-    // Folded into the same MATCH rather than run as a second channel, so BM25 weighs both
-    // term sets by the same IDF. A separate channel had to pick a relative weight by hand,
-    // and any weight below 1.0 lost to a CJK-bigram match on a Chinese prose file: the
-    // PRD document outranked the implementation for every Chinese query in the bench.
-    if !is_vector_only {
-    let mut fts_q = build_safe_fts5_query(query);
-    if let Some(exp_q) = opts
-        .glossary
-        .then(|| crate::parse::glossary::build_expansion_query(query))
-        .flatten()
-    {
-        // Guard the empty case: a query of pure punctuation yields no terms, and
-        // `() OR ("edge")` is an FTS5 syntax error, not an empty result.
-        fts_q = if fts_q.is_empty() {
-            exp_q
+    // PRD §2.1's parallel dispatch: when the fast path provably cannot fire, the
+    // embedding is needed no matter what the lexical channels find, so it starts now and
+    // overlaps with them instead of extending the critical path. `embedder` hands the
+    // closure to the worker exactly once; the fallback arm below calls it inline for the
+    // queries that must wait for the fast-path decision.
+    std::thread::scope(|scope| -> AceResult<Vec<SearchHit>> {
+        // A single-identifier query with the fast path on may be answered without any
+        // embedding, so it must stay sequential; everything else always needs one.
+        let mut embedder: Option<&mut F> = Some(&mut embed_query);
+        let embed_ahead = can_embed && (!opts.fast_path || !is_single_identifier(query));
+        let embed_handle = if embed_ahead {
+            embedder.take().map(|e| scope.spawn(move || e(query)))
         } else {
-            format!("({}) OR ({})", fts_q, exp_q)
+            None
         };
-    }
-    let lex_hits = store.fts_search(&fts_q, path_prefix, 40)?;
+        // The query vector is *not* built here. It is the expensive step, and the lexical fast
+        // path below decides whether it is needed at all. Weights are computed from `can_embed`
+        // (whether a semantic channel could exist) rather than from a successful embedding, so
+        // the lexical scoring does not depend on a call that may never happen.
+        let weights = classify_query_weights(query, can_embed).with_semantic_cap(opts.max_semantic_weight);
+        let mut fused: HashMap<i64, SearchHit> = HashMap::new();
+        let q_lower = query.to_ascii_lowercase();
+        // `personalized pagerank` must still match the identifier `personalized_pagerank`.
+        // Without this, natural-language phrasing of an exact symbol name loses to chunks that
+        // merely mention both words.
+        let q_ident = q_lower.replace([' ', '-'], "_");
 
-    // High-confidence fast path. Placed before the semantic channel because the embedding
-    // call is what this path exists to avoid; the lexical rows are already in memory.
-    if opts.fast_path {
-        if let Some(mut hits) = fast_path_hits(&lex_hits, query, &q_ident, weights, rrf_k) {
-            if opts.rerank {
-                rerank(&mut hits, query, opts.glossary);
-            }
-            apply_code_priority(&mut hits, query);
-            sort_hits(&mut hits);
-            hits.truncate(top_k);
-            return Ok(hits);
-        }
-    }
-
-    for (rank, (chunk, _bm25)) in lex_hits.into_iter().enumerate() {
-        let mut score = weights.lex / (rrf_k + (rank + 1) as f64);
-        let mut sources = vec!["lex".into()];
-        // Literal-hit and symbol-hit preferences are applied as *multipliers* on the fused
-        // rank score. The PRD's additive B_exact = 0.015 was comparable to a rank-1 RRF score
-        // (~0.0167), so any chunk containing the raw query string jumped ~90 ranks and the
-        // actual symbol definition lost to call sites that merely mention the name.
-        let content_lower = chunk.content.to_ascii_lowercase();
-        if !q_lower.is_empty() && (content_lower.contains(&q_lower) || content_lower.contains(&q_ident)) {
-            score *= EXACT_LITERAL_MULT;
-        }
-        let sym_lower = chunk.symbol_name.to_ascii_lowercase();
-        if !sym_lower.is_empty() && (sym_lower == q_lower || sym_lower == q_ident) {
-            score *= 1.0 + 3.0 * weights.sym;
-            sources.push("sym".into());
-        }
-        fused.insert(
-            chunk.id,
-            SearchHit {
-                chunk_id: chunk.id,
-                file_id: chunk.file_id,
-                symbol_id: chunk.primary_symbol_id,
-                rel_path: chunk.rel_path,
-                symbol_name: chunk.symbol_name,
-                signature: String::new(),
-                start_line: chunk.start_line,
-                end_line: chunk.end_line,
-                content: chunk.content,
-                score,
-                sources,
-            },
-        );
-    }
-
-    }
-
-    // Channel 2: Semantic f16 Vector Top-K (Tier A SIMD or Tier B Partitioned ANN)
-    //
-    // This is the first point that needs the query vector: everything above is lexical, and
-    // the fast path may already have answered without one.
-    let owned_qv = if can_embed { embed_query(query) } else { None };
-    let query_vec = owned_qv.as_deref();
-    if let (Some(vi), Some(qv)) = (vec_index, query_vec) {
-        if (mode == "hybrid" || is_vector_only) && !vi.is_empty() {
-            let sem_hits = if let Some(pref) = path_prefix {
-                let allowed = store.get_chunk_ids_by_path_prefix(pref)?;
-                if allowed.is_empty() {
-                    Vec::new()
-                } else {
-                    vi.search_top_k_filtered(qv, 40, |cid| allowed.contains(&cid))
-                }
+        // Channel 1: FTS5 Lexical BM25 + Exact Symbol Boost
+        //
+        // Chinese queries carry a second set of terms: the glossary's translation of the
+        // question into the words that appear in identifiers and comments. A Chinese question
+        // against an English repository used to score Hit@5 = 0.000, because the CJK bigrams
+        // in the query had nothing to match -- the corpus contains no Chinese.
+        //
+        // Folded into the same MATCH rather than run as a second channel, so BM25 weighs both
+        // term sets by the same IDF. A separate channel had to pick a relative weight by hand,
+        // and any weight below 1.0 lost to a CJK-bigram match on a Chinese prose file: the
+        // PRD document outranked the implementation for every Chinese query in the bench.
+        if !is_vector_only {
+        let mut fts_q = build_safe_fts5_query(query);
+        if let Some(exp_q) = opts
+            .glossary
+            .then(|| crate::parse::glossary::build_expansion_query(query))
+            .flatten()
+        {
+            // Guard the empty case: a query of pure punctuation yields no terms, and
+            // `() OR ("edge")` is an FTS5 syntax error, not an empty result.
+            fts_q = if fts_q.is_empty() {
+                exp_q
             } else {
-                vi.search_top_k(qv, 40)
+                format!("({}) OR ({})", fts_q, exp_q)
             };
-            // Fetch the rows the lexical channel did not already carry in one statement.
-            // Doing it per id meant up to forty prepared statements plus forty row decodes,
-            // each pulling a full chunk body, for a single query.
-            let missing: Vec<i64> = sem_hits
-                .iter()
-                .map(|(cid, _)| *cid)
-                .filter(|cid| !fused.contains_key(cid))
-                .collect();
-            let fetched = store.get_chunks_by_ids(&missing)?;
+        }
+        let lex_hits = store.fts_search(&fts_q, path_prefix, 40)?;
 
-            for (rank, (cid, cos)) in sem_hits.into_iter().enumerate() {
-                let add = if is_vector_only {
-                    cos as f64
-                } else {
-                    weights.sem / (rrf_k + (rank + 1) as f64)
-                };
-                if let Some(existing) = fused.get_mut(&cid) {
+        // High-confidence fast path. Placed before the semantic channel because the embedding
+        // call is what this path exists to avoid; the lexical rows are already in memory.
+        if opts.fast_path {
+            if let Some(mut hits) = fast_path_hits(&lex_hits, query, &q_ident, weights, rrf_k) {
+                // One graph hop from the strongest rows: the fast path answers "what is
+                // `save`", the hop answers "what does `save` touch" without an embedding.
+                expand_one_hop(store, &mut hits)?;
+                if opts.rerank {
+                    rerank(&mut hits, query, opts.glossary);
+                }
+                apply_code_priority(&mut hits, query);
+                sort_hits(&mut hits);
+                hits.truncate(top_k);
+                return Ok(hits);
+            }
+        }
+
+        for (rank, (chunk, _bm25)) in lex_hits.into_iter().enumerate() {
+            let mut score = weights.lex / (rrf_k + (rank + 1) as f64);
+            let sources = vec!["lex".into()];
+            // The literal-hit preference is a *multiplier* on the fused rank score. The PRD's
+            // additive B_exact = 0.015 was comparable to a rank-1 RRF score (~0.0167), so any
+            // chunk containing the raw query string jumped ~90 ranks and the actual symbol
+            // definition lost to call sites that merely mention the name. The symbol-hit
+            // preference that used to live here as a multiplier is now the independent sym
+            // channel below, so a definition the lexical pool misses still enters fusion.
+            let content_lower = chunk.content.to_ascii_lowercase();
+            if !q_lower.is_empty() && (content_lower.contains(&q_lower) || content_lower.contains(&q_ident)) {
+                score *= EXACT_LITERAL_MULT;
+            }
+            fused.insert(
+                chunk.id,
+                SearchHit {
+                    chunk_id: chunk.id,
+                    file_id: chunk.file_id,
+                    symbol_id: chunk.primary_symbol_id,
+                    rel_path: chunk.rel_path,
+                    symbol_name: chunk.symbol_name,
+                    start_line: chunk.start_line,
+                    end_line: chunk.end_line,
+                    content: chunk.content,
+                    score,
+                    sources,
+                },
+            );
+        }
+
+        // Channel 1b: Exact Symbol Recall (A3). `sym` used to be a multiplier on a
+        // lexical-pool hit, which only helped a definition BM25 had already admitted:
+        // forty short call sites that mention `save` crowd the long `fn save` body out
+        // of the top-40 pool, and the multiplier never saw it. As a channel it gets
+        // its own indexed lookup, its own rank, and its own weight, so a definition
+        // the lexical pool misses enters fusion on the sym term alone.
+        if weights.sym > 0.0 {
+            let sym_hits = store.symbol_search(query, &q_lower, &q_ident, path_prefix, 40)?;
+            for (rank, chunk) in sym_hits.into_iter().enumerate() {
+                let add = weights.sym / (rrf_k + (rank + 1) as f64);
+                if let Some(existing) = fused.get_mut(&chunk.id) {
                     existing.score += add;
-                    if !existing.sources.iter().any(|s| s == "sem") {
-                        existing.sources.push("sem".into());
+                    if !existing.sources.iter().any(|s| s == "sym") {
+                        existing.sources.push("sym".into());
                     }
-                } else if let Some(c) = fetched.get(&cid) {
+                } else {
                     fused.insert(
-                        c.id,
+                        chunk.id,
                         SearchHit {
-                            chunk_id: c.id,
-                            file_id: c.file_id,
-                            symbol_id: c.primary_symbol_id,
-                            rel_path: c.rel_path.clone(),
-                            symbol_name: c.symbol_name.clone(),
-                            signature: String::new(),
-                            start_line: c.start_line,
-                            end_line: c.end_line,
-                            content: c.content.clone(),
+                            chunk_id: chunk.id,
+                            file_id: chunk.file_id,
+                            symbol_id: chunk.primary_symbol_id,
+                            rel_path: chunk.rel_path,
+                            symbol_name: chunk.symbol_name,
+                            start_line: chunk.start_line,
+                            end_line: chunk.end_line,
+                            content: chunk.content,
                             score: add,
-                            sources: vec!["sem".into()],
+                            sources: vec!["sym".into()],
                         },
                     );
                 }
             }
         }
-    }
 
-    let mut out: Vec<SearchHit> = fused.into_values().collect();
-    // Ties are common because RRF scores depend only on rank. Prefer chunks that carry a
-    // symbol name, then break remaining ties deterministically -- without this the order came
-    // from HashMap iteration and changed between runs.
-    if !is_vector_only {
-        if opts.rerank {
-            rerank(&mut out, query, opts.glossary);
         }
-        apply_code_priority(&mut out, query);
-    }
-    sort_hits(&mut out);
-    out.truncate(top_k);
-    Ok(out)
-}
 
+        // Channel 2: Semantic f16 Vector Top-K (Tier A SIMD or Tier B Partitioned ANN)
+        //
+        // This is the first point that needs the query vector: everything above is lexical, and
+        // the fast path may already have answered without one.
+        let owned_qv = if can_embed {
+            match embed_handle {
+                Some(handle) => handle.join().ok().flatten(),
+                None => embedder.take().and_then(|e| e(query)),
+            }
+        } else {
+            None
+        };
+        let query_vec = owned_qv.as_deref();
+        if let (Some(vi), Some(qv)) = (vec_index, query_vec) {
+            if (mode == "hybrid" || is_vector_only) && !vi.is_empty() {
+                let sem_hits = if let Some(pref) = path_prefix {
+                    let allowed = store.get_chunk_ids_by_path_prefix(pref)?;
+                    if allowed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vi.search_top_k_filtered(qv, 40, |cid| allowed.contains(&cid))
+                    }
+                } else {
+                    vi.search_top_k(qv, 40)
+                };
+                // Fetch the rows the lexical channel did not already carry in one statement.
+                // Doing it per id meant up to forty prepared statements plus forty row decodes,
+                // each pulling a full chunk body, for a single query.
+                let missing: Vec<i64> = sem_hits
+                    .iter()
+                    .map(|(cid, _)| *cid)
+                    .filter(|cid| !fused.contains_key(cid))
+                    .collect();
+                let fetched = store.get_chunks_by_ids(&missing)?;
+
+                for (rank, (cid, cos)) in sem_hits.into_iter().enumerate() {
+                    let add = if is_vector_only {
+                        cos as f64
+                    } else {
+                        weights.sem / (rrf_k + (rank + 1) as f64)
+                    };
+                    if let Some(existing) = fused.get_mut(&cid) {
+                        existing.score += add;
+                        if !existing.sources.iter().any(|s| s == "sem") {
+                            existing.sources.push("sem".into());
+                        }
+                    } else if let Some(c) = fetched.get(&cid) {
+                        fused.insert(
+                            c.id,
+                            SearchHit {
+                                chunk_id: c.id,
+                                file_id: c.file_id,
+                                symbol_id: c.primary_symbol_id,
+                                rel_path: c.rel_path.clone(),
+                                symbol_name: c.symbol_name.clone(),
+                                start_line: c.start_line,
+                                end_line: c.end_line,
+                                content: c.content.clone(),
+                                score: add,
+                                sources: vec!["sem".into()],
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<SearchHit> = fused.into_values().collect();
+        // Ties are common because RRF scores depend only on rank. Prefer chunks that carry a
+        // symbol name, then break remaining ties deterministically -- without this the order came
+        // from HashMap iteration and changed between runs.
+        if !is_vector_only {
+            // 1-Hop graph expansion (PRD §2.1 "受控 1-Hop"): the top hits seed one hop of
+            // callers/callees, decayed below their parent, before rerank/priority apply.
+            expand_one_hop(store, &mut out)?;
+            if opts.rerank {
+                rerank(&mut out, query, opts.glossary);
+            }
+            apply_code_priority(&mut out, query);
+        }
+        sort_hits(&mut out);
+        out.truncate(top_k);
+        Ok(out)
+    })
+}
 fn query_mentions_tests(query: &str) -> bool {
     let q = query.to_ascii_lowercase();
     q.contains("test")
@@ -602,7 +668,7 @@ fn apply_code_priority(hits: &mut [SearchHit], query: &str) {
     }
 }
 
-fn sort_hits(out: &mut [SearchHit]) {
+pub(crate) fn sort_hits(out: &mut [SearchHit]) {
     out.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -621,7 +687,7 @@ fn sort_hits(out: &mut [SearchHit]) {
 pub fn decompose_query(query: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
-    let has_cjk = query.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cjk = ace_core::text::contains_cjk(query);
 
     let push = |buf: &mut String, parts: &mut Vec<String>| {
         let t = buf.trim().trim_matches(|c: char| c == ',' || c == '，').trim().to_string();
@@ -706,10 +772,7 @@ fn rerank(hits: &mut [SearchHit], query: &str, use_glossary: bool) {
 
     for h in hits.iter_mut() {
         let doc_tokens: std::collections::HashSet<String> =
-            tokenize_code_and_cjk(&format!(
-                "{} {} {} {}",
-                h.rel_path, h.symbol_name, h.signature, h.content
-            ))
+            tokenize_code_and_cjk(&format!("{} {} {}", h.rel_path, h.symbol_name, h.content))
             .into_iter()
             .collect();
         let meta_tokens: std::collections::HashSet<String> =
@@ -739,7 +802,6 @@ mod tests {
             symbol_id: None,
             rel_path: path.to_string(),
             symbol_name: symbol.to_string(),
-            signature: String::new(),
             start_line: 1,
             end_line: 2,
             content: content.to_string(),
@@ -757,6 +819,26 @@ mod tests {
 
         let cjk = decompose_query("调用边怎么解析；导入关系呢");
         assert_eq!(cjk.len(), 2, "got {cjk:?}");
+    }
+
+    /// Japanese and Korean queries used to read as `has_cjk=false` here and in
+    /// `classify_query_weights`, while the tokenizer and the token estimator treated the very
+    /// same query as CJK. So a Japanese question got the weights of an ASCII phrase and was
+    /// then split into clauses that the CJK filter was supposed to keep whole. Both sites now
+    /// read `ace_core::text::contains_cjk`; this pins that they agree.
+    #[test]
+    fn test_a_japanese_query_is_classified_and_split_as_cjk() {
+        let w = classify_query_weights("トークナイザーはどう動くか", true);
+        assert_eq!(
+            (w.lex, w.sem, w.sym),
+            (0.25, 0.60, 0.15),
+            "a Japanese question must take the CJK weights, not the mixed-phrase ones"
+        );
+
+        // Single-clause Japanese fragments are kept even though they hold one "word"; the
+        // >=2-word filter is an ASCII heuristic and must not discard them.
+        let parts = decompose_query("トークナイザー；ページング");
+        assert_eq!(parts.len(), 2, "got {parts:?}");
     }
 
     #[test]
@@ -864,9 +946,9 @@ mod tests {
                 "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
                    VALUES (1, 'src/auth.rs', 'rust', 20, 1, x'01', 0),
                           (2, 'src/cache.rs', 'rust', 20, 1, x'02', 0);
-                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized)
-                   VALUES (10, 1, 'src/auth.rs', 'verify_token', x'03', x'03', 1, 3, 0, 20, 16, 'fn verify_token() {}', 'fn verify token'),
-                          (20, 2, 'src/cache.rs', 'evict_lru', x'04', x'04', 1, 3, 0, 20, 14, 'fn evict_lru() {}', 'fn evict lru');",
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 'src/auth.rs', 'verify_token', x'03', 1, 3, 16, 'fn verify_token() {}', 'fn verify token'),
+                          (20, 2, 'src/cache.rs', 'evict_lru', x'04', 1, 3, 14, 'fn evict_lru() {}', 'fn evict lru');",
             )
             .unwrap();
 
@@ -944,10 +1026,10 @@ mod tests {
                  INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte) VALUES
                    (100, 1, 'save', 'Store::save', 'function', 'fn save(&mut self)', 'public', 1, 5, 0, 100),
                    (101, 1, 'load', 'Store::load', 'function', 'fn load(&self)', 'public', 7, 11, 101, 200);
-                 INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, chunk_hash, content_only_hash, start_line, end_line, start_byte, end_byte, non_ws_chars, content, pretokenized) VALUES
-                   (10, 1, 100,  'src/store.rs', 'save',    X'02', X'02', 1, 5, 0, 100, 20, 'fn save(&mut self) { persist() }', 'fn save mut self persist'),
-                   (11, 1, 101,  'src/store.rs', 'load',    X'03', X'03', 7, 11, 101, 200, 18, 'fn load(&self) { read() }', 'fn load self read'),
-                   (12, 1, NULL, 'src/store.rs', 'persist', X'04', X'04', 13, 15, 201, 240, 10, 'fn persist() { save() }', 'fn persist save');",
+                 INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES
+                   (10, 1, 100,  'src/store.rs', 'save',    X'02', 1, 5, 20, 'fn save(&mut self) { persist() }', 'fn save mut self persist'),
+                   (11, 1, 101,  'src/store.rs', 'load',    X'03', 7, 11, 18, 'fn load(&self) { read() }', 'fn load self read'),
+                   (12, 1, NULL, 'src/store.rs', 'persist', X'04', 13, 15, 10, 'fn persist() { save() }', 'fn persist save');",
             )
             .unwrap();
         let mut mem = MemoryVectorStore::new(2);
@@ -1084,6 +1166,322 @@ mod tests {
             "vector mode has no lexical channel to short-circuit"
         );
 
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A3-PR3: the embed-ahead worker's result must actually feed the semantic channel --
+    /// a dropped join would silently degrade hybrid search to lexical-only, and the only
+    /// symptom would be worse answers, not an error.
+    #[test]
+    fn test_embed_ahead_result_reaches_the_semantic_channel() {
+        let (store, path, vi) = fast_path_fixture();
+        let hits = search_codebase_with_embedder(
+            &store,
+            Some(&vi),
+            "how do i save a file",
+            "hybrid",
+            None,
+            60.0,
+            10,
+            SearchOptions { rerank: false, ..Default::default() },
+            |_| Some(vec![1.0, 0.0]),
+        )
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| h.sources.iter().any(|s| s == "sem")),
+            "the joined embedding must reach the semantic channel: {:?}",
+            hits.iter()
+                .map(|h| (h.symbol_name.clone(), h.sources.clone()))
+                .collect::<Vec<_>>()
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A3-PR1: the sym channel is an independent recall source. `personalized pagerank`
+    /// names the symbol `personalized_pagerank`, whose definition chunk matches no FTS
+    /// term and never enters the lexical pool. Before the channel existed the sym signal
+    /// was a multiplier on pool members, so this definition was simply absent from the
+    /// reply -- the exact failure mode the channel exists to fix.
+    #[test]
+    fn test_the_symbol_channel_recalls_a_definition_the_lexical_pool_missed() {
+        let path = std::env::temp_dir().join(format!(
+            "ace_sym_channel_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SqliteStore::open(&path).unwrap();
+        // 14 files x 3 mention chunks: both query terms hit every chunk, the per-file
+        // cap (3) admits all of them, and the pool limit (40) is filled by mentions
+        // alone. The definition lives in a 15th file whose indexed text (rel_path,
+        // symbol_name, pretokenized are the FTS columns) carries neither term, so
+        // BM25 cannot return it at all.
+        let mut sql = String::from(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at) VALUES\n",
+        );
+        for f in 1..=14 {
+            sql.push_str(&format!(
+                "({}, 'src/mentions_{}.rs', 'rust', 40, 1, X'{:02X}', 0),\n",
+                f, f, f
+            ));
+        }
+        sql.push_str("(15, 'src/graph.rs', 'rust', 60, 1, X'0F', 0);\n");
+        // symbols before chunks: `chunks.primary_symbol_id` is a foreign key, so the
+        // definition chunk cannot be inserted ahead of the symbol it names.
+        sql.push_str(
+            "INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte) VALUES\n",
+        );
+        sql.push_str(
+            "(900, 15, 'personalized_pagerank', 'personalized_pagerank', 'function', 'fn personalized_pagerank(g: &Graph) -> Vec<u32>', 'public', 1, 4, 0, 120);\n",
+        );
+        sql.push_str(
+            "INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES\n",
+        );
+        for f in 1..=14 {
+            for c in 0..3 {
+                let id = 100 + (f - 1) * 3 + c;
+                sql.push_str(&format!(
+                    "({}, {}, NULL, 'src/mentions_{}.rs', 'mention', X'{:02X}', 1, 2, 8, 'pagerank personalized call', 'pagerank personalized call'),\n",
+                    id, f, f, id
+                ));
+            }
+        }
+        sql.push_str(
+            "(999, 15, 900, 'src/graph.rs', 'personalized_pagerank', X'63', 1, 4, 30, 'fn personalized_pagerank(g: &Graph) -> Vec<u32> { let ranks = vec![]; ranks }', 'fn graph vec u32 ranks let');",
+        );
+        store.conn().execute_batch(&sql).unwrap();
+
+        // rerank off so the raw channel term is observable; the query is prose-shaped,
+        // so the fast path declines it on its own.
+        let hits = search_codebase(
+            &store,
+            None,
+            None,
+            "personalized pagerank",
+            "hybrid",
+            None,
+            60.0,
+            50,
+            SearchOptions { rerank: false, ..Default::default() },
+        )
+        .unwrap();
+
+        let def = hits
+            .iter()
+            .find(|h| h.symbol_name == "personalized_pagerank")
+            .expect("the definition the lexical pool missed must be recalled by the sym channel");
+        assert_eq!(
+            def.sources,
+            vec!["sym".to_string()],
+            "it entered fusion on the sym term alone"
+        );
+        let expected = 0.40 / (60.0 + 1.0);
+        assert!(
+            (def.score - expected).abs() < 1e-12,
+            "sym channel rank 1 with weight 0.40 and k=60, got {}",
+            def.score
+        );
+        assert!(
+            hits.iter()
+                .filter(|h| h.rel_path.starts_with("src/mentions_"))
+                .all(|h| h.sources == vec!["lex".to_string()]),
+            "mention chunks come from the lex channel only"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A3-PR1: a definition both channels find carries the sum of the two channel terms,
+    /// each computed from its own rank -- the observable "channels scored separately".
+    #[test]
+    fn test_a_definition_in_both_pools_scores_the_sum_of_the_lex_and_sym_terms() {
+        let path = std::env::temp_dir().join(format!(
+            "ace_sym_sum_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SqliteStore::open(&path).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/store.rs', 'rust', 40, 1, X'01', 0);
+                 INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+                   VALUES (100, 1, 'save', 'Store::save', 'function', 'fn save(&mut self)', 'public', 1, 3, 0, 60);
+                 INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 100, 'src/store.rs', 'save', X'02', 1, 3, 24, 'fn save(&mut self) { write() }', 'fn save mut self write');",
+            )
+            .unwrap();
+        // fast_path off so the fused path runs for a single-identifier query; rerank off
+        // so the raw sum is observable.
+        let hits = search_codebase(
+            &store,
+            None,
+            None,
+            "save",
+            "hybrid",
+            None,
+            60.0,
+            5,
+            SearchOptions { fast_path: false, rerank: false, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        let expected = 0.60 / (60.0 + 1.0) * EXACT_LITERAL_MULT + 0.40 / (60.0 + 1.0);
+        assert!(
+            (hits[0].score - expected).abs() < 1e-12,
+            "lex rank 1 * literal bonus + sym rank 1, got {}",
+            hits[0].score
+        );
+        assert_eq!(
+            hits[0].sources,
+            vec!["lex".to_string(), "sym".to_string()],
+            "both channel contributions must be labelled"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A3-PR2: one hop from the top hit. `alpha` calls `beta`; a query for `alpha`
+    /// must surface `beta` even though no lexeme of the query appears in `beta`'s
+    /// body. The hop hit scores `parent * 0.30 * edge_confidence`, carries the
+    /// "hop" source, and stays below its parent.
+    #[test]
+    fn test_a_query_for_callers_definition_surfaces_a_callee_one_hop_away() {
+        let path = std::env::temp_dir().join(format!(
+            "ace_hop_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SqliteStore::open(&path).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/graph.rs', 'rust', 80, 1, X'01', 0);
+                 INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+                   VALUES (100, 1, 'alpha', 'alpha', 'function', 'fn alpha()', 'public', 1, 2, 0, 20),
+                          (101, 1, 'beta', 'beta', 'function', 'fn beta()', 'public', 3, 4, 21, 40);
+                 INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 100, 'src/graph.rs', 'alpha', X'02', 1, 2, 12, 'fn alpha() { beta() }', 'fn alpha beta'),
+                          (11, 1, 101, 'src/graph.rs', 'beta', X'03', 3, 4, 12, 'fn beta() { write() }', 'fn beta write');
+                 INSERT INTO edges(src_file_id, src_symbol_id, dst_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source)
+                   VALUES (1, 100, 101, 'beta', NULL, 0, 'calls', 2, 0.9, 'ast');",
+            )
+            .unwrap();
+
+        let hits = search_codebase(
+            &store,
+            None,
+            None,
+            "alpha",
+            "hybrid",
+            None,
+            60.0,
+            5,
+            SearchOptions { fast_path: false, rerank: false, ..Default::default() },
+        )
+        .unwrap();
+
+        let a = hits
+            .iter()
+            .find(|h| h.symbol_name == "alpha")
+            .expect("the direct hit must be present");
+        let b = hits
+            .iter()
+            .find(|h| h.symbol_name == "beta")
+            .expect("the callee must be recalled one hop away");
+        assert_eq!(b.sources, vec!["hop".to_string()]);
+        let expected = a.score * 0.30 * 0.9;
+        assert!(
+            (b.score - expected).abs() < 1e-12,
+            "hop score must be parent * decay * confidence, got {}",
+            b.score
+        );
+        assert!(b.score < a.score, "a hop must never outrank its own parent");
+        assert!(hits.len() <= 5, "expansion must respect top_k");
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A3-PR2's "受控" half: a widely-called symbol must not flood the reply. One
+    /// expansion adds at most eight chunks, and the final reply still obeys top_k.
+    #[test]
+    fn test_one_hop_expansion_is_capped_and_respects_top_k() {
+        let path = std::env::temp_dir().join(format!(
+            "ace_hop_cap_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SqliteStore::open(&path).unwrap();
+        let mut sql = String::from(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+               VALUES (1, 'src/graph.rs', 'rust', 200, 1, X'01', 0);
+             INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte) VALUES\n",
+        );
+        let mut symbol_rows = vec![
+            "(100, 1, 'alpha', 'alpha', 'function', 'fn alpha()', 'public', 1, 2, 0, 20)".to_string(),
+        ];
+        for i in 1..=12 {
+            symbol_rows.push(format!(
+                "({}, 1, 'callee_{}', 'callee_{}', 'function', 'fn callee_{}()', 'public', {}, {}, {}, {})",
+                100 + i, i, i, i, 2 + i * 2, 3 + i * 2, i * 40, i * 40 + 20
+            ));
+        }
+        sql.push_str(&symbol_rows.join(",\n"));
+        sql.push_str(
+            ";\nINSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES\n",
+        );
+        let mut chunk_rows = vec![
+            "(10, 1, 100, 'src/graph.rs', 'alpha', X'02', 1, 2, 12, 'fn alpha() { run() }', 'fn alpha run')".to_string(),
+        ];
+        for i in 1..=12 {
+            chunk_rows.push(format!(
+                "({}, 1, {}, 'src/graph.rs', 'callee_{}', X'{:02X}', {}, {}, 12, 'fn callee_{}() {{ write() }}', 'fn callee write')",
+                10 + i, 100 + i, i, 20 + i, 2 + i * 2, 3 + i * 2, i
+            ));
+        }
+        sql.push_str(&chunk_rows.join(",\n"));
+        sql.push_str(
+            ";\nINSERT INTO edges(src_file_id, src_symbol_id, dst_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source) VALUES\n",
+        );
+        let mut edge_rows = Vec::new();
+        for i in 1..=12 {
+            edge_rows.push(format!(
+                "(1, 100, {}, 'callee_{}', NULL, 0, 'calls', {}, 0.9, 'ast')",
+                100 + i, i, 2 + i * 2
+            ));
+        }
+        sql.push_str(&edge_rows.join(",\n"));
+        sql.push(';');
+        store.conn().execute_batch(&sql).unwrap();
+
+        let opts = SearchOptions { fast_path: false, rerank: false, ..Default::default() };
+        // Room for everything: 1 direct + 12 candidates, capped at 8 hops.
+        let wide = search_codebase(&store, None, None, "alpha", "hybrid", None, 60.0, 20, opts).unwrap();
+        let direct = wide.iter().filter(|h| h.symbol_name == "alpha").count();
+        let hops = wide.iter().filter(|h| h.sources == vec!["hop".to_string()]).count();
+        assert_eq!(direct, 1, "only the definition mentions the query");
+        assert_eq!(hops, 8, "one expansion adds at most eight chunks");
+        assert_eq!(wide.len(), 9);
+
+        // A tight top_k still bounds the reply; the cap never overrides the caller.
+        let tight = search_codebase(&store, None, None, "alpha", "hybrid", None, 60.0, 2, opts).unwrap();
+        assert_eq!(tight.len(), 2);
+        assert!(tight[0].symbol_name == "alpha", "the direct hit outranks every hop");
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
