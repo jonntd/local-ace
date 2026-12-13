@@ -389,6 +389,13 @@ impl EmbeddingClient {
         }
     }
 
+    fn sliding_window_weights(windows: &[String]) -> Vec<f32> {
+        windows
+            .iter()
+            .map(|w| w.chars().count().max(1) as f32)
+            .collect()
+    }
+
     pub fn weighted_pool_and_normalize(vecs: &[Vec<f32>], weights: &[f32]) -> Vec<f32> {
         if vecs.is_empty() {
             return Vec::new();
@@ -509,7 +516,7 @@ impl EmbeddingClient {
         };
         let prepared = self.prepare(&with_prefix);
         let windows = self.split_sliding_windows(&prepared);
-        let weights: Vec<f32> = windows.iter().map(|w| w.len().max(1) as f32).collect();
+        let weights = Self::sliding_window_weights(&windows);
         let vecs = self.request_embeddings(windows).await?;
         Ok(Self::weighted_pool_and_normalize(&vecs, &weights))
     }
@@ -622,7 +629,7 @@ impl EmbeddingClient {
 
         for (hash, prepared) in oversized {
             let windows = self.split_sliding_windows(&prepared);
-            let weights: Vec<f32> = windows.iter().map(|w| w.len().max(1) as f32).collect();
+            let weights = Self::sliding_window_weights(&windows);
             let vecs = self.request_embeddings(windows).await?;
             let vec = Self::weighted_pool_and_normalize(&vecs, &weights);
             produced += 1;
@@ -796,6 +803,29 @@ mod tests {
         for w in &windows {
             assert!(w.chars().count() <= 512);
         }
+    }
+
+    /// PRD §6.2: sliding-window pooling weights must use character count rather
+    /// than UTF-8 byte length so CJK windows are not over-weighted 3x relative
+    /// to ASCII windows of the same character length.
+    #[test]
+    fn test_sliding_window_weights_use_char_count_not_byte_len() {
+        let windows = vec![
+            "代码索引".to_string(), // 4 chars, 12 UTF-8 bytes
+            "code".to_string(),     // 4 chars, 4 UTF-8 bytes
+            String::new(),          // clamped to 1.0
+        ];
+        let weights = EmbeddingClient::sliding_window_weights(&windows);
+        assert_eq!(weights, vec![4.0, 4.0, 1.0]);
+
+        let pooled = EmbeddingClient::weighted_pool_and_normalize(
+            &[vec![1.0, 0.0], vec![0.0, 1.0]],
+            &weights[..2],
+        );
+        assert!(
+            (pooled[0] - pooled[1]).abs() < 1e-6,
+            "equal-char CJK and ASCII windows must pool symmetrically: {pooled:?}"
+        );
     }
 
     #[test]

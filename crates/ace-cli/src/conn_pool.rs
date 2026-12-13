@@ -137,6 +137,22 @@ impl ReadPool {
             store: Some(store),
         }
     }
+
+    /// Non-blocking checkout for opportunistic parallel readers (such as the
+    /// `sym` channel running alongside `lex`). Returns `None` when all pool
+    /// connections are already checked out so callers never deadlock waiting on
+    /// a second handle from the same pool.
+    pub fn try_get(&self) -> Option<ReadGuard> {
+        let mut queue = self
+            .inner
+            .pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        queue.pop_front().map(|store| ReadGuard {
+            inner: Arc::clone(&self.inner),
+            store: Some(store),
+        })
+    }
 }
 
 /// Bounded outbox drain budgets (chunk cap + wall-clock cap) so remote-embedding

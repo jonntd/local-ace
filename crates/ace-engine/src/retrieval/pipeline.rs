@@ -107,15 +107,46 @@ const DOC_DEMOTION_MULT: f64 = 0.80;
 /// Demotion applied to glossary/i18n translation tables when the query is not asking about them.
 const GLOSSARY_DEMOTION_MULT: f64 = 0.55;
 
+const KNOWN_FILE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cc", "cpp",
+    "cxx", "h", "hpp", "cs", "rb", "php", "swift", "scala", "sh", "bash", "zsh", "sql", "toml",
+    "yaml", "yml", "json", "md", "mdx", "html", "css", "scss", "xml", "lock", "txt", "proto",
+    "graphql", "vue", "svelte",
+];
+
+/// PRD §7.2: recognize single-token repo file paths such as `src/a/b.rs`, `src\\main.ts`,
+/// or `pipeline.rs` so they receive the exact-symbol/path weight profile instead of
+/// falling into the mixed-phrase bucket.
+fn looks_like_file_path(query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() || !q.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if (q.contains('/') || q.contains('\\'))
+        && q.split(['/', '\\']).filter(|s| !s.is_empty()).count() >= 2
+    {
+        return true;
+    }
+    q.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && stem.chars().any(|c| c.is_ascii_alphanumeric())
+            && KNOWN_FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    })
+}
+
 pub fn classify_query_weights(query: &str, has_semantic: bool) -> RrfWeights {
     if !has_semantic {
         return RrfWeights { lex: 0.60, sem: 0.0, sym: 0.40 };
     }
     let has_cjk = ace_core::text::contains_cjk(query);
     let word_count = query.split_whitespace().count();
-    let looks_like_symbol = word_count == 1
-        && (query.contains('_') || query.contains("::") || query.chars().any(|c| c.is_ascii_uppercase()));
-    if looks_like_symbol {
+    let looks_like_symbol_or_path = word_count == 1
+        && !has_cjk
+        && (query.contains('_')
+            || query.contains("::")
+            || query.chars().any(|c| c.is_ascii_uppercase())
+            || looks_like_file_path(query));
+    if looks_like_symbol_or_path {
         RrfWeights { lex: 0.40, sem: 0.15, sym: 0.45 }
     } else if has_cjk || word_count >= 4 {
         RrfWeights { lex: 0.25, sem: 0.60, sym: 0.15 }
@@ -269,9 +300,44 @@ pub fn search_codebase_with_embedder<F>(
     rrf_k: f64,
     top_k: usize,
     opts: SearchOptions,
+    embed_query: F,
+) -> AceResult<Vec<SearchHit>>
+where
+    F: FnMut(&str) -> Option<Vec<f32>> + Send,
+{
+    search_codebase_with_sym_store::<Box<SqliteStore>, F>(
+        store,
+        None,
+        vec_index,
+        query,
+        mode,
+        path_prefix,
+        rrf_k,
+        top_k,
+        opts,
+        embed_query,
+    )
+}
+
+/// Like [`search_codebase_with_embedder`], with an optional second read-only
+/// SQLite handle so the `lex` (FTS5) and `sym` (symbol index) channels execute
+/// concurrently on separate connections (PRD §7.17) while remaining strictly
+/// score-neutral against the single-connection path.
+#[allow(clippy::too_many_arguments)]
+pub fn search_codebase_with_sym_store<S, F>(
+    store: &SqliteStore,
+    mut sym_store: Option<S>,
+    vec_index: Option<&VectorIndex>,
+    query: &str,
+    mode: &str,
+    path_prefix: Option<&str>,
+    rrf_k: f64,
+    top_k: usize,
+    opts: SearchOptions,
     mut embed_query: F,
 ) -> AceResult<Vec<SearchHit>>
 where
+    S: std::ops::Deref<Target = SqliteStore> + Send,
     F: FnMut(&str) -> Option<Vec<f32>> + Send,
 {
     if mode == "regex" {
@@ -349,11 +415,20 @@ where
         }
     }
 
-    // PRD §2.1's parallel dispatch: when the fast path provably cannot fire, the
-    // embedding is needed no matter what the lexical channels find, so it starts now and
-    // overlaps with them instead of extending the critical path. `embedder` hands the
-    // closure to the worker exactly once; the fallback arm below calls it inline for the
-    // queries that must wait for the fast-path decision.
+    // The query vector is *not* built here. It is the expensive step, and the lexical fast
+    // path below decides whether it is needed at all. Weights are computed from `can_embed`
+    // (whether a semantic channel could exist) rather than from a successful embedding, so
+    // the lexical scoring does not depend on a call that may never happen.
+    let weights = classify_query_weights(query, can_embed).with_semantic_cap(opts.max_semantic_weight);
+    let q_lower = query.to_ascii_lowercase();
+    // `personalized pagerank` must still match the identifier `personalized_pagerank`.
+    // Without this, natural-language phrasing of an exact symbol name loses to chunks that
+    // merely mention both words.
+    let q_ident = q_lower.replace([' ', '-'], "_");
+
+    // PRD §2.1 & §7.17 parallel dispatch: when the fast path provably cannot fire, the
+    // embedding starts on a scoped worker alongside the lexical channels. When a second
+    // read-only SQLite handle is supplied, `sym` also runs in parallel with `lex`.
     std::thread::scope(|scope| -> AceResult<Vec<SearchHit>> {
         // A single-identifier query with the fast path on may be answered without any
         // embedding, so it must stay sequential; everything else always needs one.
@@ -364,17 +439,18 @@ where
         } else {
             None
         };
-        // The query vector is *not* built here. It is the expensive step, and the lexical fast
-        // path below decides whether it is needed at all. Weights are computed from `can_embed`
-        // (whether a semantic channel could exist) rather than from a successful embedding, so
-        // the lexical scoring does not depend on a call that may never happen.
-        let weights = classify_query_weights(query, can_embed).with_semantic_cap(opts.max_semantic_weight);
+        let sym_handle = if !is_vector_only && weights.sym > 0.0 {
+            sym_store.take().map(|sym_s| {
+                let q_lower_ref = &q_lower;
+                let q_ident_ref = &q_ident;
+                scope.spawn(move || {
+                    sym_s.symbol_search(query, q_lower_ref, q_ident_ref, path_prefix, 40)
+                })
+            })
+        } else {
+            None
+        };
         let mut fused: HashMap<i64, SearchHit> = HashMap::new();
-        let q_lower = query.to_ascii_lowercase();
-        // `personalized pagerank` must still match the identifier `personalized_pagerank`.
-        // Without this, natural-language phrasing of an exact symbol name loses to chunks that
-        // merely mention both words.
-        let q_ident = q_lower.replace([' ', '-'], "_");
 
         // Channel 1: FTS5 Lexical BM25 + Exact Symbol Boost
         //
@@ -458,7 +534,13 @@ where
         // its own indexed lookup, its own rank, and its own weight, so a definition
         // the lexical pool misses enters fusion on the sym term alone.
         if weights.sym > 0.0 {
-            let sym_hits = store.symbol_search(query, &q_lower, &q_ident, path_prefix, 40)?;
+            let sym_hits = match sym_handle {
+                Some(handle) => match handle.join() {
+                    Ok(res) => res?,
+                    Err(_) => store.symbol_search(query, &q_lower, &q_ident, path_prefix, 40)?,
+                },
+                None => store.symbol_search(query, &q_lower, &q_ident, path_prefix, 40)?,
+            };
             for (rank, chunk) in sym_hits.into_iter().enumerate() {
                 let add = weights.sym / (rrf_k + (rank + 1) as f64);
                 if let Some(existing) = fused.get_mut(&chunk.id) {
@@ -1532,5 +1614,82 @@ mod tests {
         assert_eq!(capped.sem, 0.5);
         assert!(capped.lex.is_finite() && capped.sym.is_finite());
         assert!(capped.lex >= 0.0 && capped.sym >= 0.0);
+    }
+
+    /// PRD §7.2: file-path queries must receive the exact-symbol/path weight profile
+    /// rather than falling into the mixed-phrase bucket.
+    #[test]
+    fn test_file_path_queries_take_exact_symbol_weights() {
+        for path_q in [
+            "src/retrieval/pipeline.rs",
+            "pipeline.rs",
+            "crates/ace-engine/src/lib.rs",
+            "src\\main.ts",
+            "package.json",
+        ] {
+            let w = classify_query_weights(path_q, true);
+            assert_eq!(
+                (w.lex, w.sem, w.sym),
+                (0.40, 0.15, 0.45),
+                "{path_q} must take exact symbol/path weights"
+            );
+        }
+        // Multi-word or CJK queries mentioning a path keep their prose/CJK profile.
+        let zh = classify_query_weights("如何读取 src/main.rs", true);
+        assert_eq!((zh.lex, zh.sem, zh.sym), (0.25, 0.60, 0.15));
+        let short = classify_query_weights("resolve edges", true);
+        assert_eq!((short.lex, short.sem, short.sym), (0.35, 0.40, 0.25));
+    }
+
+    /// PRD §7.17 + AGENTS.md §8-8: running `lex` and `sym` in parallel across two
+    /// read-only SQLite handles must produce identical hits, scores, and source tags
+    /// to the single-connection sequential path.
+    #[test]
+    fn test_parallel_lex_and_sym_store_is_score_neutral() {
+        let (store, path, vi) = fast_path_fixture();
+        let sym_reader = SqliteStore::open_readonly(&path).unwrap();
+        let opts = SearchOptions {
+            fast_path: false,
+            rerank: true,
+            ..Default::default()
+        };
+        let seq = search_codebase_with_embedder(
+            &store,
+            Some(&vi),
+            "save",
+            "hybrid",
+            None,
+            60.0,
+            5,
+            opts,
+            |_| Some(vec![1.0, 0.0]),
+        )
+        .unwrap();
+        let par = search_codebase_with_sym_store(
+            &store,
+            Some(Box::new(sym_reader)),
+            Some(&vi),
+            "save",
+            "hybrid",
+            None,
+            60.0,
+            5,
+            opts,
+            |_| Some(vec![1.0, 0.0]),
+        )
+        .unwrap();
+        assert_eq!(seq.len(), par.len());
+        for (a, b) in seq.iter().zip(par.iter()) {
+            assert_eq!(a.chunk_id, b.chunk_id);
+            assert_eq!(a.sources, b.sources);
+            assert!(
+                (a.score - b.score).abs() < 1e-12,
+                "parallel lex||sym diverged: {} vs {}",
+                a.score,
+                b.score
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

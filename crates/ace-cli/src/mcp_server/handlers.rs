@@ -5,7 +5,7 @@ use super::helpers::{
 use super::session::{RelatedGraphCache, SearchKey, WorkspaceSession};
 use ace_engine::graph::pagerank::personalized_pagerank;
 use ace_engine::retrieval::packer::{format_full, format_peek};
-use ace_engine::retrieval::pipeline::{search_codebase_with_embedder, SearchOptions};
+use ace_engine::retrieval::pipeline::{search_codebase_with_sym_store, SearchOptions};
 use ace_engine::storage::ann_tier_b::VectorIndex;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -130,8 +130,16 @@ impl WorkspaceSession {
                 }
             }
 
-            match search_codebase_with_embedder(
+            // PRD §7.17: check out a spare read-only connection non-blockingly
+            // so `lex` (FTS5) and `sym` (symbol index) run concurrently.
+            let sym_guard = if mode != "regex" && mode != "vector" {
+                self.read_pool.try_get()
+            } else {
+                None
+            };
+            match search_codebase_with_sym_store(
                 store,
+                sym_guard,
                 self.vec_index.as_ref(),
                 query,
                 mode,
