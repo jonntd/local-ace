@@ -67,11 +67,7 @@ impl Deref for ReadGuard {
 impl Drop for ReadGuard {
     fn drop(&mut self) {
         if let Some(store) = self.store.take() {
-            let mut queue = self
-                .inner
-                .pool
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut queue = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
             queue.push_back(store);
             self.inner.available.notify_one();
         }
@@ -117,11 +113,7 @@ impl ReadPool {
     }
 
     pub fn get(&self) -> ReadGuard {
-        let mut queue = self
-            .inner
-            .pool
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut queue = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
         let store = loop {
             if let Some(store) = queue.pop_front() {
                 break store;
@@ -143,11 +135,7 @@ impl ReadPool {
     /// connections are already checked out so callers never deadlock waiting on
     /// a second handle from the same pool.
     pub fn try_get(&self) -> Option<ReadGuard> {
-        let mut queue = self
-            .inner
-            .pool
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut queue = self.inner.pool.lock().unwrap_or_else(|p| p.into_inner());
         queue.pop_front().map(|store| ReadGuard {
             inner: Arc::clone(&self.inner),
             store: Some(store),
@@ -266,14 +254,16 @@ impl WriteQueue {
                                 }
                                 None => {
                                     if let Err(e) = result {
-                                        eprintln!("[ERR_OUTBOX] background outbox drain failed: {:#}", e);
+                                        eprintln!(
+                                            "[ERR_OUTBOX] background outbox drain failed: {:#}",
+                                            e
+                                        );
                                     }
                                 }
                             }
                         }
                         WriteCommand::ClearOutbox { reply } => {
-                            let _ = reply
-                                .send(store.clear_outbox().map_err(anyhow::Error::from));
+                            let _ = reply.send(store.clear_outbox().map_err(anyhow::Error::from));
                         }
                         WriteCommand::OpenVectorIndex { mem_store, reply } => {
                             let state =
@@ -352,9 +342,9 @@ impl WriteQueue {
             // The worker died: degrade to Tier A rather than panic. The snapshot
             // is lost with the reply channel, so serve an empty Tier A index.
             return TierState {
-                index: ace_engine::storage::ann_tier_b::VectorIndex::TierA(
-                    MemoryVectorStore::new(0),
-                ),
+                index: ace_engine::storage::ann_tier_b::VectorIndex::TierA(MemoryVectorStore::new(
+                    0,
+                )),
                 rebuild_rx: None,
                 degraded_reason: Some(
                     "writer thread is gone; semantic index unavailable until restart".to_string(),
@@ -362,9 +352,7 @@ impl WriteQueue {
             };
         }
         rx.recv().unwrap_or_else(|_| TierState {
-            index: ace_engine::storage::ann_tier_b::VectorIndex::TierA(
-                MemoryVectorStore::new(0),
-            ),
+            index: ace_engine::storage::ann_tier_b::VectorIndex::TierA(MemoryVectorStore::new(0)),
             rebuild_rx: None,
             degraded_reason: Some(
                 "writer thread dropped the index reply; serving without vectors".to_string(),
@@ -471,11 +459,8 @@ mod tests {
     use super::*;
 
     fn temp_db(name: &str) -> (SqliteStore, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ace_conn_pool_{}_{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ace_conn_pool_{}_{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("index.db");
         let store = SqliteStore::open(&path).unwrap();
@@ -488,7 +473,11 @@ mod tests {
         let (store, path) = temp_db("read_pool");
         drop(store);
         let pool = ReadPool::open(&path, 1).unwrap();
-        assert_eq!(pool.idle_len(), 2, "a requested size below the range clamps up");
+        assert_eq!(
+            pool.idle_len(),
+            2,
+            "a requested size below the range clamps up"
+        );
         assert_eq!(pool.idle_len(), 2);
         {
             let g1 = pool.get();
@@ -501,7 +490,11 @@ mod tests {
         assert_eq!(pool.idle_len(), 2, "guards must return connections on drop");
 
         let big = ReadPool::open(&path, 9).unwrap();
-        assert_eq!(big.idle_len(), 4, "a requested size above the range clamps down");
+        assert_eq!(
+            big.idle_len(),
+            4,
+            "a requested size above the range clamps down"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -527,7 +520,11 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(pool.idle_len(), 2, "all connections must be returned to the pool");
+        assert_eq!(
+            pool.idle_len(),
+            2,
+            "all connections must be returned to the pool"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -544,7 +541,9 @@ mod tests {
             embed_client: None,
         };
         let queue = WriteQueue::spawn(store, ctx).unwrap();
-        queue.set_meta("probe", "written-through-the-queue").unwrap();
+        queue
+            .set_meta("probe", "written-through-the-queue")
+            .unwrap();
         assert_eq!(
             queue
                 .drain_outbox(REFRESH_OUTBOX_BUDGET, REFRESH_OUTBOX_TIME_BUDGET)
@@ -597,10 +596,8 @@ mod tests {
     /// subsequent incremental passes must drain the full backlog cleanly.
     #[test]
     fn test_slow_embedder_with_500_outbox_entries_respects_budget_and_drains_incrementally() {
-        let dir = std::env::temp_dir().join(format!(
-            "ace_conn_pool_outbox500_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ace_conn_pool_outbox500_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         for i in 0..500 {

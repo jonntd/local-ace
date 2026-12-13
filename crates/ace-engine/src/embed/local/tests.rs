@@ -30,11 +30,7 @@ fn test_resolve_pooling_strategy_auto_and_explicit() {
 #[test]
 fn test_pool_and_normalize_last_token_and_mrl_truncation() {
     // batch=1, seq=3, hidden_dim=4; token 2 is padded (mask=0), so last valid token is index 1: [3, 4, 10, 20]
-    let data = vec![
-        1.0, 0.0, 0.0, 0.0,
-        3.0, 4.0, 10.0, 20.0,
-        9.0, 9.0, 9.0, 9.0,
-    ];
+    let data = vec![1.0, 0.0, 0.0, 0.0, 3.0, 4.0, 10.0, 20.0, 9.0, 9.0, 9.0, 9.0];
     let mask = vec![1, 1, 0];
     let out = pool_and_normalize(&data, &mask, 1, 3, 4, PoolingStrategy::LastToken, 2);
     assert_eq!(out.len(), 1);
@@ -80,7 +76,10 @@ fn test_onnx_external_data_resolution_and_position_ids() {
 fn test_length_sorted_microbatches_and_seq_len_cap() {
     assert_eq!(onnx_common::resolve_onnx_max_seq_len(32768, None), 2048);
     assert_eq!(onnx_common::resolve_onnx_max_seq_len(512, None), 512);
-    assert_eq!(onnx_common::resolve_onnx_max_seq_len(32768, Some(4096)), 4096);
+    assert_eq!(
+        onnx_common::resolve_onnx_max_seq_len(32768, Some(4096)),
+        4096
+    );
     assert_eq!(onnx_common::resolve_onnx_max_seq_len(512, Some(4096)), 512);
 
     // Lengths: [1800, 120, 150, 900, 100, 1400, 130]
@@ -113,7 +112,10 @@ fn test_cuda_mem_limit_and_arena_strategy_parsing() {
     assert_eq!(onnx_impl::parse_cuda_mem_limit_mb(Some("")), None);
     assert_eq!(onnx_impl::parse_cuda_mem_limit_mb(Some("0")), None);
     assert_eq!(onnx_impl::parse_cuda_mem_limit_mb(Some("abc")), None);
-    assert_eq!(onnx_impl::parse_cuda_mem_limit_mb(Some(" 4096 ")), Some(4096));
+    assert_eq!(
+        onnx_impl::parse_cuda_mem_limit_mb(Some(" 4096 ")),
+        Some(4096)
+    );
 
     assert_eq!(
         onnx_impl::parse_cuda_arena_strategy(None),
@@ -160,7 +162,10 @@ fn test_pool_and_normalize_all_zero_mask_returns_zero_vector() {
     assert_eq!(out_mean, vec![vec![0.0, 0.0, 0.0, 0.0]]);
 }
 
-#[cfg(all(feature = "local-rten", not(any(feature = "local-candle", feature = "local-onnx"))))]
+#[cfg(all(
+    feature = "local-rten",
+    not(any(feature = "local-candle", feature = "local-onnx"))
+))]
 #[test]
 fn test_rten_skips_fp16_only_local_dir() {
     let dir = std::env::temp_dir().join(format!("ace_rten_fp16_{}", std::process::id()));

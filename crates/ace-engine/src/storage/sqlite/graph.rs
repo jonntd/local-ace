@@ -50,7 +50,11 @@ impl SqliteStore {
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let co_rows: Vec<(String, String, f64)> = co_stmt
             .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
             })
             .map_err(|e| AceError::Storage(e.to_string()))?
             .collect::<Result<_, _>>()
@@ -226,7 +230,11 @@ impl SqliteStore {
     /// Callers of `symbol_name`. When `file_hint` is given, only callers of the definition
     /// that lives in that file are returned -- without it, a name defined in several files
     /// merges every definition's call sites into one indistinguishable list.
-    pub fn find_callers(&self, symbol_name: &str, file_hint: Option<&str>) -> AceResult<Vec<EdgeRecord>> {
+    pub fn find_callers(
+        &self,
+        symbol_name: &str,
+        file_hint: Option<&str>,
+    ) -> AceResult<Vec<EdgeRecord>> {
         let mut stmt = self
             .conn
             .prepare(&format!(
@@ -272,7 +280,11 @@ impl SqliteStore {
     }
 
     /// Callees of `symbol_name`. `file_hint` restricts to the definition in that file.
-    pub fn find_callees(&self, symbol_name: &str, file_hint: Option<&str>) -> AceResult<Vec<EdgeRecord>> {
+    pub fn find_callees(
+        &self,
+        symbol_name: &str,
+        file_hint: Option<&str>,
+    ) -> AceResult<Vec<EdgeRecord>> {
         let mut stmt = self
             .conn
             .prepare(&format!(
@@ -312,7 +324,11 @@ impl SqliteStore {
         Ok(out)
     }
 
-    pub fn get_git_decisions_for_files(&self, paths: &[String], limit: usize) -> AceResult<Vec<GitDecisionRecord>> {
+    pub fn get_git_decisions_for_files(
+        &self,
+        paths: &[String],
+        limit: usize,
+    ) -> AceResult<Vec<GitDecisionRecord>> {
         if paths.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }

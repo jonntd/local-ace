@@ -51,7 +51,11 @@ pub(super) fn resolve_imports(
             continue;
         };
         let fid: Option<i64> = tx
-            .query_row("SELECT id FROM files WHERE rel_path = ?1", params![target], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM files WHERE rel_path = ?1",
+                params![target],
+                |r| r.get(0),
+            )
             .ok();
         if let Some(fid) = fid {
             tx.execute(
@@ -85,9 +89,13 @@ impl CrateLayout {
                 let prefix = &rel[..idx];
                 let name = prefix.rsplit('/').next().unwrap_or(prefix);
                 let key = normalize_crate_name(name);
-                roots.entry(key).or_insert_with(|| format!("{}/src", prefix));
+                roots
+                    .entry(key)
+                    .or_insert_with(|| format!("{}/src", prefix));
             } else if rel.starts_with("src/") {
-                roots.entry(String::new()).or_insert_with(|| "src".to_string());
+                roots
+                    .entry(String::new())
+                    .or_insert_with(|| "src".to_string());
             }
         }
         Self { roots }
@@ -237,11 +245,7 @@ pub(crate) fn normalize_crate_name(name: &str) -> String {
 /// earlier bases, which is also the compiler's order. The trailing suffix match covers repos
 /// whose headers sit deeper than either base (`cpp/include/...` while sources live in
 /// `cpp/src/...`).
-fn resolve_include_path(
-    importer: &str,
-    spec: &str,
-    existing: &HashSet<&str>,
-) -> Option<String> {
+fn resolve_include_path(importer: &str, spec: &str, existing: &HashSet<&str>) -> Option<String> {
     let importer_dir = parent_dir(importer);
     for base in [importer_dir.as_str(), "", "include", "src"] {
         let joined = if base.is_empty() {
@@ -304,10 +308,19 @@ pub(crate) fn module_candidates(prefix: &str, segments: &[String]) -> Vec<String
 /// Extensions probed for a JS/TS module specifier, in TypeScript's own resolution order.
 /// `.cjs`/`.json` complete the CommonJS side (`require('./config.json')`); an exact hit on
 /// the specifier itself is checked before any of these.
-pub(crate) const JS_EXTS: [&str; 8] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
+pub(crate) const JS_EXTS: [&str; 8] = [
+    ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+];
 /// Index-file names probed when a specifier names a directory (`require('./lib')`).
-pub(crate) const JS_INDEXES: [&str; 7] =
-    ["/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs", "/index.json"];
+pub(crate) const JS_INDEXES: [&str; 7] = [
+    "/index.ts",
+    "/index.tsx",
+    "/index.js",
+    "/index.jsx",
+    "/index.mjs",
+    "/index.cjs",
+    "/index.json",
+];
 
 /// Probes a repo-relative JS/TS module path: the exact file, each extension, then each
 /// index-file name if the path names a directory.
@@ -339,7 +352,11 @@ pub(crate) fn probe_js_path(rel: &str, existing: &HashSet<&str>) -> Option<Strin
 /// `CrateLayout` anchors every specifier at a crate root, so a sibling module in a nested
 /// directory never resolved -- `require('./util')` from `src/app/main.js` could only match
 /// `src/util.*`, never `src/app/util.*`.
-pub(super) fn resolve_relative_js(importer: &str, spec: &str, existing: &HashSet<&str>) -> Option<String> {
+pub(super) fn resolve_relative_js(
+    importer: &str,
+    spec: &str,
+    existing: &HashSet<&str>,
+) -> Option<String> {
     if !is_relative_js_spec(importer, spec) {
         return None;
     }

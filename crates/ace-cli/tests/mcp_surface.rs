@@ -29,7 +29,11 @@ impl Server {
             .expect("server binary must start");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut server = Self { child, stdin, stdout };
+        let mut server = Self {
+            child,
+            stdin,
+            stdout,
+        };
         let init = server.request("initialize", json!({}));
         assert!(init.get("result").is_some(), "initialize failed: {init}");
         server
@@ -42,7 +46,9 @@ impl Server {
 
     fn read_response(&mut self) -> Value {
         let mut line = String::new();
-        self.stdout.read_line(&mut line).expect("server closed stdout");
+        self.stdout
+            .read_line(&mut line)
+            .expect("server closed stdout");
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad JSON {line:?}: {e}"))
     }
 
@@ -54,12 +60,14 @@ impl Server {
     }
 
     fn call(&mut self, tool: &str, args: Value) -> (String, bool) {
-        let resp = self.request(
-            "tools/call",
-            json!({ "name": tool, "arguments": args }),
-        );
-        let result = resp.get("result").unwrap_or_else(|| panic!("no result: {resp}"));
-        let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let resp = self.request("tools/call", json!({ "name": tool, "arguments": args }));
+        let result = resp
+            .get("result")
+            .unwrap_or_else(|| panic!("no result: {resp}"));
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         (text, result["isError"].as_bool().unwrap_or(false))
     }
 }
@@ -99,7 +107,11 @@ fn index(dir: &Path) {
         .arg("--no-embed")
         .output()
         .unwrap();
-    assert!(out.status.success(), "index failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -157,7 +169,10 @@ fn test_missing_required_argument_is_an_error() {
     let (text, is_error) = s.call("ace_codebase_search", json!({ "querry": "alpha" }));
     assert!(is_error, "expected an error, got {text}");
     assert!(text.contains("ERR_MISSING_ARG"), "got {text}");
-    assert!(text.contains("query"), "the message must name the missing key: {text}");
+    assert!(
+        text.contains("query"),
+        "the message must name the missing key: {text}"
+    );
 
     let (text, is_error) = s.call("ace_symbol_outline", json!({}));
     assert!(is_error);
@@ -189,7 +204,10 @@ fn test_outline_reads_exact_body_and_marks_stale_after_edit() {
     let (body, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": [id] }));
     assert!(!is_error, "got {body}");
     assert!(body.contains("pub fn alpha()"), "got {body}");
-    assert!(!body.contains("STALE FALLBACK"), "fresh file must not be marked stale");
+    assert!(
+        !body.contains("STALE FALLBACK"),
+        "fresh file must not be marked stale"
+    );
 
     // Shift every byte offset; the server has not reconciled yet, so the recorded slice no
     // longer lines up. The body must come from the cache and say so.
@@ -204,7 +222,10 @@ fn test_outline_reads_exact_body_and_marks_stale_after_edit() {
         body.contains("STALE FALLBACK"),
         "a mismatched slice must be flagged, got {body}"
     );
-    assert!(body.contains("pub fn alpha()"), "cached text still answers: {body}");
+    assert!(
+        body.contains("pub fn alpha()"),
+        "cached text still answers: {body}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -225,7 +246,10 @@ fn test_empty_index_reports_index_building() {
     let mut s = Server::start(&dir);
 
     let (text, is_error) = s.call("ace_codebase_search", json!({ "query": "alpha" }));
-    assert!(is_error, "empty index must not look like 'no matches': {text}");
+    assert!(
+        is_error,
+        "empty index must not look like 'no matches': {text}"
+    );
     assert!(text.contains("ERR_INDEX_BUILDING"), "got {text}");
 
     // Status stays available -- it is how the caller diagnoses this.
@@ -264,7 +288,10 @@ fn test_index_building_flag_blocks_search_until_cleared() {
     drop(store);
 
     let (text, is_error) = s.call("ace_codebase_search", json!({ "query": "alpha" }));
-    assert!(!is_error, "search must recover once the build finishes: {text}");
+    assert!(
+        !is_error,
+        "search must recover once the build finishes: {text}"
+    );
     assert!(text.contains("@mode:"), "got {text}");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -308,14 +335,23 @@ fn test_search_find_references_and_related_files() {
     assert!(text.contains("@mode:"), "got {text}");
     assert!(text.contains("hits:"), "got {text}");
 
-    let (text, is_error) = s.call("ace_codebase_search", json!({ "query": "alpha", "detail": "full" }));
+    let (text, is_error) = s.call(
+        "ace_codebase_search",
+        json!({ "query": "alpha", "detail": "full" }),
+    );
     assert!(!is_error, "got {text}");
-    assert!(text.contains("blocks"), "full detail reports merged blocks: {text}");
+    assert!(
+        text.contains("blocks"),
+        "full detail reports merged blocks: {text}"
+    );
 
     let (text, is_error) = s.call("ace_find_references", json!({ "symbol": "beta" }));
     assert!(!is_error, "got {text}");
     assert!(text.contains("@callers:"), "got {text}");
-    assert!(text.contains("src/a.rs"), "the call site must be named: {text}");
+    assert!(
+        text.contains("src/a.rs"),
+        "the call site must be named: {text}"
+    );
 
     let (text, is_error) = s.call("ace_related_files", json!({ "paths": ["src/a.rs"] }));
     assert!(!is_error, "got {text}");
@@ -385,7 +421,10 @@ fn test_documented_error_codes_are_flagged_as_errors() {
 
     // `ERR_SYMBOL_NOT_FOUND` -- and a batch where nothing resolves is the failure case.
     let (text, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": [999999] }));
-    assert!(is_error, "a wholly unresolved id batch must be an error, got {text}");
+    assert!(
+        is_error,
+        "a wholly unresolved id batch must be an error, got {text}"
+    );
     assert!(text.contains("[ERR_SYMBOL_NOT_FOUND]"), "got {text}");
 
     // `ERR_PATH_TRAVERSAL` on both tools that take a path from the caller. Neither reads the
@@ -422,8 +461,14 @@ fn test_partial_symbol_id_batch_keeps_the_bodies_it_found() {
 
     let (text, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": [id, 999999] }));
     assert!(!is_error, "one hit is not a failed call, got {text}");
-    assert!(text.contains("pub fn alpha()"), "the found body must survive: {text}");
-    assert!(text.contains("[ERR_SYMBOL_NOT_FOUND] id:999999"), "got {text}");
+    assert!(
+        text.contains("pub fn alpha()"),
+        "the found body must survive: {text}"
+    );
+    assert!(
+        text.contains("[ERR_SYMBOL_NOT_FOUND] id:999999"),
+        "got {text}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -440,13 +485,25 @@ fn test_unknown_search_mode_is_reported_and_falls_back() {
         "ace_codebase_search",
         json!({ "query": "alpha", "mode": "semantic" }),
     );
-    assert!(!is_error, "an unknown mode is a fallback, not a failure: {text}");
-    assert!(text.contains("unknown mode \"semantic\" ignored"), "got {text}");
-    assert!(text.contains("@mode: hybrid"), "the effective mode must be reported: {text}");
+    assert!(
+        !is_error,
+        "an unknown mode is a fallback, not a failure: {text}"
+    );
+    assert!(
+        text.contains("unknown mode \"semantic\" ignored"),
+        "got {text}"
+    );
+    assert!(
+        text.contains("@mode: hybrid"),
+        "the effective mode must be reported: {text}"
+    );
 
     // The valid modes keep their own label.
     for mode in ["hybrid", "lexical"] {
-        let (text, _) = s.call("ace_codebase_search", json!({ "query": "alpha", "mode": mode }));
+        let (text, _) = s.call(
+            "ace_codebase_search",
+            json!({ "query": "alpha", "mode": mode }),
+        );
         assert!(text.contains(&format!("@mode: {}", mode)), "got {text}");
         assert!(!text.contains("unknown mode"), "got {text}");
     }
@@ -481,7 +538,11 @@ fn test_roots_list_and_hot_switch_workspace() {
         .expect("server binary must start without --root");
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut s = Server { child, stdin, stdout };
+    let mut s = Server {
+        child,
+        stdin,
+        stdout,
+    };
 
     let init = s.request(
         "initialize",
@@ -492,7 +553,10 @@ fn test_roots_list_and_hot_switch_workspace() {
     // Notify initialized -> server requests `roots/list`.
     s.send_raw(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
     let roots_req = s.read_response();
-    assert_eq!(roots_req["method"], "roots/list", "expected roots/list, got {roots_req}");
+    assert_eq!(
+        roots_req["method"], "roots/list",
+        "expected roots/list, got {roots_req}"
+    );
     let req_id = roots_req["id"].clone();
     s.send_raw(
         &json!({
@@ -503,16 +567,25 @@ fn test_roots_list_and_hot_switch_workspace() {
         .to_string(),
     );
 
-    let (text_a, is_err_a) = s.call("ace_codebase_search", json!({ "query": "unique_alpha_from_a" }));
+    let (text_a, is_err_a) = s.call(
+        "ace_codebase_search",
+        json!({ "query": "unique_alpha_from_a" }),
+    );
     assert!(!is_err_a, "search in ws_a failed: {text_a}");
-    assert!(text_a.contains("unique_alpha_from_a"), "expected ws_a symbol, got {text_a}");
+    assert!(
+        text_a.contains("unique_alpha_from_a"),
+        "expected ws_a symbol, got {text_a}"
+    );
 
     // Hot-switch workspace via notifications/roots/list_changed.
     s.send_raw(
         &json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" }).to_string(),
     );
     let roots_req2 = s.read_response();
-    assert_eq!(roots_req2["method"], "roots/list", "expected second roots/list, got {roots_req2}");
+    assert_eq!(
+        roots_req2["method"], "roots/list",
+        "expected second roots/list, got {roots_req2}"
+    );
     let req_id2 = roots_req2["id"].clone();
     s.send_raw(
         &json!({
@@ -523,9 +596,15 @@ fn test_roots_list_and_hot_switch_workspace() {
         .to_string(),
     );
 
-    let (text_b, is_err_b) = s.call("ace_codebase_search", json!({ "query": "unique_omega_from_b" }));
+    let (text_b, is_err_b) = s.call(
+        "ace_codebase_search",
+        json!({ "query": "unique_omega_from_b" }),
+    );
     assert!(!is_err_b, "search in ws_b failed: {text_b}");
-    assert!(text_b.contains("unique_omega_from_b"), "expected ws_b symbol after hot-switch, got {text_b}");
+    assert!(
+        text_b.contains("unique_omega_from_b"),
+        "expected ws_b symbol after hot-switch, got {text_b}"
+    );
 
     drop(s);
     let _ = std::fs::remove_dir_all(&ws_a);
@@ -596,7 +675,10 @@ fn test_cached_reply_is_dropped_when_the_file_changes() {
         after.contains("revision_marker_v2"),
         "a stale cached reply was replayed after the file changed: {after}"
     );
-    assert_ne!(before, after, "the reply must reflect the new index revision");
+    assert_ne!(
+        before, after,
+        "the reply must reflect the new index revision"
+    );
 
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
@@ -612,7 +694,10 @@ fn test_string_symbol_ids_produce_an_explained_error() {
     let mut s = Server::start(&dir);
 
     let (text, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": ["12"] }));
-    assert!(is_error, "a malformed symbol_ids must be reported as an error");
+    assert!(
+        is_error,
+        "a malformed symbol_ids must be reported as an error"
+    );
     assert!(
         text.starts_with("[ERR_"),
         "the reply must start with an error code, got {text:?}"
@@ -633,8 +718,11 @@ fn test_unresolved_name_matches_do_not_extend_the_two_hop_walk() {
     // `leaf` is private, so the globally-unique-public-name level cannot bind it from another
     // file; `mid` still reaches it through the same-file level. That asymmetry is what leaves
     // `other`'s call site unresolved while a real caller exists.
-    std::fs::write(dir.join("src/a.rs"), "fn leaf() {}\n\npub fn mid() {\n    leaf();\n}\n")
-        .unwrap();
+    std::fs::write(
+        dir.join("src/a.rs"),
+        "fn leaf() {}\n\npub fn mid() {\n    leaf();\n}\n",
+    )
+    .unwrap();
     // `other` mentions `leaf` through an unknown receiver, so the edge cannot resolve.
     std::fs::write(
         dir.join("src/c.rs"),
@@ -651,10 +739,12 @@ fn test_unresolved_name_matches_do_not_extend_the_two_hop_walk() {
     );
     assert!(!is_error, "got {text}");
 
-    assert!(text.contains("mid"), "the real caller must still be reported: {text}");
+    assert!(
+        text.contains("mid"),
+        "the real caller must still be reported: {text}"
+    );
     assert!(
         !text.contains("(depth 2)"),
         "nothing should be reachable two hops from an unresolved name match: {text}"
     );
 }
-

@@ -117,7 +117,10 @@ mod tests {
     fn test_allows_grep_scoped_to_a_directory() {
         let raw = r#"{"tool_input":{"path":"crates/ace-engine","pattern":"hybrid_search"}}"#;
         let (code, _) = evaluate_pre_grep(raw);
-        assert_eq!(code, 0, "a narrowed directory is not a workspace-wide search");
+        assert_eq!(
+            code, 0,
+            "a narrowed directory is not a workspace-wide search"
+        );
     }
 
     #[test]
@@ -149,7 +152,12 @@ mod tests {
                 r#"{{"tool_input":{{"path":"{}","pattern":"hybrid_search"}}}}"#,
                 path.replace('\\', "\\\\")
             );
-            assert_eq!(evaluate_pre_grep(&raw).0, 2, "path {:?} means the whole tree", path);
+            assert_eq!(
+                evaluate_pre_grep(&raw).0,
+                2,
+                "path {:?} means the whole tree",
+                path
+            );
         }
     }
 
@@ -178,5 +186,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

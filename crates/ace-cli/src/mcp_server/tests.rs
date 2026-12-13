@@ -36,12 +36,21 @@ fn test_blank_values_count_as_missing() {
         Some("paths")
     );
     assert_eq!(
-        missing_required("ace_related_files", &serde_json::json!({ "paths": ["a.rs"] })),
+        missing_required(
+            "ace_related_files",
+            &serde_json::json!({ "paths": ["a.rs"] })
+        ),
         None
     );
 }
 
-fn symbol_record(rel_path: &str, name: &str, kind: &str, body: &str, start_byte: usize) -> ace_core::model::SymbolRecord {
+fn symbol_record(
+    rel_path: &str,
+    name: &str,
+    kind: &str,
+    body: &str,
+    start_byte: usize,
+) -> ace_core::model::SymbolRecord {
     let text = body.as_bytes();
     ace_core::model::SymbolRecord {
         id: 1,
@@ -78,7 +87,11 @@ fn test_read_symbol_slice_seeks_to_the_byte_range() {
     let start = pad.len();
     let sym = symbol_record("big.rs", "target", "function", body, start);
     let got = read_symbol_slice(&dir, &sym).unwrap();
-    assert_eq!(got.as_deref(), Some(body), "the slice must come back byte-exact");
+    assert_eq!(
+        got.as_deref(),
+        Some(body),
+        "the slice must come back byte-exact"
+    );
 
     // Offsets past EOF mean the file changed; the caller falls back to the chunk cache.
     let file_len = pad.len() * 2 + body.len();
@@ -142,7 +155,10 @@ fn test_the_serve_log_rotates_past_one_mebibyte() {
 
     rotate_log_if_huge(&path);
     assert!(!path.exists(), "the oversized log is moved away");
-    assert!(dir.join("server.log.1").exists(), "the old content survives rotation");
+    assert!(
+        dir.join("server.log.1").exists(),
+        "the old content survives rotation"
+    );
 
     // Below the cap nothing moves: rotation must not touch a healthy log.
     std::fs::write(&path, "small").unwrap();
@@ -162,7 +178,10 @@ fn test_outline_needs_path_or_symbol_ids() {
         None
     );
     assert_eq!(
-        missing_required("ace_symbol_outline", &serde_json::json!({ "symbol_ids": [1] })),
+        missing_required(
+            "ace_symbol_outline",
+            &serde_json::json!({ "symbol_ids": [1] })
+        ),
         None
     );
 }
@@ -223,18 +242,29 @@ fn test_read_next_utf8_line_handles_bom_and_invalid_bytes_without_aborting() {
     let mut buf = Vec::new();
 
     assert_eq!(
-        read_next_utf8_line(&mut cursor, &mut buf).unwrap().unwrap().unwrap(),
+        read_next_utf8_line(&mut cursor, &mut buf)
+            .unwrap()
+            .unwrap()
+            .unwrap(),
         "{\"id\":1}"
     );
     assert!(
-        read_next_utf8_line(&mut cursor, &mut buf).unwrap().unwrap().is_err(),
+        read_next_utf8_line(&mut cursor, &mut buf)
+            .unwrap()
+            .unwrap()
+            .is_err(),
         "non-UTF-8 bytes should surface as a recoverable Utf8Error"
     );
     assert_eq!(
-        read_next_utf8_line(&mut cursor, &mut buf).unwrap().unwrap().unwrap(),
+        read_next_utf8_line(&mut cursor, &mut buf)
+            .unwrap()
+            .unwrap()
+            .unwrap(),
         "{\"q\":\"本地\"}"
     );
-    assert!(read_next_utf8_line(&mut cursor, &mut buf).unwrap().is_none());
+    assert!(read_next_utf8_line(&mut cursor, &mut buf)
+        .unwrap()
+        .is_none());
 }
 
 /// PRD §13 V7: an oversized JSON-RPC frame must be rejected with bounded memory
@@ -252,19 +282,30 @@ fn test_read_next_utf8_line_rejects_oversized_frame_and_resyncs_next_line() {
     let mut buf = Vec::new();
 
     assert_eq!(
-        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().unwrap(),
+        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64)
+            .unwrap()
+            .unwrap(),
         Err(FrameReadError::TooLong { limit: 64 })
     );
-    assert!(buf.len() <= 64, "buffer must stay bounded after oversized frame");
+    assert!(
+        buf.len() <= 64,
+        "buffer must stay bounded after oversized frame"
+    );
     assert_eq!(
-        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().unwrap(),
+        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64)
+            .unwrap()
+            .unwrap(),
         Ok("{\"id\":2}".to_string())
     );
     assert_eq!(
-        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().unwrap(),
+        read_next_utf8_line_bounded(&mut cursor, &mut buf, 64)
+            .unwrap()
+            .unwrap(),
         Err(FrameReadError::TooLong { limit: 64 })
     );
-    assert!(read_next_utf8_line_bounded(&mut cursor, &mut buf, 64).unwrap().is_none());
+    assert!(read_next_utf8_line_bounded(&mut cursor, &mut buf, 64)
+        .unwrap()
+        .is_none());
 }
 
 /// A minimal key for tests that only care about which slot an entry lands in.
@@ -287,8 +328,16 @@ fn test_search_cache_serves_a_repeat_and_refreshes_recency() {
 
     // "a" was just read, so "b" is now the least recently used entry.
     cache.insert(1, key("c"), "C".into());
-    assert_eq!(cache.get(1, &key("a")).as_deref(), Some("A"), "a must survive");
-    assert_eq!(cache.get(1, &key("b")), None, "b was evicted as least recently used");
+    assert_eq!(
+        cache.get(1, &key("a")).as_deref(),
+        Some("A"),
+        "a must survive"
+    );
+    assert_eq!(
+        cache.get(1, &key("b")),
+        None,
+        "b was evicted as least recently used"
+    );
     assert_eq!(cache.get(1, &key("c")).as_deref(), Some("C"));
 }
 
@@ -330,7 +379,11 @@ fn test_search_cache_drops_everything_when_the_index_moves() {
 
     // A reconcile bumped the revision: the old answer describes a stale index.
     assert_eq!(cache.get(2, &key("q")), None);
-    assert_eq!(cache.len(), 0, "stale entries must be released, not just ignored");
+    assert_eq!(
+        cache.len(),
+        0,
+        "stale entries must be released, not just ignored"
+    );
 
     cache.insert(2, key("q"), "new".into());
     assert_eq!(cache.get(2, &key("q")).as_deref(), Some("new"));
@@ -350,7 +403,11 @@ fn test_search_cache_capacity_zero_means_off() {
     let mut cache = SearchCache::new(0);
     cache.insert(1, key("a"), "A".into());
     assert_eq!(cache.len(), 0, "capacity 0 must not retain anything");
-    assert_eq!(cache.get(1, &key("a")), None, "a disabled cache must always miss");
+    assert_eq!(
+        cache.get(1, &key("a")),
+        None,
+        "a disabled cache must always miss"
+    );
 }
 
 #[test]
@@ -364,11 +421,19 @@ fn test_sync_now_advances_synced_revision_without_triggering_redundant_refresh()
             .as_nanos()
     ));
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), r#"[package]
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        r#"[package]
 name = "probe"
-"#).unwrap();
-    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}
-").unwrap();
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/a.rs"),
+        "pub fn alpha() {}
+",
+    )
+    .unwrap();
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -387,8 +452,12 @@ name = "probe"
     assert!(!err);
     assert_eq!(sess.search_cache.len(), 1);
 
-    std::fs::write(dir.join("src/b.rs"), "pub fn beta_added() {}
-").unwrap();
+    std::fs::write(
+        dir.join("src/b.rs"),
+        "pub fn beta_added() {}
+",
+    )
+    .unwrap();
     let (_, err) = sess.dispatch_tool(
         "ace_workspace_status",
         &json!({ "action": "sync_now" }),

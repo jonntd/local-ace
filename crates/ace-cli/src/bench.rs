@@ -38,13 +38,22 @@ pub fn run_incremental_bench() -> Result<()> {
     reconcile_workspace(&mut inc_store, &base, &cfg)?;
     verify_step("2 rename b.rs -> b2.rs", &base, &cfg, &cold_db, &inc_store)?;
 
-    std::fs::write(base.join("src/c.rs"), "pub fn gamma() { alpha(); beta(); }\n")?;
+    std::fs::write(
+        base.join("src/c.rs"),
+        "pub fn gamma() { alpha(); beta(); }\n",
+    )?;
     reconcile_workspace(&mut inc_store, &base, &cfg)?;
     verify_step("3 add caller c.rs", &base, &cfg, &cold_db, &inc_store)?;
 
     std::fs::write(base.join("src/b2.rs"), "pub fn beta_v2() {}\n")?;
     reconcile_workspace(&mut inc_store, &base, &cfg)?;
-    verify_step("4 rename beta -> beta_v2", &base, &cfg, &cold_db, &inc_store)?;
+    verify_step(
+        "4 rename beta -> beta_v2",
+        &base,
+        &cfg,
+        &cold_db,
+        &inc_store,
+    )?;
 
     std::fs::write(base.join("src/c.rs"), "")?;
     reconcile_workspace(&mut inc_store, &base, &cfg)?;
@@ -54,7 +63,10 @@ pub fn run_incremental_bench() -> Result<()> {
     reconcile_workspace(&mut inc_store, &base, &cfg)?;
     verify_step("6 restore beta()", &base, &cfg, &cold_db, &inc_store)?;
 
-    std::fs::write(base.join("src/c.rs"), "pub fn gamma() { alpha(); beta(); }\n")?;
+    std::fs::write(
+        base.join("src/c.rs"),
+        "pub fn gamma() { alpha(); beta(); }\n",
+    )?;
     reconcile_workspace(&mut inc_store, &base, &cfg)?;
     verify_step("7 refill c.rs", &base, &cfg, &cold_db, &inc_store)?;
 
@@ -188,7 +200,11 @@ pub fn run_scip_bench_repo(root: &Path, scip: &Path) -> Result<()> {
     use ace_engine::graph::scip_import::{decode_scip_protobuf_edges, short_symbol_name};
 
     let root = root.canonicalize()?;
-    anyhow::ensure!(root.is_dir(), "--root {} is not a directory", root.display());
+    anyhow::ensure!(
+        root.is_dir(),
+        "--root {} is not a directory",
+        root.display()
+    );
     anyhow::ensure!(scip.is_file(), "--scip {} is not a file", scip.display());
 
     let bytes = std::fs::read(scip)?;
@@ -231,7 +247,11 @@ pub fn run_scip_bench_repo(root: &Path, scip: &Path) -> Result<()> {
         store.chunk_count()?
     );
     let (_precision, _recall, _f1) = print_prf(&truth, &predicted, "SCIP bench (real repo)");
-    println!("  scip edges       {} (from {})", truth.len(), scip.display());
+    println!(
+        "  scip edges       {} (from {})",
+        truth.len(),
+        scip.display()
+    );
     println!("  predicted edges  {}", predicted.len());
     println!("  note: report-only; the 0.90 gate runs on the synthetic fixture");
     let _ = std::fs::remove_dir_all(&base);
@@ -573,7 +593,10 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
             scored += 1;
             per_lang[lang_idx] += 1;
 
-            let rank = hits.iter().position(|h| h.rel_path == expected).map(|i| i + 1);
+            let rank = hits
+                .iter()
+                .position(|h| h.rel_path == expected)
+                .map(|i| i + 1);
             match rank {
                 Some(r) => {
                     if r <= 5 {
@@ -621,7 +644,11 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
         "Recall bench: {} queries scored, {} skipped (mode={}, rerank={}, decompose={})",
         scored,
         skipped,
-        if semantic_active { "hybrid" } else { "lexical-only" },
+        if semantic_active {
+            "hybrid"
+        } else {
+            "lexical-only"
+        },
         opts.rerank,
         opts.decompose
     );
@@ -757,7 +784,12 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
     let store = SqliteStore::open_readonly(&db_path)?;
     let rounds = rounds.max(1);
     let total_chunks = store.chunk_count()?;
-    println!("index: {} ({} chunks, {} rounds)", db_path.display(), total_chunks, rounds);
+    println!(
+        "index: {} ({} chunks, {} rounds)",
+        db_path.display(),
+        total_chunks,
+        rounds
+    );
 
     // ---- 1. Row fetch: one statement per id vs one per batch -------------------------
     let ids: Vec<i64> = store.list_chunk_ids(40)?;
@@ -794,7 +826,10 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
     }
     let group = store.get_chunks_by_ids(&ids)?;
     anyhow::ensure!(
-        single.len() == group.len() && single.iter().all(|(id, c)| group.get(id).map(|g| &g.content) == Some(c)),
+        single.len() == group.len()
+            && single
+                .iter()
+                .all(|(id, c)| group.get(id).map(|g| &g.content) == Some(c)),
         "batched fetch disagreed with per-id fetch"
     );
 
@@ -818,7 +853,10 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
         .filter(|s| looks_like_identifier(s))
         .take(24)
         .collect();
-    anyhow::ensure!(!symbol_queries.is_empty(), "index has no symbol names to query");
+    anyhow::ensure!(
+        !symbol_queries.is_empty(),
+        "index has no symbol names to query"
+    );
 
     // A synthetic Tier-A index keeps `can_embed` true so the semantic channel is reachable;
     // the embedder below is a stub, so any call it receives is a call the fast path failed
@@ -923,16 +961,25 @@ pub fn run_hot_bench(root: &Path, rounds: usize) -> Result<()> {
             prose_fast += 1;
         }
     }
-    println!("fast path: {}/{} prose queries took it (must be 0)", prose_fast, prose.len());
+    println!(
+        "fast path: {}/{} prose queries took it (must be 0)",
+        prose_fast,
+        prose.len()
+    );
 
     // ---- 3. Query-vector LRU ---------------------------------------------------------
-    println!("query cache: {} entries configured", cfg.embedding.query_cache_entries);
+    println!(
+        "query cache: {} entries configured",
+        cfg.embedding.query_cache_entries
+    );
     if cfg.embedding.provider == "disabled" {
         println!("query cache: cold/warm comparison skipped (embedding provider disabled)");
     } else {
         match EmbeddingClient::new(cfg.embedding.clone()) {
             Ok(client) => {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
                 let q = &symbol_queries[0];
                 let t = Instant::now();
                 let cold = rt.block_on(client.embed_query_cached(q));
@@ -1016,7 +1063,11 @@ mod tests {
 
     #[test]
     fn test_recall_set_is_bilingual_and_balanced() {
-        assert_eq!(RECALL_QUERIES.len(), 30, "30 targets x 2 languages = 60 queries");
+        assert_eq!(
+            RECALL_QUERIES.len(),
+            30,
+            "30 targets x 2 languages = 60 queries"
+        );
         for q in RECALL_QUERIES {
             assert!(!q.en.is_empty() && !q.zh.is_empty());
             // A query that names its own target symbol is a water question.
@@ -1046,7 +1097,10 @@ mod tests {
         let dup = vec![mk("a.rs"), mk("a.rs"), mk("a.rs"), mk("b.rs")];
         let low = vec![mk("b.rs"), mk("a.rs")];
         assert!((dcg_at(&top, "a.rs", 10) - 1.0).abs() < 1e-9);
-        assert!((dcg_at(&dup, "a.rs", 10) - 1.0).abs() < 1e-9, "duplicate chunks must not push nDCG above 1.0");
+        assert!(
+            (dcg_at(&dup, "a.rs", 10) - 1.0).abs() < 1e-9,
+            "duplicate chunks must not push nDCG above 1.0"
+        );
         assert!(dcg_at(&top, "a.rs", 10) > dcg_at(&low, "a.rs", 10));
         assert_eq!(dcg_at(&top, "missing.rs", 10), 0.0);
     }

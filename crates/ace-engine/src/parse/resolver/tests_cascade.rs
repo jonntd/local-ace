@@ -62,7 +62,10 @@ mod tests {
             "pretokenize_text",
             &existing,
         );
-        assert_eq!(hit.as_deref(), Some("crates/ace-engine/src/parse/tokenizer.rs"));
+        assert_eq!(
+            hit.as_deref(),
+            Some("crates/ace-engine/src/parse/tokenizer.rs")
+        );
     }
 
     #[test]
@@ -161,8 +164,8 @@ mod cascade_tests {
         edge("external_fn", Some("vi"), Some(9)); // 4 -> must stay unresolved
         edge("to_string", None, Some(0)); // 5 -> no such symbol
         edge("solo", None, Some(3)); // 6 -> L5 unique arity, bare call
-        // 7: a receiver call whose name happens to match a same-file symbol. `Vec::dup()`
-        // must not bind to `a::dup` just because it is the only `dup` in this file.
+                                     // 7: a receiver call whose name happens to match a same-file symbol. `Vec::dup()`
+                                     // must not bind to `a::dup` just because it is the only `dup` in this file.
         edge("dup", Some("Vec"), Some(1));
         // 8: a receiver call that would resolve to its own enclosing symbol is a mismatched
         // receiver, not recursion. Needs src_symbol_id set, which is what real edges carry.
@@ -239,7 +242,10 @@ mod cascade_tests {
             None,
             "a receiver call must not resolve to its own enclosing symbol"
         );
-        assert_eq!(total, 4, "exactly four edges are resolvable in this fixture");
+        assert_eq!(
+            total, 4,
+            "exactly four edges are resolvable in this fixture"
+        );
     }
 
     #[test]
@@ -250,8 +256,10 @@ mod cascade_tests {
         let mut store = fixture();
         let tx = store.conn_mut().transaction().unwrap();
         // The scoped form joins this temp table; both forms have to prepare.
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS _edge_scope(edge_id INTEGER PRIMARY KEY);")
-            .unwrap();
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _edge_scope(edge_id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
         for (conf, sql) in [
             (0.95, L1_SQL),
             (0.90, L2_SQL),
@@ -261,7 +269,10 @@ mod cascade_tests {
             for scoped in [false, true] {
                 let stmt = format!("EXPLAIN {}", with_scope(sql, scoped));
                 tx.prepare(&stmt).unwrap_or_else(|e| {
-                    panic!("level {} (scoped={}) failed to prepare: {}", conf, scoped, e)
+                    panic!(
+                        "level {} (scoped={}) failed to prepare: {}",
+                        conf, scoped, e
+                    )
                 });
             }
         }
@@ -298,9 +309,16 @@ mod cascade_tests {
     #[test]
     fn test_common_dir_depth_counts_shared_segments() {
         assert_eq!(common_dir_depth("src/a/x.rs", "src/a/y.rs"), 2);
-        assert_eq!(common_dir_depth("crates/ace-engine/src/x.rs", "crates/ace-core/src/y.rs"), 1);
+        assert_eq!(
+            common_dir_depth("crates/ace-engine/src/x.rs", "crates/ace-core/src/y.rs"),
+            1
+        );
         assert_eq!(common_dir_depth("src/x.rs", "lib/y.rs"), 0);
-        assert_eq!(common_dir_depth("x.rs", "x.rs"), 0, "file names do not count");
+        assert_eq!(
+            common_dir_depth("x.rs", "x.rs"),
+            0,
+            "file names do not count"
+        );
     }
 
     /// Level 4 is "全仓唯一公开定义" in the PRD: private definitions in other files are not
@@ -324,34 +342,46 @@ mod cascade_tests {
                       (3,'src/pub.rs','rust',1,1,x'00',0);",
         ).unwrap();
         // The same name defined twice, only one of them public.
-        store.conn().execute(
-            "INSERT INTO symbols(file_id, name, qualified_name, kind, signature, visibility,
+        store
+            .conn()
+            .execute(
+                "INSERT INTO symbols(file_id, name, qualified_name, kind, signature, visibility,
                                  start_line, end_line, start_byte, end_byte)
              VALUES (2,'shared','b::shared','fn','private','private',1,1,0,0)",
-            [],
-        ).unwrap();
-        store.conn().execute(
-            "INSERT INTO symbols(file_id, name, qualified_name, kind, signature, visibility,
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO symbols(file_id, name, qualified_name, kind, signature, visibility,
                                  start_line, end_line, start_byte, end_byte)
              VALUES (3,'shared','c::shared','fn','pub shared','public',1,1,0,0)",
-            [],
-        ).unwrap();
+                [],
+            )
+            .unwrap();
         // Only a private definition exists.
-        store.conn().execute(
-            "INSERT INTO symbols(file_id, name, qualified_name, kind, signature, visibility,
+        store
+            .conn()
+            .execute(
+                "INSERT INTO symbols(file_id, name, qualified_name, kind, signature, visibility,
                                  start_line, end_line, start_byte, end_byte)
              VALUES (2,'secluded','b::secluded','fn','private','private',1,1,0,0)",
-            [],
-        ).unwrap();
+                [],
+            )
+            .unwrap();
 
         let edge = |hint: &str| {
-            store.conn().execute(
-                "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
                                    dst_name_hint, receiver_hint, call_arity, edge_kind,
                                    call_line, confidence, source)
                  VALUES (1, NULL, NULL, NULL, ?1, NULL, NULL, 'calls', 1, 0.0, 'ast')",
-                params![hint],
-            ).unwrap();
+                    params![hint],
+                )
+                .unwrap();
         };
         edge("shared");
         edge("secluded");
@@ -360,24 +390,33 @@ mod cascade_tests {
         resolve_edges_in_tx(&tx).unwrap();
         tx.commit().unwrap();
 
-        let row = store.conn().query_row(
-            "SELECT dst_name_hint, confidence FROM edges ORDER BY call_line",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
-        ).unwrap();
+        let row = store
+            .conn()
+            .query_row(
+                "SELECT dst_name_hint, confidence FROM edges ORDER BY call_line",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .unwrap();
         assert_eq!(row.0, "shared");
 
         // One public definition between two files: unique, so level 4 binds it...
         assert_eq!(row.1, 0.75, "public + unique -> L4");
         // ...and the second edge, which only had private candidates, stays unresolved.
-        let (conf, sym): (f64, Option<String>) = store.conn().query_row(
-            "SELECT e.confidence, s.name FROM edges e
+        let (conf, sym): (f64, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT e.confidence, s.name FROM edges e
                LEFT JOIN symbols s ON s.id = e.dst_symbol_id
               WHERE e.dst_name_hint = 'secluded'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
-        assert!(conf == 0.0 && sym.is_none(), "a private-only name must not resolve");
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            conf == 0.0 && sym.is_none(),
+            "a private-only name must not resolve"
+        );
     }
 
     /// Level 2 covers the file *and* the package (PRD: "同文件或同目录"). Languages that give a
@@ -403,14 +442,17 @@ mod cascade_tests {
                       (5,'src/callee.rs','rust',1,1,x'00',0);",
         ).unwrap();
 
-                let sym = |file: i64, name: &str, vis: &str| {
-            store.conn().execute(
-                "INSERT INTO symbols(file_id,
+        let sym = |file: i64, name: &str, vis: &str| {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO symbols(file_id,
                     name, qualified_name, kind, signature, visibility,
                     start_line, end_line, start_byte, end_byte)
                  VALUES (?1, ?2, ?2, 'fn', ?2, ?3, 1, 1, 0, 0)",
-                params![file, name, vis],
-            ).unwrap();
+                    params![file, name, vis],
+                )
+                .unwrap();
         };
         sym(2, "package_local", "unknown");
         sym(3, "other_package", "unknown");
@@ -419,14 +461,17 @@ mod cascade_tests {
         sym(5, "rust_needs_use", "private");
 
         let edge = |file: i64, hint: &str| {
-            store.conn().execute(
-                "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
                                    dst_name_hint, receiver_hint, call_arity, edge_kind,
                                    call_line, confidence, source)
                  VALUES (?1, NULL, NULL, NULL, ?2, NULL, NULL,
                          'calls', 1, 0.0, 'ast')",
-                params![file, hint],
-            ).unwrap();
+                    params![file, hint],
+                )
+                .unwrap();
         };
         edge(1, "package_local");
         edge(1, "other_package");
@@ -436,22 +481,32 @@ mod cascade_tests {
         resolve_edges_in_tx(&tx).unwrap();
         tx.commit().unwrap();
 
-        let (conf, dst_file): (f64, Option<i64>) = store.conn().query_row(
-            "SELECT confidence, dst_file_id FROM edges
+        let (conf, dst_file): (f64, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT confidence, dst_file_id FROM edges
               WHERE dst_name_hint = 'package_local'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(conf, 0.90, "same-package bare call must resolve at 0.90");
-        assert_eq!(dst_file, Some(2), "L2 package match must point dst_file_id at the callee file");
+        assert_eq!(
+            dst_file,
+            Some(2),
+            "L2 package match must point dst_file_id at the callee file"
+        );
 
-                // A private definition in another file cannot be called, so nothing in the cascade
+        // A private definition in another file cannot be called, so nothing in the cascade
         // touches it.
-        let rust_conf: f64 = store.conn().query_row(
-            "SELECT MAX(confidence) FROM edges WHERE dst_name_hint = 'rust_needs_use'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
+        let rust_conf: f64 = store
+            .conn()
+            .query_row(
+                "SELECT MAX(confidence) FROM edges WHERE dst_name_hint = 'rust_needs_use'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(
             rust_conf, 0.0,
             "a Rust same-directory call without an import must not resolve"
@@ -459,11 +514,14 @@ mod cascade_tests {
 
         // A different directory is not the same package, so level 2 does not fire -- the
         // global-unique rule is the only thing left, and that binds at 0.75.
-        let other_conf: f64 = store.conn().query_row(
-            "SELECT MAX(confidence) FROM edges WHERE dst_name_hint = 'other_package'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
+        let other_conf: f64 = store
+            .conn()
+            .query_row(
+                "SELECT MAX(confidence) FROM edges WHERE dst_name_hint = 'other_package'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(other_conf, 0.75, "L4 still answers the global-unique case");
     }
 

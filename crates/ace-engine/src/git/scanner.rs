@@ -291,7 +291,9 @@ pub fn scan_git_history(
             .map(|m| split_subject_and_body(&String::from_utf8_lossy(m)))
             .unwrap_or_default();
 
-        let Ok(new_tree) = commit.tree() else { continue };
+        let Ok(new_tree) = commit.tree() else {
+            continue;
+        };
         let old_tree = commit
             .parent_ids()
             .next()
@@ -300,8 +302,14 @@ pub fn scan_git_history(
 
         let mut files: Vec<String> = Vec::new();
         let mut overflow = false;
-        if let Err(e) = walk_tree(&repo, old_tree.as_ref(), &new_tree, "", &mut files, &mut overflow)
-        {
+        if let Err(e) = walk_tree(
+            &repo,
+            old_tree.as_ref(),
+            &new_tree,
+            "",
+            &mut files,
+            &mut overflow,
+        ) {
             tracing::warn!("tree diff failed for {}: {}", hash, e);
             continue;
         }
@@ -519,18 +527,42 @@ mod tests {
 
     #[test]
     fn test_classify_decision() {
-        assert_eq!(classify_decision("fix(auth): handle expired jwt"), Some("fix"));
-        assert_eq!(classify_decision("Revert \"broken migration\""), Some("revert"));
-        assert_eq!(classify_decision("feat!: drop legacy v1 api"), Some("breaking"));
-        assert_eq!(classify_decision("refactor: split pagerank module"), Some("refactor"));
+        assert_eq!(
+            classify_decision("fix(auth): handle expired jwt"),
+            Some("fix")
+        );
+        assert_eq!(
+            classify_decision("Revert \"broken migration\""),
+            Some("revert")
+        );
+        assert_eq!(
+            classify_decision("feat!: drop legacy v1 api"),
+            Some("breaking")
+        );
+        assert_eq!(
+            classify_decision("refactor: split pagerank module"),
+            Some("refactor")
+        );
         assert_eq!(classify_decision("docs: update readme"), None);
         // The three classes that used to be missing or folded away.
         assert_eq!(classify_decision("perf: cut FTS rescans"), Some("perf"));
-        assert_eq!(classify_decision("security: patch jwt bypass"), Some("security"));
-        assert_eq!(classify_decision("hotfix: stop crash on start"), Some("fix"));
-        assert_eq!(classify_decision("workaround: disable http2 pool"), Some("fix"));
+        assert_eq!(
+            classify_decision("security: patch jwt bypass"),
+            Some("security")
+        );
+        assert_eq!(
+            classify_decision("hotfix: stop crash on start"),
+            Some("fix")
+        );
+        assert_eq!(
+            classify_decision("workaround: disable http2 pool"),
+            Some("fix")
+        );
         // The prefix wins over a later keyword, so a fix that mentions perf stays a fix.
-        assert_eq!(classify_decision("fix: perf regression in scan"), Some("fix"));
+        assert_eq!(
+            classify_decision("fix: perf regression in scan"),
+            Some("fix")
+        );
     }
 
     /// PRD §5.28: 160/300 are character caps. A byte cap cuts a CJK subject mid-character and
@@ -539,7 +571,11 @@ mod tests {
     fn test_subject_and_body_excerpts_are_capped_by_characters() {
         let long: String = "修".repeat(400);
         let (subject, body) = split_subject_and_body(&format!("fix: {}\n\n{}", long, long));
-        assert_eq!(subject.chars().count(), 160, "subject cap is 160 characters");
+        assert_eq!(
+            subject.chars().count(),
+            160,
+            "subject cap is 160 characters"
+        );
         assert!(subject.starts_with("fix: "));
         assert!(
             subject["fix: ".len()..].chars().all(|c| c == '修'),
@@ -572,11 +608,7 @@ mod tests {
         assert!(git(&["add", "-A"]).status.success());
         // Two paragraphs separated by a run of blank lines; the excerpt keeps one break.
         let msg = "fix: deadlock in watcher\n\nThe worker held the state lock\nwhile reconciling.\n\n\n\nAlso tightened the wakeups.\n";
-        assert!(
-            git(&["commit", "-q", "-m", msg])
-                .status
-                .success()
-        );
+        assert!(git(&["commit", "-q", "-m", msg]).status.success());
 
         let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
         scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
@@ -657,7 +689,11 @@ mod tests {
         let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
         let report = scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
 
-        assert!(report.commits_scanned >= 2, "got {}", report.commits_scanned);
+        assert!(
+            report.commits_scanned >= 2,
+            "got {}",
+            report.commits_scanned
+        );
         assert_eq!(report.decisions_recorded, 1, "only `fix:` is a decision");
         assert!(report.cochange_pairs >= 1, "a/b change together twice");
 
@@ -751,15 +787,27 @@ mod tests {
                 .expect("git command failed")
         };
         std::fs::create_dir_all(dir.join("src/legacy/sub")).unwrap();
-        std::fs::write(dir.join("src/legacy/x.rs"), "pub fn x() {}
-").unwrap();
-        std::fs::write(dir.join("src/legacy/sub/y.rs"), "pub fn y() {}
-").unwrap();
+        std::fs::write(
+            dir.join("src/legacy/x.rs"),
+            "pub fn x() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/legacy/sub/y.rs"),
+            "pub fn y() {}
+",
+        )
+        .unwrap();
         assert!(git(&["add", "-A"]).status.success());
-        assert!(git(&["commit", "-q", "-m", "feat: add legacy dir"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "feat: add legacy dir"])
+            .status
+            .success());
 
         assert!(git(&["rm", "-rq", "src/legacy"]).status.success());
-        assert!(git(&["commit", "-q", "-m", "refactor: drop legacy dir"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "refactor: drop legacy dir"])
+            .status
+            .success());
 
         let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
         scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
@@ -780,7 +828,10 @@ mod tests {
             .collect();
         assert_eq!(
             files,
-            vec!["src/legacy/sub/y.rs".to_string(), "src/legacy/x.rs".to_string()]
+            vec![
+                "src/legacy/sub/y.rs".to_string(),
+                "src/legacy/x.rs".to_string()
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

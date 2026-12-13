@@ -39,16 +39,23 @@ pub fn format_peek(
         max_tokens
     );
     let mut lines = Vec::new();
-    let mut used = estimate_tokens(&out)
-        + estimate_tokens(&header_probe)
-        + estimate_tokens(PEEK_FOOTER);
+    let mut used =
+        estimate_tokens(&out) + estimate_tokens(&header_probe) + estimate_tokens(PEEK_FOOTER);
     if let Some(ref dh) = dir_header {
         used += estimate_tokens(dh);
     }
 
     for (idx, (h, cp)) in hits.iter().zip(comp_paths.iter()).enumerate() {
-        let id_tag = h.symbol_id.map(|id| format!("id:{} ", id)).unwrap_or_default();
-        let first_line = h.content.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let id_tag = h
+            .symbol_id
+            .map(|id| format!("id:{} ", id))
+            .unwrap_or_default();
+        let first_line = h
+            .content
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
         let snippet: String = first_line.chars().take(90).collect();
         let entry = format!(
             "[{}] {}{}:{}-{} {} score={:.3} [{}]\n    \"{}\"",
@@ -350,7 +357,10 @@ fn collect_lines(acc: &mut std::collections::BTreeMap<u32, String>, h: &SearchHi
     }
 }
 
-fn finish_block(mut block: MergedBlock, lines: std::collections::BTreeMap<u32, String>) -> MergedBlock {
+fn finish_block(
+    mut block: MergedBlock,
+    lines: std::collections::BTreeMap<u32, String>,
+) -> MergedBlock {
     if let (Some(first), Some(last)) = (lines.keys().next(), lines.keys().next_back()) {
         block.start_line = *first;
         block.end_line = *last;
@@ -396,10 +406,18 @@ mod tests {
     #[test]
     fn test_near_adjacent_chunks_merge_but_distant_ones_do_not() {
         let close = vec![hit(1, 1, 2, "a\nb", 0.5), hit(1, 7, 8, "g\nh", 0.4)];
-        assert_eq!(merge_blocks(&close, MERGE_GAP_LINES).len(), 1, "gap of 4 lines merges");
+        assert_eq!(
+            merge_blocks(&close, MERGE_GAP_LINES).len(),
+            1,
+            "gap of 4 lines merges"
+        );
 
         let far = vec![hit(1, 1, 2, "a\nb", 0.5), hit(1, 9, 10, "i\nj", 0.4)];
-        assert_eq!(merge_blocks(&far, MERGE_GAP_LINES).len(), 2, "gap of 6 lines does not");
+        assert_eq!(
+            merge_blocks(&far, MERGE_GAP_LINES).len(),
+            2,
+            "gap of 6 lines does not"
+        );
     }
 
     #[test]
@@ -431,7 +449,12 @@ mod tests {
         (0..n)
             .map(|i| {
                 let body: String = (0..40)
-                    .map(|l| format!("    let value_{} = compute_something_expensive(arg_{});", l, i))
+                    .map(|l| {
+                        format!(
+                            "    let value_{} = compute_something_expensive(arg_{});",
+                            l, i
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 hit(i as i64 + 1, 1, 40, &body, 0.9 - (i as f64 * 0.01))
@@ -451,7 +474,10 @@ mod tests {
             "peek reply is {} tokens, budget is 600",
             estimate_tokens(&out)
         );
-        assert!(out.contains("hits: 40"), "the reply must say how much it truncated");
+        assert!(
+            out.contains("hits: 40"),
+            "the reply must say how much it truncated"
+        );
     }
 
     #[test]
@@ -512,5 +538,4 @@ mod tests {
             "a trimmed block must still report both members: {text}"
         );
     }
-
 }

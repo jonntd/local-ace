@@ -113,7 +113,12 @@ fn write_semantic_config(path: &Path, enable: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run_setup(workspace_root: &Path, client: &str, enforce_tools: bool, uninstall: bool) -> Result<()> {
+pub fn run_setup(
+    workspace_root: &Path,
+    client: &str,
+    enforce_tools: bool,
+    uninstall: bool,
+) -> Result<()> {
     let target_claude = matches!(client, "all" | "claude");
     let target_cursor = matches!(client, "all" | "cursor");
     let target_codex = matches!(client, "all" | "codex");
@@ -121,7 +126,12 @@ pub fn run_setup(workspace_root: &Path, client: &str, enforce_tools: bool, unins
     let exe_path = std::env::current_exe()?.to_string_lossy().into_owned();
 
     if target_claude {
-        update_mcp_json(&workspace_root.join(".mcp.json"), &exe_path, workspace_root, uninstall)?;
+        update_mcp_json(
+            &workspace_root.join(".mcp.json"),
+            &exe_path,
+            workspace_root,
+            uninstall,
+        )?;
         let claude_md = workspace_root.join("CLAUDE.md");
         let existing = std::fs::read_to_string(&claude_md).unwrap_or_default();
         let stripped = strip_rule_block(&existing);
@@ -152,7 +162,12 @@ pub fn run_setup(workspace_root: &Path, client: &str, enforce_tools: bool, unins
     if target_cursor {
         let cursor_dir = workspace_root.join(".cursor");
         std::fs::create_dir_all(&cursor_dir)?;
-        update_mcp_json(&cursor_dir.join("mcp.json"), &exe_path, workspace_root, uninstall)?;
+        update_mcp_json(
+            &cursor_dir.join("mcp.json"),
+            &exe_path,
+            workspace_root,
+            uninstall,
+        )?;
     }
 
     if target_codex {
@@ -188,20 +203,34 @@ pub fn run_setup(workspace_root: &Path, client: &str, enforce_tools: bool, unins
         if let Some(home) = dirs::home_dir() {
             let cfg_dir = home.join(".codeium").join("windsurf");
             let _ = std::fs::create_dir_all(&cfg_dir);
-            update_mcp_json(&cfg_dir.join("mcp_config.json"), &exe_path, workspace_root, uninstall)?;
+            update_mcp_json(
+                &cfg_dir.join("mcp_config.json"),
+                &exe_path,
+                workspace_root,
+                uninstall,
+            )?;
         }
     }
 
     eprintln!(
         "local-ace setup {} (client={}) for {}",
-        if uninstall { "uninstalled" } else { "completed" },
+        if uninstall {
+            "uninstalled"
+        } else {
+            "completed"
+        },
         client,
         workspace_root.display()
     );
     Ok(())
 }
 
-fn update_mcp_json(path: &Path, exe_path: &str, workspace_root: &Path, uninstall: bool) -> Result<()> {
+fn update_mcp_json(
+    path: &Path,
+    exe_path: &str,
+    workspace_root: &Path,
+    uninstall: bool,
+) -> Result<()> {
     // Uninstall must not create the file it is removing an entry from: `.mcp.json`,
     // `.cursor/mcp.json` and the Windsurf config are all paths this function used to touch
     // unconditionally, leaving an empty `{}` behind in a client the user never installed.
@@ -335,7 +364,10 @@ fn read_settings(path: &Path) -> Result<Value> {
 }
 
 /// The JSON object at the root of `path`, or an error naming the file.
-fn root_object<'a>(val: &'a mut Value, path: &Path) -> Result<&'a mut serde_json::Map<String, Value>> {
+fn root_object<'a>(
+    val: &'a mut Value,
+    path: &Path,
+) -> Result<&'a mut serde_json::Map<String, Value>> {
     val.as_object_mut().ok_or_else(|| {
         anyhow::anyhow!(
             "{} does not hold a JSON object at its root; refusing to overwrite it.",
@@ -532,7 +564,10 @@ mod tests {
         let doc = read_doc(&path);
         assert_eq!(doc["embedding"]["provider"].as_str(), Some("local"));
         assert_eq!(doc["embedding"]["model"].as_str(), Some(SEMANTIC_MODEL));
-        assert_eq!(doc["retrieval"]["max_semantic_weight"].as_float(), Some(0.2));
+        assert_eq!(
+            doc["retrieval"]["max_semantic_weight"].as_float(),
+            Some(0.2)
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -549,8 +584,16 @@ mod tests {
 
         let doc = read_doc(&path);
         assert_eq!(doc["embedding"]["provider"].as_str(), Some("disabled"));
-        assert_eq!(doc["embedding"]["model"].as_str(), Some("x"), "unrelated key must survive");
-        assert_eq!(doc["retrieval"]["default_top_k"].as_integer(), Some(7), "unrelated section must survive");
+        assert_eq!(
+            doc["embedding"]["model"].as_str(),
+            Some("x"),
+            "unrelated key must survive"
+        );
+        assert_eq!(
+            doc["retrieval"]["default_top_k"].as_integer(),
+            Some(7),
+            "unrelated section must survive"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -633,7 +676,10 @@ mod tests {
 
         update_mcp_json(&path, "/bin/local-ace", Path::new("/ws"), true).unwrap();
 
-        assert!(!path.exists(), "uninstall must not create the file it removes from");
+        assert!(
+            !path.exists(),
+            "uninstall must not create the file it removes from"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -663,5 +709,4 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
-
 }

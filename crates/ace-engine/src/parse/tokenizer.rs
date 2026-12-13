@@ -123,7 +123,10 @@ mod tests {
         let r2 = tokenize_code_and_cjk("response2");
         assert!(r2.contains(&"response2".to_string()), "got {r2:?}");
         assert!(r2.contains(&"response".to_string()), "got {r2:?}");
-        assert!(!r2.contains(&"2".to_string()), "single digit must not pollute FTS: {r2:?}");
+        assert!(
+            !r2.contains(&"2".to_string()),
+            "single digit must not pollute FTS: {r2:?}"
+        );
 
         let sha = tokenize_code_and_cjk("sha256sum");
         assert!(sha.contains(&"sha256sum".to_string()), "got {sha:?}");
@@ -134,6 +137,9 @@ mod tests {
         let v2 = tokenize_code_and_cjk("v2Parser");
         assert!(v2.contains(&"v2parser".to_string()), "got {v2:?}");
         assert!(v2.contains(&"parser".to_string()), "got {v2:?}");
-        assert!(!v2.contains(&"v".to_string()) && !v2.contains(&"2".to_string()), "got {v2:?}");
+        assert!(
+            !v2.contains(&"v".to_string()) && !v2.contains(&"2".to_string()),
+            "got {v2:?}"
+        );
     }
 }

@@ -108,10 +108,16 @@ mod tests {
     #[test]
     fn test_hop_constants_keep_the_expansion_controlled() {
         const {
-            assert!(HOP_DECAY > 0.0 && HOP_DECAY < 0.5, "a hop hit must not rival a direct hit");
+            assert!(
+                HOP_DECAY > 0.0 && HOP_DECAY < 0.5,
+                "a hop hit must not rival a direct hit"
+            );
         }
         const {
-            assert!(HOP_MAX_ADDED >= 1 && HOP_MAX_ADDED <= 10, "the cap must stay bounded");
+            assert!(
+                HOP_MAX_ADDED >= 1 && HOP_MAX_ADDED <= 10,
+                "the cap must stay bounded"
+            );
         }
         const { assert!(HOP_PARENT_LIMIT == 3, "PRD risk note pins top-3 seeding") };
     }

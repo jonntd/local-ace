@@ -70,10 +70,7 @@ pub(super) fn load(cfg: &EmbeddingConfig) -> AceResult<LocalEmbedder> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .map(|v| {
-            let h = v
-                .get("hidden_size")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(512) as usize;
+            let h = v.get("hidden_size").and_then(|x| x.as_u64()).unwrap_or(512) as usize;
             let m = v
                 .get("max_position_embeddings")
                 .and_then(|x| x.as_u64())
@@ -137,14 +134,11 @@ pub(super) fn load(cfg: &EmbeddingConfig) -> AceResult<LocalEmbedder> {
         ))
     })?;
 
-    let input_ids = model.node_id("input_ids").map_err(|e| {
-        AceError::Internal(format!("RTen model missing input 'input_ids': {}", e))
-    })?;
+    let input_ids = model
+        .node_id("input_ids")
+        .map_err(|e| AceError::Internal(format!("RTen model missing input 'input_ids': {}", e)))?;
     let attention_mask = model.node_id("attention_mask").map_err(|e| {
-        AceError::Internal(format!(
-            "RTen model missing input 'attention_mask': {}",
-            e
-        ))
+        AceError::Internal(format!("RTen model missing input 'attention_mask': {}", e))
     })?;
     let token_type_ids = model.find_node("token_type_ids");
     let position_ids = model.find_node("position_ids");
@@ -293,11 +287,8 @@ impl RtenBackend {
         }
 
         let lengths: Vec<usize> = encodings.iter().map(|e| e.len()).collect();
-        let microbatches = plan_length_sorted_microbatches(
-            &lengths,
-            self.max_batch_size,
-            self.max_batch_tokens,
-        );
+        let microbatches =
+            plan_length_sorted_microbatches(&lengths, self.max_batch_size, self.max_batch_tokens);
 
         let mut ordered = vec![Vec::new(); encodings.len()];
         for mb in &microbatches {

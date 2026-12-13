@@ -19,7 +19,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "local-ace", version, about = "Local Augment-class Context Engine (Rust v2.2)")]
+#[command(
+    name = "local-ace",
+    version,
+    about = "Local Augment-class Context Engine (Rust v2.2)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -259,10 +263,14 @@ fn main() -> Result<()> {
                                 // that is interrupted then resumes from where it stopped instead
                                 // of paying for every chunk again.
                                 let mut written = 0usize;
-                                rt.block_on(client.embed_chunks_streaming(&unembedded, &mut |part| {
-                                    written += store.insert_embeddings_batch(&cfg.embedding.model, &part)?;
-                                    Ok(())
-                                }))?;
+                                rt.block_on(client.embed_chunks_streaming(
+                                    &unembedded,
+                                    &mut |part| {
+                                        written += store
+                                            .insert_embeddings_batch(&cfg.embedding.model, &part)?;
+                                        Ok(())
+                                    },
+                                ))?;
                                 embedded_new = written;
                             }
                             // Whatever now has a vector leaves the queue; whatever does not
@@ -275,7 +283,11 @@ fn main() -> Result<()> {
                                 &cfg.storage_tier,
                                 &tier_b_path,
                             )
-                            .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path);
+                            .finish_synchronously(
+                                &store,
+                                &cfg.storage_tier,
+                                &tier_b_path,
+                            );
                         }
                     }
                 }
@@ -393,7 +405,8 @@ fn main() -> Result<()> {
                             .enable_all()
                             .build()?;
                         let t_cold = Instant::now();
-                        match rt.block_on(client.embed_single("local-ace doctor cold warmup probe")) {
+                        match rt.block_on(client.embed_single("local-ace doctor cold warmup probe"))
+                        {
                             Ok(v_cold) => {
                                 let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
                                 let t_warm = Instant::now();
@@ -435,7 +448,10 @@ fn main() -> Result<()> {
                     db_path.display()
                 ),
             }
-            println!("Directory writable: {}", if dir_writable { "ok" } else { "FAILED" });
+            println!(
+                "Directory writable: {}",
+                if dir_writable { "ok" } else { "FAILED" }
+            );
             println!(
                 "Grep hook: {}",
                 if hook_installed {
@@ -471,7 +487,13 @@ fn main() -> Result<()> {
             let Some((_, stats)) = inspected else {
                 return Ok(());
             };
-            let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { 100.0 * n as f64 / d as f64 };
+            let pct = |n: usize, d: usize| {
+                if d == 0 {
+                    0.0
+                } else {
+                    100.0 * n as f64 / d as f64
+                }
+            };
             println!(
                 "Edge resolution: {}/{} overall ({:.1}%) | bare calls {}/{} resolvable ({:.1}%) | method calls {}/{} ({:.1}%)",
                 stats.edges_resolved,

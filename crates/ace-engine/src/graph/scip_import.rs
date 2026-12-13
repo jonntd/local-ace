@@ -73,11 +73,7 @@ pub fn import_scip(store: &mut SqliteStore, scip_path: &Path) -> AceResult<ScipI
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("json"))
         .unwrap_or(false)
-        || bytes
-            .iter()
-            .copied()
-            .find(|b| !b.is_ascii_whitespace())
-            == Some(b'{');
+        || bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{');
     if is_json {
         let raw = std::str::from_utf8(&bytes)
             .map_err(|e| AceError::Internal(format!("Invalid UTF-8 in SCIP JSON: {}", e)))?;
@@ -90,14 +86,20 @@ pub fn import_scip(store: &mut SqliteStore, scip_path: &Path) -> AceResult<ScipI
     }
 }
 
-pub fn import_scip_json(store: &mut SqliteStore, scip_json_path: &Path) -> AceResult<ScipImportReport> {
+pub fn import_scip_json(
+    store: &mut SqliteStore,
+    scip_json_path: &Path,
+) -> AceResult<ScipImportReport> {
     let raw = std::fs::read_to_string(scip_json_path)?;
     let dump: ScipEdgeDump = serde_json::from_str(&raw)
         .map_err(|e| AceError::Internal(format!("Invalid SCIP JSON file: {}", e)))?;
     import_scip_edges(store, dump.edges)
 }
 
-fn import_scip_edges(store: &mut SqliteStore, edges: Vec<ScipEdgeItem>) -> AceResult<ScipImportReport> {
+fn import_scip_edges(
+    store: &mut SqliteStore,
+    edges: Vec<ScipEdgeItem>,
+) -> AceResult<ScipImportReport> {
     let tx = store
         .conn_mut()
         .transaction()
@@ -188,7 +190,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> AceResult<u64> {
     let mut shift = 0u32;
     loop {
         if *pos >= buf.len() {
-            return Err(AceError::Internal("Truncated varint in SCIP protobuf".into()));
+            return Err(AceError::Internal(
+                "Truncated varint in SCIP protobuf".into(),
+            ));
         }
         let byte = buf[*pos];
         *pos += 1;
@@ -198,7 +202,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> AceResult<u64> {
         }
         shift += 7;
         if shift >= 64 {
-            return Err(AceError::Internal("Varint overflow in SCIP protobuf".into()));
+            return Err(AceError::Internal(
+                "Varint overflow in SCIP protobuf".into(),
+            ));
         }
     }
 }
@@ -208,11 +214,13 @@ fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> AceResult<&'a [u8]> {
     // `checked_add`, not `*pos + len`: a malformed varint makes `len` as large as
     // `usize::MAX`, the unchecked add wraps to a small number, the bounds check passes, and
     // the slice below panics. A corrupt `.scip` file must produce an error, not a crash.
-    let end = pos
-        .checked_add(len)
-        .ok_or_else(|| AceError::Internal("Length-delimited field overflows in SCIP protobuf".into()))?;
+    let end = pos.checked_add(len).ok_or_else(|| {
+        AceError::Internal("Length-delimited field overflows in SCIP protobuf".into())
+    })?;
     if end > buf.len() {
-        return Err(AceError::Internal("Truncated length-delimited field in SCIP protobuf".into()));
+        return Err(AceError::Internal(
+            "Truncated length-delimited field in SCIP protobuf".into(),
+        ));
     }
     let slice = &buf[*pos..end];
     *pos = end;
@@ -226,7 +234,9 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> AceResult<()> {
         }
         1 => {
             if buf.len().saturating_sub(*pos) < 8 {
-                return Err(AceError::Internal("Truncated 64-bit field in SCIP protobuf".into()));
+                return Err(AceError::Internal(
+                    "Truncated 64-bit field in SCIP protobuf".into(),
+                ));
             }
             *pos += 8;
         }
@@ -235,7 +245,9 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> AceResult<()> {
         }
         5 => {
             if buf.len().saturating_sub(*pos) < 4 {
-                return Err(AceError::Internal("Truncated 32-bit field in SCIP protobuf".into()));
+                return Err(AceError::Internal(
+                    "Truncated 32-bit field in SCIP protobuf".into(),
+                ));
             }
             *pos += 4;
         }
@@ -560,7 +572,10 @@ mod tests {
         assert_eq!(report.imported, 1);
         assert_eq!(report.duplicates, 1);
         assert_eq!(
-            edge_rows(&store).iter().filter(|(_, s, _, _)| s == "scip").count(),
+            edge_rows(&store)
+                .iter()
+                .filter(|(_, s, _, _)| s == "scip")
+                .count(),
             1,
             "the stored row count must match what the report claims"
         );
@@ -621,9 +636,19 @@ mod tests {
 
     /// `MultiLineRange` sub-message: start_line(1), start_character(2), end_line(3),
     /// end_character(4).
-    fn encode_multi_line_range(start_line: u32, start_char: u32, end_line: u32, end_char: u32) -> Vec<u8> {
+    fn encode_multi_line_range(
+        start_line: u32,
+        start_char: u32,
+        end_line: u32,
+        end_char: u32,
+    ) -> Vec<u8> {
         let mut r = Vec::new();
-        for (field, value) in [(1u64, start_line), (2, start_char), (3, end_line), (4, end_char)] {
+        for (field, value) in [
+            (1u64, start_line),
+            (2, start_char),
+            (3, end_line),
+            (4, end_char),
+        ] {
             encode_varint(field << 3, &mut r);
             encode_varint(value as u64, &mut r);
         }
@@ -632,7 +657,12 @@ mod tests {
 
     /// scip-go >= 0.2 occurrence: typed range in field 8 (single-line) or 9 (multi-line),
     /// no deprecated `repeated int32` range.
-    fn encode_typed_occurrence(range_field: u64, range: &[u8], symbol: &str, roles: i32) -> Vec<u8> {
+    fn encode_typed_occurrence(
+        range_field: u64,
+        range: &[u8],
+        symbol: &str,
+        roles: i32,
+    ) -> Vec<u8> {
         let mut occ = Vec::new();
         encode_bytes_field(range_field, range, &mut occ);
         encode_bytes_field(2, symbol.as_bytes(), &mut occ);
@@ -676,7 +706,11 @@ mod tests {
         assert_eq!(report.skipped, 0);
 
         let after = edge_rows(&store);
-        assert!(!after.iter().any(|(_, src, _, _)| src == "ast"), "got {:?}", after);
+        assert!(
+            !after.iter().any(|(_, src, _, _)| src == "ast"),
+            "got {:?}",
+            after
+        );
         let scip = after.iter().find(|(_, src, _, _)| src == "scip").unwrap();
         assert_eq!(scip.0, 1.0);
         assert!(scip.2.is_some());
@@ -692,7 +726,12 @@ mod tests {
         let sym = "rust-analyzer cargo probe 0.1.0 b/beta().";
         let doc_b = encode_document(
             "src/b.rs",
-            &[encode_typed_occurrence(8, &encode_single_line_range(0, 0, 4), sym, 0x1)],
+            &[encode_typed_occurrence(
+                8,
+                &encode_single_line_range(0, 0, 4),
+                sym,
+                0x1,
+            )],
         );
         // Deprecated range claims line 99, typed range claims line 6 -> edge at 7.
         let mut occ = encode_occurrence(99, sym, 0x0);
@@ -718,7 +757,12 @@ mod tests {
         let sym = "rust-analyzer cargo probe 0.1.0 b/beta().";
         let doc_b = encode_document(
             "src/b.rs",
-            &[encode_typed_occurrence(9, &encode_multi_line_range(0, 0, 3, 1), sym, 0x1)],
+            &[encode_typed_occurrence(
+                9,
+                &encode_multi_line_range(0, 0, 3, 1),
+                sym,
+                0x1,
+            )],
         );
         let doc_a = encode_document(
             "src/a.rs",
@@ -790,8 +834,13 @@ mod tests {
 
         // Unsupported wire types (3, 4, 6, 7).
         for wire in [3u8, 4, 6, 7] {
-            let err = decode_scip_protobuf_edges(&[(1 << 3) | wire]).unwrap_err().to_string();
-            assert!(err.contains("Unsupported protobuf wire type"), "wire {wire}: {err}");
+            let err = decode_scip_protobuf_edges(&[(1 << 3) | wire])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Unsupported protobuf wire type"),
+                "wire {wire}: {err}"
+            );
         }
 
         // Truncated 64-bit (wire 1) and 32-bit (wire 5) fixed fields.
@@ -811,5 +860,4 @@ mod tests {
         encode_bytes_field(2, &doc, &mut index_pb);
         assert!(decode_scip_protobuf_edges(&index_pb).unwrap().is_empty());
     }
-
 }

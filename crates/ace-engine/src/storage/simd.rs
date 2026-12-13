@@ -32,9 +32,10 @@ impl MemoryVectorStore {
     }
 
     pub fn iter_raw_f16(&self) -> impl Iterator<Item = (i64, &[u16])> {
-        self.chunk_ids.iter().enumerate().map(|(slot, &cid)| {
-            (cid, &self.data_f16[slot * self.dim..(slot + 1) * self.dim])
-        })
+        self.chunk_ids
+            .iter()
+            .enumerate()
+            .map(|(slot, &cid)| (cid, &self.data_f16[slot * self.dim..(slot + 1) * self.dim]))
     }
 
     pub fn upsert_f16_bits(&mut self, chunk_id: i64, bits: &[u16]) -> bool {
@@ -304,7 +305,9 @@ pub fn encode_f32_to_f16_bytes(vec: &[f32]) -> Vec<u8> {
 
 pub fn decode_f16_bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect()
 }

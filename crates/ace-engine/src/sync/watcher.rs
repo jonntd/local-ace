@@ -192,9 +192,7 @@ fn spawn_background_watcher_with_backoff(
         // never noticed because it only ever looked at the channel. Resolving the prefix once,
         // here, costs one syscall per session; resolving `ev.path` instead would cost one per
         // event.
-        let cb_root_resolved = cb_root
-            .canonicalize()
-            .unwrap_or_else(|_| cb_root.clone());
+        let cb_root_resolved = cb_root.canonicalize().unwrap_or_else(|_| cb_root.clone());
         // Filtering happens on the debouncer's thread, not the worker's: the paths arrive
         // anyway, and doing it here keeps the worker's critical section down to a move.
         let Ok(mut debouncer) = new_debouncer(debounce, move |res: DebounceEventResult| {
@@ -248,10 +246,7 @@ fn spawn_background_watcher_with_backoff(
                 while st.pending.is_empty() && !st.stopping {
                     match retry_at {
                         None => {
-                            st = worker
-                                .ready
-                                .wait(st)
-                                .unwrap_or_else(|e| e.into_inner());
+                            st = worker.ready.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         Some(deadline) => {
                             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -519,7 +514,10 @@ mod tests {
         while attempts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(attempts.load(Ordering::SeqCst) >= 1, "first attempt must have run");
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 1,
+            "first attempt must have run"
+        );
 
         let t = Instant::now();
         handle.stop();

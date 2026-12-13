@@ -78,23 +78,40 @@ impl SqliteStore {
              LIMIT ?2"
         };
 
-        let mut stmt = self.conn.prepare(sql).map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
         let mut ranked: Vec<(i64, f64)> = Vec::new();
         if let Some(prefix) = path_prefix {
             let (exact, dir_like) = path_prefix_filters(prefix);
             let rows = stmt
-                .query_map(params![fts_query, exact, limit as i64, MAX_CHUNKS_PER_FILE, POOL_SCAN_LIMIT, dir_like], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-                })
+                .query_map(
+                    params![
+                        fts_query,
+                        exact,
+                        limit as i64,
+                        MAX_CHUNKS_PER_FILE,
+                        POOL_SCAN_LIMIT,
+                        dir_like
+                    ],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+                )
                 .map_err(|e| AceError::Storage(e.to_string()))?;
             for r in rows {
                 ranked.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
             }
         } else {
             let rows = stmt
-                .query_map(params![fts_query, limit as i64, MAX_CHUNKS_PER_FILE, POOL_SCAN_LIMIT], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-                })
+                .query_map(
+                    params![
+                        fts_query,
+                        limit as i64,
+                        MAX_CHUNKS_PER_FILE,
+                        POOL_SCAN_LIMIT
+                    ],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+                )
                 .map_err(|e| AceError::Storage(e.to_string()))?;
             for r in rows {
                 ranked.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
@@ -235,7 +252,10 @@ impl SqliteStore {
                     start_line, end_line, non_ws_chars, content, pretokenized
              FROM chunks"
         };
-        let mut stmt = self.conn.prepare(sql).map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
         let map_row = |row: &rusqlite::Row| -> rusqlite::Result<ChunkRecord> {
             Ok(ChunkRecord {
                 id: row.get(0)?,
@@ -287,9 +307,7 @@ impl SqliteStore {
         let (exact, dir_like) = path_prefix_filters(path_prefix);
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id FROM chunks WHERE rel_path = ?1 OR rel_path LIKE ?2 ESCAPE '\\'",
-            )
+            .prepare("SELECT id FROM chunks WHERE rel_path = ?1 OR rel_path LIKE ?2 ESCAPE '\\'")
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![exact, dir_like], |r| r.get::<_, i64>(0))

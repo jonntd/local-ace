@@ -200,7 +200,8 @@ fn pack_batches(
     let mut current_chars = 0usize;
     for item in items {
         let len = item.1.chars().count();
-        if !current.is_empty() && (current.len() >= batch_size || current_chars + len > batch_chars) {
+        if !current.is_empty() && (current.len() >= batch_size || current_chars + len > batch_chars)
+        {
             batches.push(std::mem::take(&mut current));
             current_chars = 0;
         }
@@ -335,8 +336,8 @@ impl EmbeddingClient {
         if chars.len() <= max_chars {
             return vec![text.to_string()];
         }
-        let step = ((max_chars as f32) * (1.0 - self.cfg.sliding_window_overlap_ratio))
-            .max(128.0) as usize;
+        let step = ((max_chars as f32) * (1.0 - self.cfg.sliding_window_overlap_ratio)).max(128.0)
+            as usize;
         let mut windows = Vec::new();
         let mut start = 0usize;
         while start < chars.len() {
@@ -428,9 +429,7 @@ impl EmbeddingClient {
             match self.request_embeddings_once(&inputs).await {
                 Ok(v) => return Ok(v),
                 Err(f) if f.retryable && attempt + 1 < MAX_ATTEMPTS => {
-                    let delay = f
-                        .retry_after
-                        .unwrap_or_else(|| backoff_delay(attempt));
+                    let delay = f.retry_after.unwrap_or_else(|| backoff_delay(attempt));
                     tracing::warn!(
                         "embedding request failed (attempt {}/{}): {}; retrying in {:?}",
                         attempt + 1,
@@ -452,7 +451,10 @@ impl EmbeddingClient {
         }
     }
 
-    async fn request_embeddings_once(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+    async fn request_embeddings_once(
+        &self,
+        inputs: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
         let url = format!("{}/embeddings", self.cfg.base_url.trim_end_matches('/'));
         let dims = if self.cfg.dimensions > 0 {
             Some(self.cfg.dimensions)
@@ -508,7 +510,8 @@ impl EmbeddingClient {
         if !self.is_enabled() {
             return Err(AceError::Internal("Embedding provider is disabled".into()));
         }
-        let effective_prefix = resolve_effective_query_prefix(&self.cfg.query_prefix, &self.cfg.model);
+        let effective_prefix =
+            resolve_effective_query_prefix(&self.cfg.query_prefix, &self.cfg.model);
         let with_prefix = if effective_prefix.is_empty() {
             text.to_string()
         } else {
@@ -621,7 +624,10 @@ impl EmbeddingClient {
                 }
                 Some(Ok(Err(e))) => return Err(e),
                 Some(Err(join_err)) => {
-                    return Err(AceError::Internal(format!("Embedding task failed: {}", join_err)))
+                    return Err(AceError::Internal(format!(
+                        "Embedding task failed: {}",
+                        join_err
+                    )))
                 }
                 None => break,
             }
@@ -751,7 +757,10 @@ mod tests {
         assert!(is_retryable_status(429), "rate limiting is transient");
         assert!(is_retryable_status(500));
         assert!(is_retryable_status(503));
-        assert!(!is_retryable_status(400), "bad request never succeeds on retry");
+        assert!(
+            !is_retryable_status(400),
+            "bad request never succeeds on retry"
+        );
         assert!(!is_retryable_status(401), "bad key never succeeds on retry");
         assert!(!is_retryable_status(404));
         assert!(!is_retryable_status(200));
@@ -781,7 +790,11 @@ mod tests {
         let line = format!("{}\n", "a".repeat(39));
         let text = line.repeat(30);
         let windows = client.split_sliding_windows(&text);
-        assert!(windows.len() >= 3, "expected multiple windows, got {}", windows.len());
+        assert!(
+            windows.len() >= 3,
+            "expected multiple windows, got {}",
+            windows.len()
+        );
         for (i, w) in windows.iter().enumerate() {
             assert!(w.chars().count() <= 512, "window {} exceeded limit", i);
             assert!(w.ends_with('\n'), "window {} should end on newline", i);
@@ -831,18 +844,33 @@ mod tests {
     #[test]
     fn test_order_embed_items_sorts_by_index_and_rejects_mismatch() {
         let items = vec![
-            EmbedItem { index: Some(1), embedding: vec![2.0] },
-            EmbedItem { index: Some(0), embedding: vec![1.0] },
+            EmbedItem {
+                index: Some(1),
+                embedding: vec![2.0],
+            },
+            EmbedItem {
+                index: Some(0),
+                embedding: vec![1.0],
+            },
         ];
         let ordered = order_embed_items(items, 2).unwrap();
         assert_eq!(ordered, vec![vec![1.0], vec![2.0]]);
 
-        let short = vec![EmbedItem { index: Some(0), embedding: vec![1.0] }];
+        let short = vec![EmbedItem {
+            index: Some(0),
+            embedding: vec![1.0],
+        }];
         assert!(order_embed_items(short, 2).is_err());
 
         let dup = vec![
-            EmbedItem { index: Some(0), embedding: vec![1.0] },
-            EmbedItem { index: Some(0), embedding: vec![2.0] },
+            EmbedItem {
+                index: Some(0),
+                embedding: vec![1.0],
+            },
+            EmbedItem {
+                index: Some(0),
+                embedding: vec![2.0],
+            },
         ];
         assert!(order_embed_items(dup, 2).is_err());
     }
@@ -858,7 +886,10 @@ mod tests {
 
         assert_eq!(cache.entries.len(), 2);
         assert!(cache.get("a").is_some(), "recently used entry must survive");
-        assert!(cache.get("b").is_none(), "least recently used entry is evicted");
+        assert!(
+            cache.get("b").is_none(),
+            "least recently used entry is evicted"
+        );
         assert!(cache.get("c").is_some());
     }
 
@@ -881,8 +912,14 @@ mod tests {
 
     #[test]
     fn test_query_cache_key_is_stable_and_distinct() {
-        assert_eq!(query_cache_key("resolve edges"), query_cache_key("resolve edges"));
-        assert_ne!(query_cache_key("resolve edges"), query_cache_key("resolve  edges"));
+        assert_eq!(
+            query_cache_key("resolve edges"),
+            query_cache_key("resolve edges")
+        );
+        assert_ne!(
+            query_cache_key("resolve edges"),
+            query_cache_key("resolve  edges")
+        );
         // Arbitrarily long queries must still produce a bounded key.
         let long = "x".repeat(100_000);
         assert_eq!(query_cache_key(&long).len(), 32);
@@ -929,8 +966,10 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert!(!url_is_loopback(remote), "{remote} must be treated as remote");
+            assert!(
+                !url_is_loopback(remote),
+                "{remote} must be treated as remote"
+            );
         }
     }
-
 }

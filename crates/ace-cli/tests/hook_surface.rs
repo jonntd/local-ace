@@ -51,9 +51,8 @@ fn test_broad_grep_exits_two_and_explains_itself_on_stderr() {
 
 #[test]
 fn test_scoped_grep_exits_zero_with_no_output() {
-    let (code, stderr) = run_hook(
-        r#"{"tool_input":{"path":"crates/ace-engine","pattern":"hybrid_search"}}"#,
-    );
+    let (code, stderr) =
+        run_hook(r#"{"tool_input":{"path":"crates/ace-engine","pattern":"hybrid_search"}}"#);
     assert_eq!(code, 0);
     assert!(
         stderr.trim().is_empty(),

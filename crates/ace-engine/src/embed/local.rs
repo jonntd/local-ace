@@ -210,7 +210,6 @@ pub fn pool_and_normalize(
     out
 }
 
-
 /// Helpers shared by the local ONNX-model backends: `local-onnx` (ONNX Runtime, C++ dylib)
 /// and `local-rten` (pure-Rust RTen). Both consume the same ONNX model files, tokenizer
 /// and batching pipeline, so model assets stay interchangeable between the two backends.

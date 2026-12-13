@@ -91,7 +91,9 @@ pub(super) fn read_symbol_slice(
         _ => return Ok(None),
     };
     if !canon.starts_with(&root_canon) {
-        return Err(ace_core::error::AceError::PathTraversal(sym.rel_path.clone()));
+        return Err(ace_core::error::AceError::PathTraversal(
+            sym.rel_path.clone(),
+        ));
     }
     // Seek straight to the slice instead of reading the whole file: a 400-byte symbol body
     // in a 50 MB vendored file must stay a 400-byte read. The file length alone rejects
@@ -145,7 +147,12 @@ pub(crate) const INDEX_BUILDING_KEY: &str = "index_building";
 const INDEX_BUILDING_TTL_SECS: i64 = 900;
 
 pub(super) fn index_building_age_secs(store: &SqliteStore) -> Option<i64> {
-    let started: i64 = store.get_meta(INDEX_BUILDING_KEY).ok().flatten()?.parse().ok()?;
+    let started: i64 = store
+        .get_meta(INDEX_BUILDING_KEY)
+        .ok()
+        .flatten()?
+        .parse()
+        .ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -170,17 +177,18 @@ pub(super) struct OutlineNode {
 /// their type instead of in a flat list. A node whose parent is outside `nodes` (filtered out
 /// by a path prefix) is treated as a root rather than dropped.
 pub(super) fn render_outline(nodes: &[OutlineNode], max_depth: usize) -> Vec<String> {
-    let index_by_id: HashMap<i64, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.id, i))
-        .collect();
+    let index_by_id: HashMap<i64, usize> =
+        nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut roots: Vec<usize> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         // A parent that is not in the result set (filtered out by a path prefix) makes this
         // node a root rather than an orphan to drop.
-        match n.parent.and_then(|p| index_by_id.get(&p).copied()).filter(|p| *p != i) {
+        match n
+            .parent
+            .and_then(|p| index_by_id.get(&p).copied())
+            .filter(|p| *p != i)
+        {
             Some(parent) => children.entry(parent).or_default().push(i),
             None => roots.push(i),
         }
@@ -304,7 +312,8 @@ pub(super) fn collect_callers(
     // (`a(); b();`) share a `call_line`, and the old key silently dropped the second one.
     let mut seen: HashSet<(String, u32, Option<String>, String, String, String)> = HashSet::new();
     let mut truncated = false;
-    let mut frontier: Vec<(String, Option<String>)> = vec![(symbol.to_string(), file_hint.map(str::to_string))];
+    let mut frontier: Vec<(String, Option<String>)> =
+        vec![(symbol.to_string(), file_hint.map(str::to_string))];
 
     for level in 1..=depth {
         let mut next: Vec<(String, Option<String>)> = Vec::new();

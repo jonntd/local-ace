@@ -582,7 +582,11 @@ fn parse_import_statement(lang: &str, raw: &str, line: u32, out: &mut Vec<Extrac
                 // `using namespace mylib;` also pulls a whole namespace in, so it is a star
                 // import too; resolution decides whether the name maps to a repo file.
                 let ns = rest.trim();
-                if !ns.is_empty() && ns.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+                if !ns.is_empty()
+                    && ns
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                {
                     out.push(ExtractedImport {
                         raw_specifier: ns.to_string(),
                         imported_name: "*".to_string(),
@@ -633,7 +637,10 @@ fn walk_node(
         (lang, kind),
         ("rust", "use_declaration")
             | ("python", "import_statement" | "import_from_statement")
-            | ("javascript" | "typescript" | "tsx", "import_statement" | "export_statement")
+            | (
+                "javascript" | "typescript" | "tsx",
+                "import_statement" | "export_statement"
+            )
             | ("go", "import_spec")
             | ("java", "import_declaration")
             | ("cpp" | "c", "preproc_include" | "using_declaration")
@@ -668,7 +675,13 @@ fn walk_node(
         ("go", "method_declaration") => Some("method"),
         ("go", "type_spec") => Some("struct"),
         ("go", "const_spec") => Some("const"),
-        ("java", "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration") => Some("class"),
+        (
+            "java",
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration",
+        ) => Some("class"),
         ("java", "method_declaration" | "constructor_declaration") => Some("method"),
         ("cpp" | "c", "function_definition") => Some("function"),
         ("cpp" | "c", "class_specifier" | "struct_specifier") => Some("class"),
@@ -696,7 +709,9 @@ fn walk_node(
                 };
                 let sig = make_signature(node, bytes);
                 let is_js_exported = matches!(lang, "typescript" | "tsx" | "javascript")
-                    && node.parent().is_some_and(|p| p.kind() == "export_statement");
+                    && node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "export_statement");
                 // PRD 5.4 levels the graph on `public`, so visibility cannot be a blanket
                 // "not known". Rust and TS/JS spell it out (`pub`, `export`), and a symbol
                 // without either is *explicitly* private in those languages; languages with no
@@ -749,7 +764,10 @@ fn walk_node(
             node.child_by_field_name("value"),
         ) {
             if name_node.kind() == "identifier"
-                && matches!(val_node.kind(), "arrow_function" | "function_expression" | "function")
+                && matches!(
+                    val_node.kind(),
+                    "arrow_function" | "function_expression" | "function"
+                )
             {
                 let name = node_text(name_node, bytes).trim().to_string();
                 if !name.is_empty() && name.len() <= 128 {
@@ -803,8 +821,7 @@ fn walk_node(
         // PRD §5.6: capture module-level UPPER_CASE Python constants without
         // polluting the symbol table with local variables or lowercase bindings.
         let is_top_level = node.parent().is_some_and(|p| {
-            p.kind() == "expression_statement"
-                && p.parent().is_some_and(|gp| gp.kind() == "module")
+            p.kind() == "expression_statement" && p.parent().is_some_and(|gp| gp.kind() == "module")
         });
         if let Some(left) = is_top_level
             .then(|| node.child_by_field_name("left"))
@@ -895,7 +912,11 @@ fn walk_node(
             let raw_callee = node_text(fn_node, bytes).trim();
             let (receiver_hint, callee) = if let Some((recv, m)) = raw_callee.rsplit_once("::") {
                 let r_clean = recv.rsplit("::").next().unwrap_or(recv).trim();
-                let r_opt = if !r_clean.is_empty() && r_clean != "self" && r_clean != "crate" && r_clean != "super" {
+                let r_opt = if !r_clean.is_empty()
+                    && r_clean != "self"
+                    && r_clean != "crate"
+                    && r_clean != "super"
+                {
                     Some(r_clean.to_string())
                 } else {
                     None
@@ -915,7 +936,9 @@ fn walk_node(
 
             if !callee.is_empty()
                 && callee.len() <= 64
-                && callee.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && callee
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 out.calls.push(ExtractedCall {
                     caller_symbol_idx: next_sym_idx,
@@ -1024,7 +1047,10 @@ fn walk_node(
         "jsx_opening_element" | "jsx_self_closing_element" => {
             if let Some(name) = node.child_by_field_name("name") {
                 let raw = node_text(name, bytes);
-                if raw.trim_start().starts_with(|c: char| c.is_ascii_uppercase()) {
+                if raw
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_uppercase())
+                {
                     push_type_edge(out, "references", name, bytes, next_sym_idx);
                 }
             }
@@ -1100,7 +1126,9 @@ fn decorator_receiver(raw: &str) -> Option<String> {
     let head = raw.trim().trim_start_matches('@');
     let head = head.split('(').next().unwrap_or(head);
     let (recv, _) = head.rsplit_once('.')?;
-    let recv = recv.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+    let recv = recv
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()?;
     if recv.is_empty() || recv.len() > 64 {
         return None;
     }
@@ -1138,25 +1166,55 @@ mod tests {
         // Java spells the same relations with different nodes.
         let java = "class B {} interface C {} class A extends B implements C {}";
         let res = extract_symbols_and_calls("java", java);
-        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "extends").count(), 1);
-        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "implements").count(), 1);
+        assert_eq!(
+            res.calls
+                .iter()
+                .filter(|c| c.edge_kind == "extends")
+                .count(),
+            1
+        );
+        assert_eq!(
+            res.calls
+                .iter()
+                .filter(|c| c.edge_kind == "implements")
+                .count(),
+            1
+        );
 
         // Python: the base list is an ordinary argument list on the class node.
         let py = "class Cat(Animal):\n    pass\n";
         let res = extract_symbols_and_calls("python", py);
-        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "extends").count(), 1);
+        assert_eq!(
+            res.calls
+                .iter()
+                .filter(|c| c.edge_kind == "extends")
+                .count(),
+            1
+        );
         assert_eq!(res.calls[0].callee_name, "Animal");
 
         // C++: `class D : public B {}`.
         let cpp = "class B {}; class D : public B {};";
         let res = extract_symbols_and_calls("cpp", cpp);
-        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "extends").count(), 1);
+        assert_eq!(
+            res.calls
+                .iter()
+                .filter(|c| c.edge_kind == "extends")
+                .count(),
+            1
+        );
         assert_eq!(res.calls[0].callee_name, "B");
 
         // Go: a composite literal constructs its element type.
         let go = "package p\nfunc f() { x := Foo{}; _ = x }\n";
         let res = extract_symbols_and_calls("go", go);
-        assert_eq!(res.calls.iter().filter(|c| c.edge_kind == "instantiates").count(), 1);
+        assert_eq!(
+            res.calls
+                .iter()
+                .filter(|c| c.edge_kind == "instantiates")
+                .count(),
+            1
+        );
         assert_eq!(res.calls[0].callee_name, "Foo");
     }
 
@@ -1169,10 +1227,16 @@ mod tests {
         assert_eq!(normalize_type_ref("crate::a::B").as_deref(), Some("B"));
         assert_eq!(normalize_type_ref("[]Bar").as_deref(), Some("Bar"));
         assert_eq!(normalize_type_ref("*Baz").as_deref(), Some("Baz"));
-        assert_eq!(normalize_type_ref("app.route(\"/x\")").as_deref(), Some("route"));
+        assert_eq!(
+            normalize_type_ref("app.route(\"/x\")").as_deref(),
+            Some("route")
+        );
         assert_eq!(normalize_type_ref("<T>"), None);
 
-        assert_eq!(decorator_receiver("@app.route(\"/x\")").as_deref(), Some("app"));
+        assert_eq!(
+            decorator_receiver("@app.route(\"/x\")").as_deref(),
+            Some("app")
+        );
         assert_eq!(decorator_receiver("@dataclass"), None);
     }
 
@@ -1232,12 +1296,33 @@ mod tests {
 
     #[test]
     fn test_type_normalisation_strips_the_parts_that_are_not_a_name() {
-        assert_eq!(normalize_type_name("&mut SqliteStore").as_deref(), Some("SqliteStore"));
-        assert_eq!(normalize_type_name("crate::db::Store").as_deref(), Some("Store"));
-        assert_eq!(normalize_type_name("&[SearchHit]").as_deref(), None, "slices have no type name");
-        assert_eq!(normalize_type_name("dyn Fn(u32)").as_deref(), None, "not a defined type");
-        assert_eq!(normalize_type_name("Option<&Chunk>").as_deref(), Some("Option"));
-        assert_eq!(normalize_type_name("usize").as_deref(), None, "primitives are not symbols");
+        assert_eq!(
+            normalize_type_name("&mut SqliteStore").as_deref(),
+            Some("SqliteStore")
+        );
+        assert_eq!(
+            normalize_type_name("crate::db::Store").as_deref(),
+            Some("Store")
+        );
+        assert_eq!(
+            normalize_type_name("&[SearchHit]").as_deref(),
+            None,
+            "slices have no type name"
+        );
+        assert_eq!(
+            normalize_type_name("dyn Fn(u32)").as_deref(),
+            None,
+            "not a defined type"
+        );
+        assert_eq!(
+            normalize_type_name("Option<&Chunk>").as_deref(),
+            Some("Option")
+        );
+        assert_eq!(
+            normalize_type_name("usize").as_deref(),
+            None,
+            "primitives are not symbols"
+        );
     }
 
     #[test]
@@ -1249,7 +1334,14 @@ mod tests {
         let got: Vec<(&str, &str, &str, bool)> = res
             .imports
             .iter()
-            .map(|i| (i.raw_specifier.as_str(), i.imported_name.as_str(), i.local_alias.as_str(), i.is_reexport))
+            .map(|i| {
+                (
+                    i.raw_specifier.as_str(),
+                    i.imported_name.as_str(),
+                    i.local_alias.as_str(),
+                    i.is_reexport,
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -1264,7 +1356,10 @@ mod tests {
 
     #[test]
     fn test_param_arity_ignores_commas_and_parens_inside_strings() {
-        assert_eq!(infer_param_arity(r#"def fmt(sep=",", end=")", count=1)"#), Some(3));
+        assert_eq!(
+            infer_param_arity(r#"def fmt(sep=",", end=")", count=1)"#),
+            Some(3)
+        );
         assert_eq!(infer_param_arity(r#"def fmt(a='x,y', b="(z)")"#), Some(2));
     }
 
@@ -1437,37 +1532,73 @@ mod tests {
             "rust",
             "pub type ChunkId = i64;\npub const MAX_HITS: usize = 40;\n",
         );
-        assert!(rs.symbols.iter().any(|s| s.name == "ChunkId" && s.kind == "type" && s.visibility == "public"));
-        assert!(rs.symbols.iter().any(|s| s.name == "MAX_HITS" && s.kind == "const" && s.visibility == "public"));
+        assert!(rs
+            .symbols
+            .iter()
+            .any(|s| s.name == "ChunkId" && s.kind == "type" && s.visibility == "public"));
+        assert!(rs
+            .symbols
+            .iter()
+            .any(|s| s.name == "MAX_HITS" && s.kind == "const" && s.visibility == "public"));
 
         let ts = extract_symbols_and_calls(
             "typescript",
             "export type Mode = 'hybrid' | 'lexical';\nexport enum Tier { A, B }\nexport const fetchUser = (id: string, strict: boolean) => { return id; };\nconst helper = () => 1;\n",
         );
-        assert!(ts.symbols.iter().any(|s| s.name == "Mode" && s.kind == "type" && s.visibility == "public"));
-        assert!(ts.symbols.iter().any(|s| s.name == "Tier" && s.kind == "enum" && s.visibility == "public"));
-        assert!(ts.symbols.iter().any(|s| s.name == "fetchUser" && s.kind == "function" && s.visibility == "public" && s.arity == Some(2)));
-        assert!(ts.symbols.iter().any(|s| s.name == "helper" && s.kind == "function" && s.visibility == "private" && s.arity == Some(0)));
+        assert!(ts
+            .symbols
+            .iter()
+            .any(|s| s.name == "Mode" && s.kind == "type" && s.visibility == "public"));
+        assert!(ts
+            .symbols
+            .iter()
+            .any(|s| s.name == "Tier" && s.kind == "enum" && s.visibility == "public"));
+        assert!(ts.symbols.iter().any(|s| s.name == "fetchUser"
+            && s.kind == "function"
+            && s.visibility == "public"
+            && s.arity == Some(2)));
+        assert!(ts.symbols.iter().any(|s| s.name == "helper"
+            && s.kind == "function"
+            && s.visibility == "private"
+            && s.arity == Some(0)));
 
         let go = extract_symbols_and_calls("go", "package p\nconst MaxRetries = 3\n");
-        assert!(go.symbols.iter().any(|s| s.name == "MaxRetries" && s.kind == "const"));
+        assert!(go
+            .symbols
+            .iter()
+            .any(|s| s.name == "MaxRetries" && s.kind == "const"));
 
         let java = extract_symbols_and_calls("java", "public record Point(int x, int y) {}");
-        assert!(java.symbols.iter().any(|s| s.name == "Point" && s.kind == "class" && s.visibility == "public"));
+        assert!(java
+            .symbols
+            .iter()
+            .any(|s| s.name == "Point" && s.kind == "class" && s.visibility == "public"));
 
         let cpp = extract_symbols_and_calls(
             "cpp",
             "namespace ace { enum Color { Red }; typedef int MyInt; }\n",
         );
-        assert!(cpp.symbols.iter().any(|s| s.name == "ace" && s.kind == "module"));
-        assert!(cpp.symbols.iter().any(|s| s.name == "Color" && s.kind == "enum"));
-        assert!(cpp.symbols.iter().any(|s| s.name == "MyInt" && s.kind == "type"));
+        assert!(cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "ace" && s.kind == "module"));
+        assert!(cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "Color" && s.kind == "enum"));
+        assert!(cpp
+            .symbols
+            .iter()
+            .any(|s| s.name == "MyInt" && s.kind == "type"));
 
         let py = extract_symbols_and_calls(
             "python",
             "MAX_RETRIES = 3\nlower_var = 1\ndef run():\n    LOCAL_CONST = 9\n",
         );
-        assert!(py.symbols.iter().any(|s| s.name == "MAX_RETRIES" && s.kind == "const"));
+        assert!(py
+            .symbols
+            .iter()
+            .any(|s| s.name == "MAX_RETRIES" && s.kind == "const"));
         assert!(!py.symbols.iter().any(|s| s.name == "lower_var"));
         assert!(!py.symbols.iter().any(|s| s.name == "LOCAL_CONST"));
     }

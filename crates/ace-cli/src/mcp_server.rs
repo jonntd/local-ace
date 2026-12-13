@@ -61,7 +61,14 @@ pub(crate) fn parse_file_uri(uri: &str) -> Option<PathBuf> {
 
 fn discover_cwd_root() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
-    let markers = [".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "pom.xml"];
+    let markers = [
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "go.mod",
+        "pyproject.toml",
+        "pom.xml",
+    ];
     let mut cur: Option<&Path> = Some(cwd.as_path());
     while let Some(dir) = cur {
         if markers.iter().any(|m| dir.join(m).exists()) {
@@ -174,7 +181,10 @@ fn set_server_log_dir(dir: Option<PathBuf>) {
 /// rotation failure must not stop the panic line itself from being written.
 fn rotate_log_if_huge(path: &Path) {
     const MAX_LOG_BYTES: u64 = 1 << 20;
-    if std::fs::metadata(path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+    if std::fs::metadata(path)
+        .map(|m| m.len() > MAX_LOG_BYTES)
+        .unwrap_or(false)
+    {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
 }
@@ -182,7 +192,11 @@ fn rotate_log_if_huge(path: &Path) {
 fn append_server_log_line(line: &str) {
     // `unwrap_or_else(into_inner)`: a poisoned lock only means another thread panicked while
     // holding it; that thread's log line matters as much as ours.
-    let Some(dir) = SERVER_LOG_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+    let Some(dir) = SERVER_LOG_DIR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    else {
         return;
     };
     let path = dir.join("server.log");
@@ -294,7 +308,10 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                 continue;
             }
             Err(FrameReadError::TooLong { limit }) => {
-                eprintln!("[WARN_STDIN_FRAME] rejecting JSON-RPC line exceeding {} bytes", limit);
+                eprintln!(
+                    "[WARN_STDIN_FRAME] rejecting JSON-RPC line exceeding {} bytes",
+                    limit
+                );
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
@@ -333,7 +350,9 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
 
         // Handle JSON-RPC responses sent by the host (e.g. reply to our `roots/list` request).
         if method.is_none() {
-            if let (Some(resp_id), Some(expected_id)) = (id.as_ref().and_then(|v| v.as_i64()), pending_roots_req_id) {
+            if let (Some(resp_id), Some(expected_id)) =
+                (id.as_ref().and_then(|v| v.as_i64()), pending_roots_req_id)
+            {
                 if resp_id == expected_id {
                     pending_roots_req_id = None;
                     if let Some(result) = req.get("result") {
@@ -358,7 +377,8 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                                                 root_error = None;
                                             }
                                             Err(e) => {
-                                                root_error = Some(format!("[ERR_STARTUP_RECONCILE] {}", e));
+                                                root_error =
+                                                    Some(format!("[ERR_STARTUP_RECONCILE] {}", e));
                                             }
                                         }
                                     } else {
@@ -435,7 +455,10 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
 
                 // Priority 3 fallback: discover workspace root from current_dir if neither --root nor roots/list set one.
                 if session.is_none() && root_error.is_none() {
@@ -455,9 +478,9 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                     sess.dispatch_tool(name, &args, &rt)
                 } else {
                     (
-                        root_error
-                            .clone()
-                            .unwrap_or_else(|| "[ERR_FORBIDDEN_ROOT] No valid workspace root available.".to_string()),
+                        root_error.clone().unwrap_or_else(|| {
+                            "[ERR_FORBIDDEN_ROOT] No valid workspace root available.".to_string()
+                        }),
                         true,
                     )
                 };

@@ -138,7 +138,10 @@ pub(super) struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
-    pub(super) fn open(workspace_root: PathBuf, _rt: &Arc<tokio::runtime::Runtime>) -> Result<Self> {
+    pub(super) fn open(
+        workspace_root: PathBuf,
+        _rt: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<Self> {
         let cfg = load_config(&workspace_root);
         if cfg.workspace.auto_git_exclude {
             ensure_git_info_exclude(&workspace_root);
@@ -153,10 +156,11 @@ impl WorkspaceSession {
 
         let store = SqliteStore::open(&db_path)?;
         let dirty = DirtyTracker::new();
-        let embed_client: Option<Arc<EmbeddingClient>> = EmbeddingClient::new(cfg.embedding.clone())
-            .ok()
-            .filter(|c| c.is_enabled())
-            .map(Arc::new);
+        let embed_client: Option<Arc<EmbeddingClient>> =
+            EmbeddingClient::new(cfg.embedding.clone())
+                .ok()
+                .filter(|c| c.is_enabled())
+                .map(Arc::new);
 
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
         // Move the write connection onto its dedicated writer thread before
@@ -189,7 +193,10 @@ impl WorkspaceSession {
                 None
             }
             Err(e) => {
-                let msg = format!("[ERR_STARTUP_RECONCILE] workspace reconciliation failed: {:#}", e);
+                let msg = format!(
+                    "[ERR_STARTUP_RECONCILE] workspace reconciliation failed: {:#}",
+                    e
+                );
                 eprintln!("{}", msg);
                 Some(msg)
             }
@@ -224,7 +231,10 @@ impl WorkspaceSession {
             // enabled run would otherwise be reported as pending forever by
             // `ace_workspace_status`. Vectors are untouched; they live in `embedding_cache`.
             if n > 0 {
-                eprintln!("outbox: dropped {} row(s) queued while a provider was enabled", n);
+                eprintln!(
+                    "outbox: dropped {} row(s) queued while a provider was enabled",
+                    n
+                );
             }
         }
 

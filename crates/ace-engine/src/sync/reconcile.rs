@@ -99,7 +99,10 @@ pub fn reconcile_workspace(
             overrides
                 .add(&format!("!{}", glob.trim_start_matches('!')))
                 .map_err(|e| {
-                    AceError::Internal(format!("invalid extra_ignore_globs entry {:?}: {}", glob, e))
+                    AceError::Internal(format!(
+                        "invalid extra_ignore_globs entry {:?}: {}",
+                        glob, e
+                    ))
                 })?;
         }
         let built = overrides
@@ -122,10 +125,12 @@ pub fn reconcile_workspace(
             continue;
         }
         let path = entry.path();
-        if path
-            .components()
-            .any(|c| c.as_os_str().to_str().map(is_ignored_dir_component).unwrap_or(false))
-        {
+        if path.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .map(is_ignored_dir_component)
+                .unwrap_or(false)
+        }) {
             continue;
         }
         let rel = match path.strip_prefix(workspace_root) {
@@ -294,7 +299,6 @@ pub fn reconcile_workspace(
     Ok(report)
 }
 
-
 /// The set of edges an incremental reconcile could possibly change.
 ///
 /// Two disjoint reasons an edge's answer can differ after a run: the edge itself was rewritten
@@ -317,10 +321,7 @@ impl ScopeBuilder {
     }
 }
 
-fn build_edge_scope(
-    tx: &rusqlite::Transaction<'_>,
-    scope: &ScopeBuilder,
-) -> AceResult<()> {
+fn build_edge_scope(tx: &rusqlite::Transaction<'_>, scope: &ScopeBuilder) -> AceResult<()> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _changed_files(file_id INTEGER PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS _touched_names(name TEXT PRIMARY KEY);
@@ -576,10 +577,7 @@ fn prepare_file(
                         && (spans[*j].start_line < spans[i].start_line
                             || spans[*j].end_line > spans[i].end_line)
                 })
-                .min_by_key(|j| {
-                    (spans[*j].end_line.saturating_sub(spans[*j].start_line),
-                     *j)
-                })
+                .min_by_key(|j| (spans[*j].end_line.saturating_sub(spans[*j].start_line), *j))
                 .map(|j| ast.symbols[j].qualified_name.clone());
             spans[i].scope_label = parent.unwrap_or_default();
         }
@@ -652,7 +650,9 @@ fn write_changed(
     if scope.enabled {
         // The names this file defines *now* are half the scope: an edge anywhere in the repo
         // whose callee has one of these names could newly bind to it.
-        scope.names.extend(f.ast.symbols.iter().map(|sym| sym.name.clone()));
+        scope
+            .names
+            .extend(f.ast.symbols.iter().map(|sym| sym.name.clone()));
         // Imports matter too -- a call resolved through a re-export chain keys off the alias,
         // which is not a symbol name and would otherwise fall outside the scope.
         for imp in &f.ast.imports {
@@ -891,7 +891,10 @@ mod tests {
             "node_modules/pkg/index.js",
             "crates/x/target/debug/out",
         ] {
-            assert!(is_ignored_rel_path(rel), "{rel} must not trigger a reconcile");
+            assert!(
+                is_ignored_rel_path(rel),
+                "{rel} must not trigger a reconcile"
+            );
         }
         for rel in ["src/main.rs", "crates/local-ace/src/lib.rs", "README.md"] {
             assert!(!is_ignored_rel_path(rel), "{rel} is a real source change");
@@ -1028,13 +1031,15 @@ mod tests {
         ["index.db", "index.db-wal"]
             .iter()
             .filter_map(|name| {
-                std::fs::read(dir.join(".local-ace").join(name)).ok().map(|b| {
-                    (
-                        name.to_string(),
-                        b.len(),
-                        blake3::hash(&b).to_hex().to_string(),
-                    )
-                })
+                std::fs::read(dir.join(".local-ace").join(name))
+                    .ok()
+                    .map(|b| {
+                        (
+                            name.to_string(),
+                            b.len(),
+                            blake3::hash(&b).to_hex().to_string(),
+                        )
+                    })
             })
             .collect()
     }
@@ -1164,7 +1169,10 @@ mod tests {
             .conn()
             .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cached, 1, "a paid-for vector must survive the queue being emptied");
+        assert_eq!(
+            cached, 1,
+            "a paid-for vector must survive the queue being emptied"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1191,7 +1199,11 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.prune_outbox().unwrap(), 1, "only the orphaned row goes");
+        assert_eq!(
+            store.prune_outbox().unwrap(),
+            1,
+            "only the orphaned row goes"
+        );
         assert_eq!(
             store.outbox_pending_count().unwrap(),
             1,
@@ -1272,7 +1284,10 @@ mod tests {
 
         let hits = store.fts_search("\"widget\"", None, 40).unwrap();
         assert!(!hits.is_empty(), "the fixture must match something");
-        let from_big = hits.iter().filter(|(c, _)| c.rel_path == "src/big.rs").count();
+        let from_big = hits
+            .iter()
+            .filter(|(c, _)| c.rel_path == "src/big.rs")
+            .count();
         assert!(
             from_big <= 3,
             "src/big.rs contributed {from_big} chunks; the pool cap is 3"
@@ -1292,7 +1307,11 @@ mod tests {
         let dir = temp_workspace("globs");
         std::fs::create_dir_all(dir.join("src/fixtures")).unwrap();
         std::fs::write(dir.join("src/keep.rs"), "pub fn kept() {}\n").unwrap();
-        std::fs::write(dir.join("src/fixtures/blob.rs"), "pub fn fixture_noise() {}\n").unwrap();
+        std::fs::write(
+            dir.join("src/fixtures/blob.rs"),
+            "pub fn fixture_noise() {}\n",
+        )
+        .unwrap();
 
         let mut cfg = AceConfig::default();
         cfg.workspace.extra_ignore_globs = vec!["**/fixtures/**".to_string()];
@@ -1301,7 +1320,11 @@ mod tests {
 
         let kept: i64 = store
             .conn()
-            .query_row("SELECT COUNT(*) FROM files WHERE rel_path = 'src/keep.rs'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE rel_path = 'src/keep.rs'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         let skipped: i64 = store
             .conn()
@@ -1312,7 +1335,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 1, "the ordinary file must still be indexed");
-        assert_eq!(skipped, 0, "an ignored glob must keep the file out entirely");
+        assert_eq!(
+            skipped, 0,
+            "an ignored glob must keep the file out entirely"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1321,7 +1347,10 @@ mod tests {
     fn test_a_single_enormous_line_is_not_chunked() {
         // Minified JS / one-line JSON: 20k characters on one line.
         let dir = temp_workspace("longline");
-        let blob = format!("pub fn minified() {{ let x = \"{}\"; }}\n", "a".repeat(20_000));
+        let blob = format!(
+            "pub fn minified() {{ let x = \"{}\"; }}\n",
+            "a".repeat(20_000)
+        );
         std::fs::write(dir.join("src/min.js"), blob).unwrap();
         std::fs::write(dir.join("src/ok.rs"), "pub fn fine() {}\n").unwrap();
 
@@ -1331,9 +1360,16 @@ mod tests {
 
         let status: String = store
             .conn()
-            .query_row("SELECT status FROM files WHERE rel_path = 'src/min.js'", [], |r| r.get(0))
+            .query_row(
+                "SELECT status FROM files WHERE rel_path = 'src/min.js'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(status, "skipped_long_line", "the file must be recorded, not parsed");
+        assert_eq!(
+            status, "skipped_long_line",
+            "the file must be recorded, not parsed"
+        );
 
         let min_chunks: i64 = store
             .conn()
@@ -1343,11 +1379,18 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(min_chunks, 0, "a single 20k-char line must not become a chunk");
+        assert_eq!(
+            min_chunks, 0,
+            "a single 20k-char line must not become a chunk"
+        );
 
         let ok_chunks: i64 = store
             .conn()
-            .query_row("SELECT COUNT(*) FROM chunks WHERE rel_path = 'src/ok.rs'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE rel_path = 'src/ok.rs'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(ok_chunks > 0, "the ordinary file must still be chunked");
 
@@ -1381,7 +1424,10 @@ mod tests {
     fn test_explicit_reconcile_threads_is_honoured_but_clamped() {
         assert_eq!(reconcile_threads(1), 1);
         assert_eq!(reconcile_threads(4), 4);
-        assert_eq!(reconcile_threads(MAX_RECONCILE_THREADS), MAX_RECONCILE_THREADS);
+        assert_eq!(
+            reconcile_threads(MAX_RECONCILE_THREADS),
+            MAX_RECONCILE_THREADS
+        );
         // A typo must not try to spawn a thousand threads.
         assert_eq!(reconcile_threads(1000), MAX_RECONCILE_THREADS);
     }
@@ -1420,11 +1466,7 @@ mod tests {
                 let callee = format!("fn f{}() {{}}\n", i + 1);
                 let caller = format!("fn f{}() {{ f{}(); }}\n", i, i + 1);
                 std::fs::write(dir.join("src").join(format!("m{}.rs", i)), callee).unwrap();
-                std::fs::write(
-                    dir.join("src").join(format!("c{}.rs", i)),
-                    caller,
-                )
-                .unwrap();
+                std::fs::write(dir.join("src").join(format!("c{}.rs", i)), caller).unwrap();
             }
             dirs.push(dir);
         }
@@ -1492,7 +1534,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kind, "extends");
-        assert_eq!(dst, "src/animal.ts", "the edge must resolve to the base class");
+        assert_eq!(
+            dst, "src/animal.ts",
+            "the edge must resolve to the base class"
+        );
         assert!(
             confidence >= 0.95,
             "an import-backed resolution is L1 (0.95), got {confidence}"
@@ -1548,8 +1593,14 @@ mod tests {
     #[test]
     fn test_scoped_resolution_matches_a_full_pass() {
         let initial = [
-            ("src/a.rs", "pub fn alpha() -> u32 { 1 }\npub fn save() -> u32 { 2 }\n"),
-            ("src/b.rs", "use crate::a::alpha;\npub fn beta() -> u32 { alpha() }\n"),
+            (
+                "src/a.rs",
+                "pub fn alpha() -> u32 { 1 }\npub fn save() -> u32 { 2 }\n",
+            ),
+            (
+                "src/b.rs",
+                "use crate::a::alpha;\npub fn beta() -> u32 { alpha() }\n",
+            ),
             ("src/c.rs", "pub fn save() -> u32 { 3 }\n"),
             // Two `save`s exist, so this is ambiguous and stays unresolved.
             ("src/d.rs", "pub fn delta() -> u32 { save() }\n"),
@@ -1586,8 +1637,16 @@ mod tests {
                 .map(|e| e.4.clone())
                 .unwrap_or_default()
         };
-        assert_eq!(resolved(&before, "save"), "", "two `save`s must stay ambiguous");
-        assert_eq!(resolved(&before, "later"), "", "`later` has no definition yet");
+        assert_eq!(
+            resolved(&before, "save"),
+            "",
+            "two `save`s must stay ambiguous"
+        );
+        assert_eq!(
+            resolved(&before, "later"),
+            "",
+            "`later` has no definition yet"
+        );
 
         // Apply the edits, then reconcile again -- this is the scoped pass.
         std::fs::remove_file(incr.join("src/c.rs")).unwrap();
@@ -1604,8 +1663,16 @@ mod tests {
         reconcile_workspace(&mut ref_store, &reference, &cfg).unwrap();
 
         let after = edge_fingerprint(&incr_store);
-        assert_eq!(resolved(&after, "save"), "save", "deleting the duplicate must unblock L4");
-        assert_eq!(resolved(&after, "later"), "later", "the new file must satisfy the call");
+        assert_eq!(
+            resolved(&after, "save"),
+            "save",
+            "deleting the duplicate must unblock L4"
+        );
+        assert_eq!(
+            resolved(&after, "later"),
+            "later",
+            "the new file must satisfy the call"
+        );
         assert_eq!(
             after,
             edge_fingerprint(&ref_store),
@@ -1730,7 +1797,11 @@ mod tests {
         let incr = temp_workspace("move_reexport_incr");
         let reference = temp_workspace("move_reexport_ref");
         std::fs::write(incr.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
-        std::fs::write(reference.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+        std::fs::write(
+            reference.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\n",
+        )
+        .unwrap();
 
         std::fs::write(incr.join("src/a.rs"), "pub fn compute() -> u32 { 42 }\n").unwrap();
         std::fs::write(
@@ -1763,9 +1834,10 @@ mod tests {
 
         let after = edge_fingerprint(&incr_store);
         assert!(
-            after
-                .iter()
-                .any(|e| e.0 == "src/caller.rs" && e.2 == "compute" && e.3 == "src/core.rs" && e.5 >= 95),
+            after.iter().any(|e| e.0 == "src/caller.rs"
+                && e.2 == "compute"
+                && e.3 == "src/core.rs"
+                && e.5 >= 95),
             "re-exported move must re-target caller to src/core.rs at L1 (>=0.95), got {:?}",
             after
         );
@@ -1846,7 +1918,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&incr);
         let _ = std::fs::remove_dir_all(&reference);
     }
-
 }
 
 #[cfg(test)]
@@ -1907,7 +1978,10 @@ mod scip_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(conf, 1.0, "a SCIP edge must keep its confidence across reconciles");
+        assert_eq!(
+            conf, 1.0,
+            "a SCIP edge must keep its confidence across reconciles"
+        );
         assert_eq!(source, "scip");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1945,7 +2019,10 @@ mod scip_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(conf, 0.0, "an AST edge pointing nowhere must read as unresolved");
+        assert_eq!(
+            conf, 0.0,
+            "an AST edge pointing nowhere must read as unresolved"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

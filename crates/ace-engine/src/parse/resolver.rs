@@ -4,10 +4,8 @@ mod tests_cascade;
 #[cfg(test)]
 mod tests_imports;
 
-pub(crate) use imports::{
-    module_candidates, normalize_crate_name, parent_dir, probe_js_path,
-};
 use imports::resolve_imports;
+pub(crate) use imports::{module_candidates, normalize_crate_name, parent_dir, probe_js_path};
 
 use rusqlite::{params, Transaction};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -206,7 +204,11 @@ fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usi
     {
         let mut stmt = tx.prepare("SELECT file_id, name, id FROM symbols")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?;
         for row in rows {
             let (file_id, name, sym_id) = row?;

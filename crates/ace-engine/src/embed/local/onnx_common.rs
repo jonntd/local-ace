@@ -13,7 +13,10 @@ pub(super) fn env_usize_positive(name: &str) -> Option<usize> {
         .filter(|&v| v > 0)
 }
 
-pub(super) fn resolve_onnx_max_seq_len(config_max_pos: usize, env_override: Option<usize>) -> usize {
+pub(super) fn resolve_onnx_max_seq_len(
+    config_max_pos: usize,
+    env_override: Option<usize>,
+) -> usize {
     let model_cap = config_max_pos.max(1);
     match env_override {
         Some(v) => v.max(1).min(model_cap),
@@ -128,7 +131,11 @@ fn fetch_hf_file(
     cache_dir: &Path,
 ) -> AceResult<Option<PathBuf>> {
     let dst = cache_dir.join(rel_path);
-    if dst.is_file() && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false) {
+    if dst.is_file()
+        && std::fs::metadata(&dst)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
         return Ok(Some(dst));
     }
     if let Some(parent) = dst.parent() {
@@ -162,9 +169,10 @@ fn fetch_hf_file(
             if let Some(tok) = token {
                 req = req.bearer_auth(tok);
             }
-            let mut resp = req.send().await.map_err(|e| {
-                AceError::Internal(format!("Request failed for '{}': {}", url, e))
-            })?;
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| AceError::Internal(format!("Request failed for '{}': {}", url, e)))?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(false);
             }
@@ -177,9 +185,11 @@ fn fetch_hf_file(
             }
             let mut file = tokio::fs::File::create(&part_clone).await?;
             use tokio::io::AsyncWriteExt;
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                AceError::Internal(format!("Stream error for '{}': {}", url, e))
-            })? {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| AceError::Internal(format!("Stream error for '{}': {}", url, e)))?
+            {
                 file.write_all(&chunk).await?;
             }
             file.flush().await?;

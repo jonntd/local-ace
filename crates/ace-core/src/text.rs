@@ -41,7 +41,10 @@ mod tests {
     fn test_ascii_and_punctuation_are_not_cjk() {
         assert!(!is_cjk('a'));
         assert!(!is_cjk('_'));
-        assert!(!is_cjk('，'), "fullwidth comma is punctuation, not a CJK ideograph");
+        assert!(
+            !is_cjk('，'),
+            "fullwidth comma is punctuation, not a CJK ideograph"
+        );
     }
 
     /// The bug this module fixes: the pipeline used to answer `false` here, so a Japanese or

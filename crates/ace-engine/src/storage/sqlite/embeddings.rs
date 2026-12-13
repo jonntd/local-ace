@@ -49,10 +49,9 @@ impl SqliteStore {
     pub fn locked_embedding_dim(&self, model_id: &str) -> AceResult<Option<usize>> {
         let key = format!("embedding_dim:{}", model_id);
         match self.get_meta(&key)? {
-            Some(v) => v
-                .parse::<usize>()
-                .map(Some)
-                .map_err(|e| AceError::Storage(format!("Invalid locked embedding_dim {}: {}", v, e))),
+            Some(v) => v.parse::<usize>().map(Some).map_err(|e| {
+                AceError::Storage(format!("Invalid locked embedding_dim {}: {}", v, e))
+            }),
             None => Ok(None),
         }
     }
@@ -134,7 +133,11 @@ impl SqliteStore {
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![model_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, Vec<u8>>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
             })
             .map_err(|e| AceError::Storage(e.to_string()))?;
 

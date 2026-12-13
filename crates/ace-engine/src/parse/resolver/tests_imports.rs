@@ -49,7 +49,11 @@ mod include_tests {
 
         let resolved_import: i64 = store
             .conn()
-            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(
             resolved_import, 2,
@@ -105,7 +109,9 @@ mod include_tests {
 
         let conf: f64 = store
             .conn()
-            .query_row("SELECT confidence FROM edges WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT confidence FROM edges WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert!(
             conf < 0.95,
@@ -143,9 +149,16 @@ mod include_tests {
 
         let target: i64 = store
             .conn()
-            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(target, 2, "src/app/util.h outranks include/util.h for a quoted include");
+        assert_eq!(
+            target, 2,
+            "src/app/util.h outranks include/util.h for a quoted include"
+        );
     }
 
     /// `..` past the repo root can never name an indexed file, so it must resolve to nothing
@@ -176,7 +189,11 @@ mod include_tests {
 
         let target: Option<i64> = store
             .conn()
-            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
             .ok();
         assert_eq!(target, None, "`..` past the root must not match anything");
     }
@@ -352,7 +369,10 @@ mod reexport_tests {
                 |r| r.get(0),
             )
             .ok();
-        assert!(resolved_loop.is_none(), "a cycle with no definition must stay unresolved");
+        assert!(
+            resolved_loop.is_none(),
+            "a cycle with no definition must stay unresolved"
+        );
         // The genuine chain still resolves.
         let ok: i64 = store
             .conn()
@@ -511,12 +531,16 @@ mod receiver_type_tests {
         let tx = store.conn_mut().transaction().unwrap();
         resolve_edges_in_tx(&tx).unwrap();
         tx.commit().unwrap();
-        let conf: f64 = store.conn().query_row(
-            "SELECT confidence FROM edges WHERE id = 100",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert_ne!(conf, 0.90, "sibling dirs pkg/alpha and pkg/beta must not match at L2");
+        let conf: f64 = store
+            .conn()
+            .query_row("SELECT confidence FROM edges WHERE id = 100", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_ne!(
+            conf, 0.90,
+            "sibling dirs pkg/alpha and pkg/beta must not match at L2"
+        );
     }
 
     #[test]
@@ -544,12 +568,16 @@ mod receiver_type_tests {
         let tx = store.conn_mut().transaction().unwrap();
         resolve_edges_in_tx(&tx).unwrap();
         tx.commit().unwrap();
-        let dst: Option<i64> = store.conn().query_row(
-            "SELECT dst_symbol_id FROM edges WHERE id = 100",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert!(dst.is_none(), "receiver 'Store' must not substring-match 'BackupStore::save'");
+        let dst: Option<i64> = store
+            .conn()
+            .query_row("SELECT dst_symbol_id FROM edges WHERE id = 100", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            dst.is_none(),
+            "receiver 'Store' must not substring-match 'BackupStore::save'"
+        );
     }
 }
 
@@ -639,7 +667,11 @@ mod require_tests {
 
         let target: Option<i64> = store
             .conn()
-            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(
             target, None,
@@ -670,7 +702,11 @@ mod require_tests {
 
         let target: Option<i64> = store
             .conn()
-            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(
             target, None,
@@ -709,7 +745,11 @@ mod require_tests {
 
         let resolved_import: i64 = store
             .conn()
-            .query_row("SELECT resolved_file_id FROM imports WHERE file_id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT resolved_file_id FROM imports WHERE file_id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(resolved_import, 2, "`./util` must resolve against src/app");
 

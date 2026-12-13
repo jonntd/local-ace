@@ -132,9 +132,7 @@ impl ImportMaps {
         existing: &HashSet<&str>,
     ) -> Option<String> {
         // Positional paths carry no crate name for the Cargo manifest to confirm.
-        if spec.starts_with("crate::")
-            || spec.starts_with("self::")
-            || spec.starts_with("super::")
+        if spec.starts_with("crate::") || spec.starts_with("self::") || spec.starts_with("super::")
         {
             return None;
         }
@@ -195,7 +193,8 @@ impl ImportMaps {
                 break;
             }
         }
-        self.ts_choice.insert(importer_dir.to_string(), found.clone());
+        self.ts_choice
+            .insert(importer_dir.to_string(), found.clone());
         found
     }
 
@@ -247,7 +246,11 @@ impl ImportMaps {
             .filter(|e| e.starts_with('.'))
         {
             let rel = normalize_rel(&join_rel(declaring_dir, &ext));
-            let rel = if rel.ends_with(".json") { rel } else { format!("{}.json", rel) };
+            let rel = if rel.ends_with(".json") {
+                rel
+            } else {
+                format!("{}.json", rel)
+            };
             let parent_dir_of = parent_dir(&rel);
             if let Some(parent) =
                 self.parse_tsconfig_file(&self.root.join(&rel), &parent_dir_of, depth + 1)
@@ -272,7 +275,11 @@ impl ImportMaps {
         if entries.is_empty() && !has_base_url {
             return None;
         }
-        Some(TsPaths { anchor, has_base_url, entries })
+        Some(TsPaths {
+            anchor,
+            has_base_url,
+            entries,
+        })
     }
 
     fn cargo_names_for(&mut self, importer_dir: &str) -> Arc<HashMap<String, String>> {
@@ -287,7 +294,8 @@ impl ImportMaps {
             // Nearest manifest wins: ancestors are walked upward and `entry` keeps the
             // first inserter, so a same-named local crate shadows a workspace sibling.
             for n in &doc.names {
-                map.entry(n.clone()).or_insert_with(|| join_rel(&anc, "src"));
+                map.entry(n.clone())
+                    .or_insert_with(|| join_rel(&anc, "src"));
             }
             for member in &doc.members {
                 for member_dir in expand_member_globs(&self.root, member) {
@@ -301,7 +309,8 @@ impl ImportMaps {
             }
         }
         let arc = Arc::new(map);
-        self.cargo_names.insert(importer_dir.to_string(), arc.clone());
+        self.cargo_names
+            .insert(importer_dir.to_string(), arc.clone());
         arc
     }
 
@@ -312,7 +321,10 @@ impl ImportMaps {
         let parsed = (|| {
             let text = std::fs::read_to_string(self.root.join(join_rel(dir, "Cargo.toml"))).ok()?;
             let v: toml::Value = text.parse().ok()?;
-            let lib_name = v.get("lib").and_then(|l| l.get("name")).and_then(|n| n.as_str());
+            let lib_name = v
+                .get("lib")
+                .and_then(|l| l.get("name"))
+                .and_then(|n| n.as_str());
             let pkg_name = v
                 .get("package")
                 .and_then(|p| p.get("name"))
@@ -321,7 +333,11 @@ impl ImportMaps {
                 .get("workspace")
                 .and_then(|w| w.get("members"))
                 .and_then(|m| m.as_array())
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
             let names = lib_name
                 .or(pkg_name)
@@ -349,7 +365,8 @@ impl ImportMaps {
                 break;
             }
         }
-        self.go_nearest.insert(importer_dir.to_string(), found.clone());
+        self.go_nearest
+            .insert(importer_dir.to_string(), found.clone());
         found
     }
 
@@ -389,9 +406,7 @@ impl ImportMaps {
             let prefix = format!("{}/", pkg_dir);
             let mut best: Option<&str> = None;
             for f in existing {
-                if f.starts_with(&prefix) && f.ends_with(".go")
-                    && best.is_none_or(|b| *f < b)
-                {
+                if f.starts_with(&prefix) && f.ends_with(".go") && best.is_none_or(|b| *f < b) {
                     best = Some(f);
                 }
             }
@@ -446,7 +461,11 @@ fn parse_ts_paths(v: &serde_json::Value) -> Option<Vec<(String, Vec<String>)>> {
     for (alias, targets) in obj {
         let list: Vec<String> = targets
             .as_array()
-            .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_else(|| {
                 targets
                     .as_str()
@@ -467,9 +486,7 @@ fn parse_ts_paths(v: &serde_json::Value) -> Option<Vec<(String, Vec<String>)>> {
 fn json_str_or_first(v: &serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Array(a) => a
-            .iter()
-            .find_map(|x| x.as_str().map(String::from)),
+        serde_json::Value::Array(a) => a.iter().find_map(|x| x.as_str().map(String::from)),
         _ => None,
     }
 }
@@ -665,7 +682,8 @@ mod tests {
     /// files are written to disk -- source files live purely in the `existing` set, which
     /// is all the resolver consults.
     fn workspace(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ace_import_maps_{}_{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ace_import_maps_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -690,11 +708,7 @@ mod tests {
         .unwrap();
         let files = ["packages/app/src/foo.ts", "src/lib/util.ts"];
         let mut maps = ImportMaps::new(&root);
-        let hit = maps.resolve(
-            "packages/app/src/foo.ts",
-            "@/lib/util",
-            &existing(&files),
-        );
+        let hit = maps.resolve("packages/app/src/foo.ts", "@/lib/util", &existing(&files));
         assert_eq!(hit.as_deref(), Some("src/lib/util.ts"));
     }
 
@@ -767,8 +781,12 @@ mod tests {
         .unwrap();
         let files = ["src/lib.ts"];
         let mut maps = ImportMaps::new(&root);
-        assert!(maps.resolve("src/a.ts", "./lib", &existing(&files)).is_none());
-        assert!(maps.resolve("src/a.ts", "../lib", &existing(&files)).is_none());
+        assert!(maps
+            .resolve("src/a.ts", "./lib", &existing(&files))
+            .is_none());
+        assert!(maps
+            .resolve("src/a.ts", "../lib", &existing(&files))
+            .is_none());
     }
 
     #[test]
@@ -777,14 +795,20 @@ mod tests {
         std::fs::write(root.join("tsconfig.json"), "{ not json at all").unwrap();
         let files = ["src/lib.ts"];
         let mut maps = ImportMaps::new(&root);
-        assert!(maps.resolve("src/a.ts", "@/lib", &existing(&files)).is_none());
+        assert!(maps
+            .resolve("src/a.ts", "@/lib", &existing(&files))
+            .is_none());
     }
 
     #[test]
     fn test_go_mod_module_prefix_maps_the_import_to_its_package_dir() {
         let root = workspace("go_module");
         std::fs::write(root.join("go.mod"), "module example.com/mod\n\ngo 1.22\n").unwrap();
-        let files = ["internal/auth/auth.go", "internal/bytesconv/bytesconv.go", "gin.go"];
+        let files = [
+            "internal/auth/auth.go",
+            "internal/bytesconv/bytesconv.go",
+            "gin.go",
+        ];
         let mut maps = ImportMaps::new(&root);
         let hit = maps.resolve(
             "internal/auth/auth.go",
@@ -793,7 +817,11 @@ mod tests {
         );
         assert_eq!(hit.as_deref(), Some("internal/bytesconv/bytesconv.go"));
         // The module root package maps to the .go files beside go.mod.
-        let root_hit = maps.resolve("internal/auth/auth.go", "example.com/mod", &existing(&files));
+        let root_hit = maps.resolve(
+            "internal/auth/auth.go",
+            "example.com/mod",
+            &existing(&files),
+        );
         assert_eq!(root_hit.as_deref(), Some("gin.go"));
     }
 
@@ -862,9 +890,21 @@ mod tests {
         for d in ["crates/a", "crates/b"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
-        std::fs::write(root.join("crates/a/Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
-        std::fs::write(root.join("crates/b/Cargo.toml"), "[package]\nname = \"beta\"\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"alpha\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"beta\"\n",
+        )
+        .unwrap();
         let files = ["crates/a/src/lib.rs", "crates/b/src/deep/mod.rs"];
         let mut maps = ImportMaps::new(&root);
         let hit = maps.resolve("crates/a/src/main.rs", "beta::deep", &existing(&files));
@@ -877,11 +917,19 @@ mod tests {
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         let files = ["src/lib.rs"];
         let mut maps = ImportMaps::new(&root);
-        assert!(maps.resolve("src/lib.rs", "crate::foo", &existing(&files)).is_none());
-        assert!(maps.resolve("src/lib.rs", "self::foo", &existing(&files)).is_none());
-        assert!(maps.resolve("src/lib.rs", "super::foo", &existing(&files)).is_none());
+        assert!(maps
+            .resolve("src/lib.rs", "crate::foo", &existing(&files))
+            .is_none());
+        assert!(maps
+            .resolve("src/lib.rs", "self::foo", &existing(&files))
+            .is_none());
+        assert!(maps
+            .resolve("src/lib.rs", "super::foo", &existing(&files))
+            .is_none());
         // A bare crate name carried no module path before A6 and still must not resolve.
-        assert!(maps.resolve("src/lib.rs", "demo", &existing(&files)).is_none());
+        assert!(maps
+            .resolve("src/lib.rs", "demo", &existing(&files))
+            .is_none());
     }
 
     #[test]
@@ -889,10 +937,18 @@ mod tests {
         let root = workspace("empty");
         let files = ["src/lib.ts", "src/lib.rs", "internal/x/x.go"];
         let mut maps = ImportMaps::new(&root);
-        assert!(maps.resolve("src/a.ts", "@/lib", &existing(&files)).is_none());
-        assert!(maps.resolve("src/a.rs", "demo::foo", &existing(&files)).is_none());
         assert!(maps
-            .resolve("internal/y/y.go", "example.com/m/internal/x", &existing(&files))
+            .resolve("src/a.ts", "@/lib", &existing(&files))
+            .is_none());
+        assert!(maps
+            .resolve("src/a.rs", "demo::foo", &existing(&files))
+            .is_none());
+        assert!(maps
+            .resolve(
+                "internal/y/y.go",
+                "example.com/m/internal/x",
+                &existing(&files)
+            )
             .is_none());
     }
 }

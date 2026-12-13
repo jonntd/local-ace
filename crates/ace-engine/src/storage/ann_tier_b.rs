@@ -49,7 +49,11 @@ pub struct TierBPartitionedIndex {
 }
 
 impl TierBPartitionedIndex {
-    pub fn build_from_store(store: &MemoryVectorStore, num_partitions: usize, probe: usize) -> Self {
+    pub fn build_from_store(
+        store: &MemoryVectorStore,
+        num_partitions: usize,
+        probe: usize,
+    ) -> Self {
         let dim = store.dim();
         let n = store.len();
         if n == 0 || dim == 0 {
@@ -227,7 +231,10 @@ impl TierBPartitionedIndex {
         let min_all_centroids = k
             .checked_mul(cent_bytes)
             .ok_or_else(|| AceError::Storage("Invalid Tier B ANN partition count".into()))?;
-        if pos.checked_add(min_all_centroids).is_none_or(|end| end > data.len()) {
+        if pos
+            .checked_add(min_all_centroids)
+            .is_none_or(|end| end > data.len())
+        {
             return Err(AceError::Storage("Truncated Tier B ANN file".into()));
         }
         let item_bytes = dim
@@ -239,7 +246,10 @@ impl TierBPartitionedIndex {
         let mut buckets = Vec::with_capacity(k);
 
         for _ in 0..k {
-            if pos.checked_add(cent_bytes).is_none_or(|end| end > data.len()) {
+            if pos
+                .checked_add(cent_bytes)
+                .is_none_or(|end| end > data.len())
+            {
                 return Err(AceError::Storage("Truncated Tier B ANN file".into()));
             }
             let mut cent = Vec::with_capacity(dim);
@@ -253,7 +263,10 @@ impl TierBPartitionedIndex {
             let bucket_bytes = b_len
                 .checked_mul(item_bytes)
                 .ok_or_else(|| AceError::Storage("Invalid Tier B bucket size".into()))?;
-            if pos.checked_add(bucket_bytes).is_none_or(|end| end > data.len()) {
+            if pos
+                .checked_add(bucket_bytes)
+                .is_none_or(|end| end > data.len())
+            {
                 return Err(AceError::Storage("Truncated Tier B bucket".into()));
             }
             let mut bucket = Vec::with_capacity(b_len);
@@ -373,7 +386,8 @@ impl VectorIndex {
             // Reuse the persisted index when it was built from exactly these vectors.
             // Without this check the file was written on every start but never read, so the
             // k-means build ran again on every launch.
-            if let Ok(loaded) = TierBPartitionedIndex::load_from_disk(tier_b_path, cfg.tier_b_probe) {
+            if let Ok(loaded) = TierBPartitionedIndex::load_from_disk(tier_b_path, cfg.tier_b_probe)
+            {
                 if loaded.matches_store(&store, cfg.tier_b_partitions) {
                     return TierOutcome {
                         index: VectorIndex::TierB(loaded),
@@ -527,8 +541,11 @@ pub fn open_vector_index(
             }
         }
         Some(snapshot) => {
-            let rebuild_rx =
-                Some(spawn_tier_b_rebuild(snapshot, &cfg.storage_tier, tier_b_path));
+            let rebuild_rx = Some(spawn_tier_b_rebuild(
+                snapshot,
+                &cfg.storage_tier,
+                tier_b_path,
+            ));
             TierState {
                 index: outcome.index,
                 rebuild_rx,
@@ -624,7 +641,8 @@ mod tests {
         store.upsert_f32(2, &[0.0, 1.0, 0.0, 0.0]);
         store.upsert_f32(3, &[0.0, 0.0, 1.0, 0.0]);
         let idx = TierBPartitionedIndex::build_from_store(&store, 2, 2);
-        let tmp_file = std::env::temp_dir().join(format!("test_ann_reuse_{}.bin", std::process::id()));
+        let tmp_file =
+            std::env::temp_dir().join(format!("test_ann_reuse_{}.bin", std::process::id()));
         idx.save_to_disk(&tmp_file).unwrap();
 
         let loaded = TierBPartitionedIndex::load_from_disk(&tmp_file, 2).unwrap();
@@ -654,7 +672,8 @@ mod tests {
 
     #[test]
     fn test_rejects_old_index_format() {
-        let tmp_file = std::env::temp_dir().join(format!("test_ann_old_{}.bin", std::process::id()));
+        let tmp_file =
+            std::env::temp_dir().join(format!("test_ann_old_{}.bin", std::process::id()));
         std::fs::write(&tmp_file, b"ACEANNB1\x04\x00\x00\x00\x00\x00\x00\x00").unwrap();
         assert!(TierBPartitionedIndex::load_from_disk(&tmp_file, 1).is_err());
         let _ = std::fs::remove_file(&tmp_file);
@@ -662,7 +681,8 @@ mod tests {
 
     #[test]
     fn test_rejects_corrupted_header_without_oom() {
-        let tmp_file = std::env::temp_dir().join(format!("test_ann_corrupt_{}.bin", std::process::id()));
+        let tmp_file =
+            std::env::temp_dir().join(format!("test_ann_corrupt_{}.bin", std::process::id()));
         let mut buf = Vec::new();
         buf.extend_from_slice(ANN_MAGIC);
         buf.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -675,8 +695,8 @@ mod tests {
 
     // ---- PRD 4.14 / 4.15: degradation, background rebuild, outbox threshold -------------
 
-    use ace_core::config::AceConfig;
     use crate::storage::sqlite::SqliteStore;
+    use ace_core::config::AceConfig;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tier_test_dir(name: &str) -> std::path::PathBuf {
@@ -729,7 +749,9 @@ mod tests {
             matches!(state.index, VectorIndex::TierA(_)),
             "a corrupt file must degrade to Tier A, not block on a rebuild"
         );
-        let reason = state.degraded_reason.expect("degradation must be explained");
+        let reason = state
+            .degraded_reason
+            .expect("degradation must be explained");
         assert!(reason.contains("background"), "got {reason}");
         let rx = state.rebuild_rx.expect("a rebuild must be in flight");
 
@@ -764,10 +786,13 @@ mod tests {
 
         // A workspace that settled in Tier B: marker stamped, file on disk.
         store.set_meta(STORAGE_TIER_META_KEY, "tier_b").unwrap();
-        let outcome =
-            VectorIndex::build_with_hysteresis(vectors(8, 4), true, &cfg.storage_tier, &tier_b_path);
-        outcome
-            .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path);
+        let outcome = VectorIndex::build_with_hysteresis(
+            vectors(8, 4),
+            true,
+            &cfg.storage_tier,
+            &tier_b_path,
+        );
+        outcome.finish_synchronously(&store, &cfg.storage_tier, &tier_b_path);
         assert!(tier_b_path.is_file());
 
         // The crash: the file is gone; only the marker survives.
@@ -778,7 +803,9 @@ mod tests {
             matches!(state.index, VectorIndex::TierA(_)),
             "a deleted Tier B file must degrade, not serve Tier B from nothing"
         );
-        let rx = state.rebuild_rx.expect("the meta marker must trigger a rebuild");
+        let rx = state
+            .rebuild_rx
+            .expect("the meta marker must trigger a rebuild");
         let rebuilt = rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the background rebuild must finish");
@@ -819,7 +846,9 @@ mod tests {
             state.rebuild_rx.is_none(),
             "no rebuild must be spawned while degraded on outbox"
         );
-        let reason = state.degraded_reason.expect("degradation must be explained");
+        let reason = state
+            .degraded_reason
+            .expect("degradation must be explained");
         assert!(reason.contains("outbox"), "got {reason}");
         // Logically still Tier B: the marker must survive the degradation.
         assert_eq!(
@@ -872,7 +901,10 @@ mod tests {
         // The workspace shrinks below the threshold: reopen settles the marker.
         let state = open_vector_index(&store, vectors(2, 4), &cfg, &tier_b_path);
         assert!(matches!(state.index, VectorIndex::TierA(_)));
-        assert!(!tier_b_path.exists(), "the stale Tier B file must be removed");
+        assert!(
+            !tier_b_path.exists(),
+            "the stale Tier B file must be removed"
+        );
         assert_eq!(
             store.get_meta(STORAGE_TIER_META_KEY).unwrap().as_deref(),
             Some("tier_a")

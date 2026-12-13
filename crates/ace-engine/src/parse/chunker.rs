@@ -44,9 +44,12 @@ pub fn is_generated_file(rel_path: &str, head_bytes: &[u8]) -> bool {
     markers.iter().any(|m| head.contains(m))
 }
 
-
 pub fn detect_language(rel_path: &str) -> &'static str {
-    let ext = rel_path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let ext = rel_path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     match ext.as_str() {
         "rs" => "rust",
         "ts" => "typescript",
@@ -147,7 +150,10 @@ pub fn chunk_source_with_scopes(
         // Unnamed regions are inter-declaration filler. A run holding only closing braces and
         // blank lines is unretrievable but still competes for rank, so drop it.
         if name.is_empty() {
-            let non_ws: usize = lines[seg_start..seg_end].iter().map(|l| non_ws_len(l)).sum();
+            let non_ws: usize = lines[seg_start..seg_end]
+                .iter()
+                .map(|l| non_ws_len(l))
+                .sum();
             if non_ws < MIN_MEANINGFUL_NON_WS {
                 continue;
             }
@@ -204,8 +210,7 @@ fn merge_small_siblings(
     while i + 1 < pieces.len() {
         let (a, b) = (&pieces[i], &pieces[i + 1]);
         let same_scope = !a.scope_label.is_empty() && a.scope_label == b.scope_label;
-        let a_eligible =
-            a.merged_from_siblings || a.chunk.non_ws_chars < cfg.min_non_ws_chars;
+        let a_eligible = a.merged_from_siblings || a.chunk.non_ws_chars < cfg.min_non_ws_chars;
         let sizes_allowed = a_eligible && b.chunk.non_ws_chars < cfg.min_non_ws_chars;
         // Overlapping fallback windows mean `start <= prev.end`; a gap means an unowned
         // region was dropped between the pieces, and stitching across it would merge nodes
@@ -343,7 +348,12 @@ fn emit_span<'a>(
     }
     let node = &nodes[idx];
     if node.children.is_empty() {
-        out.push((lo, hi, node.span.name.as_str(), node.span.scope_label.as_str()));
+        out.push((
+            lo,
+            hi,
+            node.span.name.as_str(),
+            node.span.scope_label.as_str(),
+        ));
         return;
     }
     // Container declarations (`impl`, `class`, `mod`) must not own their interior: doing so
@@ -516,10 +526,13 @@ fn push_window_chunks(
                     let prev_end_idx = prev.end_line as usize;
                     let append_from = start_idx.max(prev_end_idx.min(end_idx));
                     if append_from < end_idx {
-                        let extra_non_ws: usize =
-                            lines[append_from..end_idx].iter().map(|l| non_ws_len(l)).sum();
+                        let extra_non_ws: usize = lines[append_from..end_idx]
+                            .iter()
+                            .map(|l| non_ws_len(l))
+                            .sum();
                         prev.content.push('\n');
-                        prev.content.push_str(&lines[append_from..end_idx].join("\n"));
+                        prev.content
+                            .push_str(&lines[append_from..end_idx].join("\n"));
                         prev.end_line = end_idx as u32;
                         prev.non_ws_chars += extra_non_ws;
                         prev.pretokenized =
@@ -591,7 +604,11 @@ mod tests {
     /// `min_non_ws_chars` (120), so it is a merge candidate, while four of them exceed the
     /// 300-char target used by these tests.
     fn padded_method(name: &str) -> String {
-        format!("    fn {}{}(&self) {{}}\n", name, "x".repeat(80 - name.len()))
+        format!(
+            "    fn {}{}(&self) {{}}\n",
+            name,
+            "x".repeat(80 - name.len())
+        )
     }
 
     /// The chunk's text must be exactly the file lines in `start_line..=end_line`, in order.
@@ -663,10 +680,7 @@ mod tests {
             without_merge.len()
         );
         // Nothing is lost: the merged chunks still cover every line exactly once.
-        let covered: usize = with_merge
-            .iter()
-            .map(|c| c.content.lines().count())
-            .sum();
+        let covered: usize = with_merge.iter().map(|c| c.content.lines().count()).sum();
         assert_eq!(
             covered,
             src.lines().count(),
@@ -806,7 +820,8 @@ mod tests {
         // would attach class `First`'s body to class `Second`'s breadcrumb; the scope label
         // is what keeps them apart. (`test_pieces_of_different_symbols_never_merge` covers
         // the top-level case, where neither piece has an enclosing scope at all.)
-        let src = "class First:\n    def tiny(self): pass\nclass Second:\n    def tiny(self): pass\n";
+        let src =
+            "class First:\n    def tiny(self): pass\nclass Second:\n    def tiny(self): pass\n";
         let spans = vec![
             SymbolSpan {
                 name: "First".to_string(),
@@ -839,10 +854,8 @@ mod tests {
         ];
 
         let chunks = chunk_source_with_symbols("src/a.py", src, &cfg_with_min(120), &spans);
-        let tinies: Vec<&ExtractedChunk> = chunks
-            .iter()
-            .filter(|c| c.symbol_name == "tiny")
-            .collect();
+        let tinies: Vec<&ExtractedChunk> =
+            chunks.iter().filter(|c| c.symbol_name == "tiny").collect();
         assert_eq!(
             tinies.len(),
             2,
@@ -1001,10 +1014,8 @@ mod tests {
 
         let chunks = chunk_source_with_symbols("src/a.rs", &src, &cfg_with_min(0), &spans);
         assert_text_matches_declared_range(&src, &chunks);
-        let inner_chunks: Vec<&ExtractedChunk> = chunks
-            .iter()
-            .filter(|c| c.symbol_name == "inner")
-            .collect();
+        let inner_chunks: Vec<&ExtractedChunk> =
+            chunks.iter().filter(|c| c.symbol_name == "inner").collect();
         assert_eq!(inner_chunks.len(), 1, "inner keeps one chunk: {chunks:?}");
         assert_eq!(
             (inner_chunks[0].start_line, inner_chunks[0].end_line),
@@ -1083,12 +1094,20 @@ mod tests {
         assert!(chunks
             .iter()
             .all(|c| matches!(c.symbol_name.as_str(), "outer" | "alpha" | "beta")));
-        let alpha: Vec<&ExtractedChunk> = chunks.iter().filter(|c| c.symbol_name == "alpha").collect();
-        let beta: Vec<&ExtractedChunk> = chunks.iter().filter(|c| c.symbol_name == "beta").collect();
+        let alpha: Vec<&ExtractedChunk> =
+            chunks.iter().filter(|c| c.symbol_name == "alpha").collect();
+        let beta: Vec<&ExtractedChunk> =
+            chunks.iter().filter(|c| c.symbol_name == "beta").collect();
         assert_eq!(alpha.len(), 1, "the method leaf must survive: {chunks:?}");
         assert_eq!(beta.len(), 1, "the method leaf must survive: {chunks:?}");
-        assert_eq!((alpha[0].start_line, alpha[0].end_line), (alpha_line, alpha_line));
-        assert_eq!((beta[0].start_line, beta[0].end_line), (beta_line, beta_line));
+        assert_eq!(
+            (alpha[0].start_line, alpha[0].end_line),
+            (alpha_line, alpha_line)
+        );
+        assert_eq!(
+            (beta[0].start_line, beta[0].end_line),
+            (beta_line, beta_line)
+        );
         let outer_count = chunks.iter().filter(|c| c.symbol_name == "outer").count();
         assert_eq!(
             outer_count, 3,

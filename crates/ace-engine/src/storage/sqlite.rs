@@ -563,7 +563,12 @@ impl SqliteStore {
     /// underlying seven `COUNT(*)` passes cost ~55 ms on a 36k-chunk repository while the
     /// answer only changes when the index does. The per-call arguments are re-applied on a
     /// hit, so a cached entry never reports another workspace's root or a stale dirty count.
-    pub fn stats(&self, workspace_root: &str, embedding_provider: &str, dirty_files: usize) -> AceResult<WorkspaceStats> {
+    pub fn stats(
+        &self,
+        workspace_root: &str,
+        embedding_provider: &str,
+        dirty_files: usize,
+    ) -> AceResult<WorkspaceStats> {
         let fingerprint = self.stats_fingerprint()?;
         if let Some((cached_fingerprint, cached)) = self.stats_cache.borrow().as_ref() {
             if *cached_fingerprint == fingerprint {
@@ -579,15 +584,26 @@ impl SqliteStore {
         Ok(computed)
     }
 
-    fn compute_stats(&self, workspace_root: &str, embedding_provider: &str, dirty_files: usize) -> AceResult<WorkspaceStats> {
+    fn compute_stats(
+        &self,
+        workspace_root: &str,
+        embedding_provider: &str,
+        dirty_files: usize,
+    ) -> AceResult<WorkspaceStats> {
         let count = |table: &str| -> usize {
             self.conn
-                .query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get::<_, i64>(0))
+                .query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| {
+                    r.get::<_, i64>(0)
+                })
                 .unwrap_or(0) as usize
         };
         let scip_edges = self
             .conn
-            .query_row("SELECT COUNT(*) FROM edges WHERE source = 'scip'", [], |r| r.get::<_, i64>(0))
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE source = 'scip'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
             .unwrap_or(0) as usize;
         let scalar = |sql: &str| -> usize {
             self.conn

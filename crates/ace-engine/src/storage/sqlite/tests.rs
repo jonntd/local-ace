@@ -80,8 +80,14 @@ fn test_file_graph_weights_edges_by_kind() {
         .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
         .map(|(_, _, w)| w)
         .unwrap();
-    assert!((extends_w - 1.26).abs() < 1e-9, "extends@0.9 -> 1.26, got {extends_w}");
-    assert!((calls_w - 0.5).abs() < 1e-9, "calls@0.5 -> 0.5, got {calls_w}");
+    assert!(
+        (extends_w - 1.26).abs() < 1e-9,
+        "extends@0.9 -> 1.26, got {extends_w}"
+    );
+    assert!(
+        (calls_w - 0.5).abs() < 1e-9,
+        "calls@0.5 -> 0.5, got {calls_w}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -200,7 +206,13 @@ fn test_symbol_search_matches_name_variants_and_respects_path_prefix() {
     // `personalized pagerank` (q_lower) resolves nothing on its own -- the underscore
     // form is what names the symbol.
     let hits = store
-        .symbol_search("personalized pagerank", "personalized pagerank", "personalized_pagerank", None, 10)
+        .symbol_search(
+            "personalized pagerank",
+            "personalized pagerank",
+            "personalized_pagerank",
+            None,
+            10,
+        )
         .unwrap();
     assert_eq!(hits.len(), 1, "the underscore form must name the symbol");
     assert_eq!(hits[0].rel_path, "src/graph.rs");
@@ -214,7 +226,10 @@ fn test_symbol_search_matches_name_variants_and_respects_path_prefix() {
     let excluded = store
         .symbol_search("save", "save", "save", Some("src/graph.rs"), 10)
         .unwrap();
-    assert!(excluded.is_empty(), "a path_prefix that matches no definition must return nothing");
+    assert!(
+        excluded.is_empty(),
+        "a path_prefix that matches no definition must return nothing"
+    );
 
     let none = store.symbol_search("", "", "", None, 10).unwrap();
     assert!(none.is_empty(), "an empty query must not scan");
@@ -286,7 +301,10 @@ fn test_dot_slash_prefix_still_finds_the_chunk() {
 
     for prefix in ["src/a.rs", "./src/a.rs", "/src/a.rs"] {
         assert!(
-            !store.regex_search("alpha", Some(prefix), 10).unwrap().is_empty(),
+            !store
+                .regex_search("alpha", Some(prefix), 10)
+                .unwrap()
+                .is_empty(),
             "path_prefix {prefix:?} must find the file"
         );
     }
@@ -332,7 +350,10 @@ fn test_a_limit_of_zero_returns_no_rows() {
         )
         .unwrap();
     assert_eq!(
-        store.get_git_decisions_for_files(&["src/a.rs".to_string()], 0).unwrap().len(),
+        store
+            .get_git_decisions_for_files(&["src/a.rs".to_string()], 0)
+            .unwrap()
+            .len(),
         0,
         "limit 0 must return no git decisions"
     );
@@ -356,7 +377,10 @@ fn test_readonly_open_refuses_a_database_from_another_schema_generation() {
     };
     let msg = err.to_string();
     assert!(msg.contains("older than required"), "got {msg}");
-    assert!(msg.contains("index --force"), "the error must name the fix: {msg}");
+    assert!(
+        msg.contains("index --force"),
+        "the error must name the fix: {msg}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -390,7 +414,6 @@ fn test_stats_notice_a_cache_write_that_touches_no_file_or_edge() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 /// PRD §4.1 pins six pragmas. Two of them were missing -- `temp_store = MEMORY` and
 /// `cache_size = -16000` -- and nobody noticed because a missing pragma does not fail,
 /// it just quietly does the slow thing. With `temp_store` left at its FILE default, every
@@ -421,7 +444,8 @@ fn test_pragma_baseline_matches_the_storage_contract() {
     assert_eq!(
         small
             .conn()
-            .query_row("PRAGMA cache_size", [], |r| r.get::<_, rusqlite::types::Value>(0))
+            .query_row("PRAGMA cache_size", [], |r| r
+                .get::<_, rusqlite::types::Value>(0))
             .map(|v| format!("{:?}", v))
             .unwrap_or_default(),
         "Integer(-2000)"
@@ -492,19 +516,30 @@ fn test_embedding_dimension_locks_and_rejects_mismatch() {
         .unwrap();
     assert_eq!(n, 1);
     assert_eq!(store.locked_embedding_dim(model).unwrap(), Some(4));
-    assert_eq!(store.get_meta("embedding_dim").unwrap().as_deref(), Some("4"));
+    assert_eq!(
+        store.get_meta("embedding_dim").unwrap().as_deref(),
+        Some("4")
+    );
 
     // A mismatched vector dimension for the same model must be rejected.
     let err = store
         .insert_embeddings_batch(model, &[(vec![4, 5, 6], vec![1.0, 0.0])])
         .unwrap_err();
-    assert!(err.to_string().contains("dimension mismatch"), "got {}", err);
+    assert!(
+        err.to_string().contains("dimension mismatch"),
+        "got {}",
+        err
+    );
 
     // Non-finite values must also be rejected.
     let err_nan = store
         .insert_embeddings_batch(model, &[(vec![7, 8, 9], vec![f32::NAN, 0.0, 0.0, 0.0])])
         .unwrap_err();
-    assert!(err_nan.to_string().contains("NaN or Inf"), "got {}", err_nan);
+    assert!(
+        err_nan.to_string().contains("NaN or Inf"),
+        "got {}",
+        err_nan
+    );
 
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
@@ -526,7 +561,9 @@ fn test_path_prefix_escapes_wildcards_and_respects_directory_boundary() {
            (40, 4, 'src/axb/mod.rs', 'beta', X'40', 1, 1, 4, 'beta', 'beta');"
     ).unwrap();
 
-    let fts_ace = store.fts_search("\"alpha\"", Some("crates/ace"), 10).unwrap();
+    let fts_ace = store
+        .fts_search("\"alpha\"", Some("crates/ace"), 10)
+        .unwrap();
     assert_eq!(fts_ace.len(), 1);
     assert_eq!(fts_ace[0].0.rel_path, "crates/ace/lib.rs");
 
@@ -565,7 +602,11 @@ fn test_batched_fetch_matches_per_id_and_tolerates_missing_ids() {
     assert!(store.get_symbols_by_ids(&[]).unwrap().is_empty());
 
     let all = store.get_chunks_by_ids(&[10, 11, 999]).unwrap();
-    assert_eq!(all.len(), 2, "an id that no longer exists is absent, not an error");
+    assert_eq!(
+        all.len(),
+        2,
+        "an id that no longer exists is absent, not an error"
+    );
     for id in [10i64, 11] {
         let single = store.get_chunk_by_id(id).unwrap().unwrap();
         let batched = &all[&id];
@@ -611,7 +652,11 @@ fn test_batched_fetch_spans_parameter_batches() {
     drop(stmt);
 
     let fetched = store.get_chunks_by_ids(&ids).unwrap();
-    assert_eq!(fetched.len(), ids.len(), "1200 ids exceed the 500-per-statement cap");
+    assert_eq!(
+        fetched.len(),
+        ids.len(),
+        "1200 ids exceed the 500-per-statement cap"
+    );
 
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
@@ -718,7 +763,10 @@ fn test_embedding_text_without_a_parent_keeps_the_file_only_breadcrumb() {
     texts.sort_unstable();
     assert_eq!(
         texts,
-        vec!["// File: src/top.rs\n// note", "// File: src/top.rs\nfn top() {}"],
+        vec![
+            "// File: src/top.rs\n// note",
+            "// File: src/top.rs\nfn top() {}"
+        ],
         "the fallback must be the same on both paths"
     );
 

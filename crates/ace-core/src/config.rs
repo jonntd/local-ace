@@ -15,7 +15,6 @@ pub struct AceConfig {
     pub git: GitConfig,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
@@ -261,14 +260,26 @@ pub fn forbidden_root_reason(
         RootPlatform::Unix => (
             canonical.to_string(),
             "/",
-            vec!["/", "/usr", "/etc", "/var", "/tmp", "/System", "/Applications"],
+            vec![
+                "/",
+                "/usr",
+                "/etc",
+                "/var",
+                "/tmp",
+                "/System",
+                "/Applications",
+            ],
         ),
         RootPlatform::Windows => {
             let stripped = canonical.strip_prefix(VERBATIM_PREFIX).unwrap_or(canonical);
             (
                 stripped.to_ascii_lowercase(),
                 "\\",
-                vec!["c:\\windows", "c:\\program files", "c:\\program files (x86)"],
+                vec![
+                    "c:\\windows",
+                    "c:\\program files",
+                    "c:\\program files (x86)",
+                ],
             )
         }
     };
@@ -461,8 +472,15 @@ pub fn ensure_git_info_exclude(workspace_root: &Path) {
         return;
     }
     if let Ok(content) = std::fs::read_to_string(&exclude_path) {
-        if !content.lines().any(|l| l.trim() == ".local-ace/" || l.trim() == ".local-ace") {
-            let sep = if content.ends_with('\n') || content.is_empty() { "" } else { "\n" };
+        if !content
+            .lines()
+            .any(|l| l.trim() == ".local-ace/" || l.trim() == ".local-ace")
+        {
+            let sep = if content.ends_with('\n') || content.is_empty() {
+                ""
+            } else {
+                "\n"
+            };
             let updated = format!("{}{}.local-ace/\n", content, sep);
             let _ = std::fs::write(&exclude_path, updated);
         }
@@ -864,7 +882,6 @@ fn parse_list(raw: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
-
     /// Environment variables are process-global, so every test that sets one holds this lock.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -897,7 +914,10 @@ mod tests {
                 let dir = temp_dir("nonfinite");
                 let cfg = load_config(&dir);
                 let d = AceConfig::default();
-                assert_eq!(cfg.retrieval.rrf_k, d.retrieval.rrf_k, "NaN rrf_k must fall back");
+                assert_eq!(
+                    cfg.retrieval.rrf_k, d.retrieval.rrf_k,
+                    "NaN rrf_k must fall back"
+                );
                 assert_eq!(
                     cfg.retrieval.max_semantic_weight, d.retrieval.max_semantic_weight,
                     "inf weight ceiling must fall back"
@@ -931,7 +951,10 @@ mod tests {
         let cfg = load_config(&dir);
         let d = AceConfig::default();
         assert_eq!(cfg.retrieval.rrf_k, d.retrieval.rrf_k);
-        assert_eq!(cfg.retrieval.max_semantic_weight, d.retrieval.max_semantic_weight);
+        assert_eq!(
+            cfg.retrieval.max_semantic_weight,
+            d.retrieval.max_semantic_weight
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -980,7 +1003,10 @@ mod tests {
         // And it reaches the index path, which is the only reason anyone sets it.
         let ws = std::env::temp_dir().join("ace_cfg_env_short");
         let (db, _) = resolve_index_paths(&ws, &cfg);
-        assert!(!db.starts_with(&ws), "short form must take effect downstream");
+        assert!(
+            !db.starts_with(&ws),
+            "short form must take effect downstream"
+        );
     }
 
     #[test]
@@ -989,7 +1015,10 @@ mod tests {
             &[
                 ("LOCAL_ACE_RETRIEVAL_ENABLE_RERANK", "true"),
                 ("LOCAL_ACE_RETRIEVAL_ENABLE_PATH_COMPRESSION", "0"),
-                ("LOCAL_ACE_WORKSPACE_EXTRA_IGNORE_GLOBS", "**/vendor/**; **/gen/**"),
+                (
+                    "LOCAL_ACE_WORKSPACE_EXTRA_IGNORE_GLOBS",
+                    "**/vendor/**; **/gen/**",
+                ),
             ],
             || {
                 let mut cfg = AceConfig::default();
@@ -999,7 +1028,10 @@ mod tests {
         );
         assert!(cfg.retrieval.enable_rerank);
         assert!(!cfg.retrieval.enable_path_compression);
-        assert_eq!(cfg.workspace.extra_ignore_globs, vec!["**/vendor/**", "**/gen/**"]);
+        assert_eq!(
+            cfg.workspace.extra_ignore_globs,
+            vec!["**/vendor/**", "**/gen/**"]
+        );
     }
 
     /// A bad value must not take the setting down with it, and must not pass silently either.
@@ -1016,7 +1048,10 @@ mod tests {
                 (cfg, warnings)
             },
         );
-        assert_eq!(cfg.sync.debounce_ms, 1800, "default must survive a bad value");
+        assert_eq!(
+            cfg.sync.debounce_ms, 1800,
+            "default must survive a bad value"
+        );
         assert!(cfg.git.enabled);
         assert_eq!(warnings.len(), 2, "{:?}", warnings);
         assert!(warnings[0].contains("LOCAL_ACE_SYNC_DEBOUNCE_MS"));
@@ -1060,7 +1095,11 @@ mod tests {
         assert_eq!(messages.len(), 1, "{:?}", messages);
         assert!(messages[0].contains("[ERR_CONFIG]"), "{:?}", messages);
         for valid in EMBEDDING_PROVIDERS {
-            assert!(messages[0].contains(valid), "must list {valid}: {:?}", messages);
+            assert!(
+                messages[0].contains(valid),
+                "must list {valid}: {:?}",
+                messages
+            );
         }
     }
 
@@ -1079,7 +1118,12 @@ mod tests {
         cfg.embedding.provider = "openai_compatible".to_string();
         let messages = normalize_provider(&mut cfg);
         assert_eq!(cfg.embedding.provider, "openai_compat");
-        assert_eq!(messages.len(), 1, "the alias must be announced: {:?}", messages);
+        assert_eq!(
+            messages.len(),
+            1,
+            "the alias must be announced: {:?}",
+            messages
+        );
         assert!(messages[0].contains("alias"), "{:?}", messages);
     }
 
@@ -1090,31 +1134,45 @@ mod tests {
     fn test_windows_system_roots_are_refused() {
         let refused = [
             r"\\?\C:\Windows",
-            r"\\?\C:\WINDOWS",                        // case-insensitive filesystem
+            r"\\?\C:\WINDOWS", // case-insensitive filesystem
             r"\\?\C:\Program Files",
             r"\\?\C:\Program Files (x86)",
-            r"\\?\C:\",                               // bare drive root
-            r"\\?\D:\",                               // any drive, not just C:
-            "C:\\Windows",                            // canonicalize is expected, but be tolerant
+            r"\\?\C:\",    // bare drive root
+            r"\\?\D:\",    // any drive, not just C:
+            "C:\\Windows", // canonicalize is expected, but be tolerant
         ];
         for root in refused {
             let why = forbidden_root_reason(root, None, RootPlatform::Windows);
             assert!(why.is_some(), "{root} must be refused on Windows");
         }
         // A drive letter alone is not a root; a repo one level down is fine.
-        assert_eq!(forbidden_root_reason(r"\\?\C:\dev\repo", None, RootPlatform::Windows), None);
+        assert_eq!(
+            forbidden_root_reason(r"\\?\C:\dev\repo", None, RootPlatform::Windows),
+            None
+        );
     }
 
     #[test]
     fn test_windows_home_desktop_and_downloads_are_refused() {
         let home = r"\\?\C:\Users\dev";
-        for root in [r"\\?\C:\Users\dev", r"\\?\C:\Users\DEV\Desktop", r"\\?\C:\Users\dev\Downloads"] {
+        for root in [
+            r"\\?\C:\Users\dev",
+            r"\\?\C:\Users\DEV\Desktop",
+            r"\\?\C:\Users\dev\Downloads",
+        ] {
             let why = forbidden_root_reason(root, Some(home), RootPlatform::Windows);
-            assert!(why.is_some(), "{root} must be refused when it is the home or a dump folder");
+            assert!(
+                why.is_some(),
+                "{root} must be refused when it is the home or a dump folder"
+            );
         }
         // Other users' folders are not the caller's home.
         assert_eq!(
-            forbidden_root_reason(r"\\?\C:\Users\other\Desktop", Some(home), RootPlatform::Windows),
+            forbidden_root_reason(
+                r"\\?\C:\Users\other\Desktop",
+                Some(home),
+                RootPlatform::Windows
+            ),
             None
         );
     }
@@ -1126,8 +1184,14 @@ mod tests {
             assert!(why.is_some(), "{root} must be refused on Unix");
         }
         // Only exact matches: `/usr/local` and `/etcx` are legitimate roots.
-        assert_eq!(forbidden_root_reason("/usr/local", None, RootPlatform::Unix), None);
-        assert_eq!(forbidden_root_reason("/etcx", None, RootPlatform::Unix), None);
+        assert_eq!(
+            forbidden_root_reason("/usr/local", None, RootPlatform::Unix),
+            None
+        );
+        assert_eq!(
+            forbidden_root_reason("/etcx", None, RootPlatform::Unix),
+            None
+        );
     }
 
     /// PRD §3.1 item 2 sits above item 3, so the environment wins over the file.
@@ -1264,11 +1328,18 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
 
         std::fs::write(&global_path, "[embedding]\nprovider = \"local\"\n").unwrap();
-        std::fs::write(repo.join("local-ace.toml"), "[retrieval]\ndefault_top_k = \"not-a-number\"\n").unwrap();
+        std::fs::write(
+            repo.join("local-ace.toml"),
+            "[retrieval]\ndefault_top_k = \"not-a-number\"\n",
+        )
+        .unwrap();
 
         let cfg = load_config_layers_with_global(&repo, Some(&global_path));
         assert_eq!(cfg.embedding.provider, "local");
-        assert_eq!(cfg.retrieval.default_top_k, AceConfig::default().retrieval.default_top_k);
+        assert_eq!(
+            cfg.retrieval.default_top_k,
+            AceConfig::default().retrieval.default_top_k
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1324,9 +1395,9 @@ mod tests {
 
         ensure_git_info_exclude(&root);
 
-        let exclude = std::fs::read_to_string(root.join(".git").join("info").join("exclude")).unwrap();
+        let exclude =
+            std::fs::read_to_string(root.join(".git").join("info").join("exclude")).unwrap();
         assert!(exclude.contains(".local-ace/"), "got {exclude:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }

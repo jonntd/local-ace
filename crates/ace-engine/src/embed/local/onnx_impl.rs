@@ -185,10 +185,14 @@ fn configure_cuda_ep(
         .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(0);
     let mem_limit_mb = parse_cuda_mem_limit_mb(
-        std::env::var("LOCAL_ACE_ONNX_CUDA_MEM_LIMIT_MB").ok().as_deref(),
+        std::env::var("LOCAL_ACE_ONNX_CUDA_MEM_LIMIT_MB")
+            .ok()
+            .as_deref(),
     );
     let arena_mode = parse_cuda_arena_strategy(
-        std::env::var("LOCAL_ACE_ONNX_CUDA_ARENA_STRATEGY").ok().as_deref(),
+        std::env::var("LOCAL_ACE_ONNX_CUDA_ARENA_STRATEGY")
+            .ok()
+            .as_deref(),
     );
     let arena_strategy = match arena_mode {
         CudaArenaMode::SameAsRequested => ort::ep::ArenaExtendStrategy::SameAsRequested,
@@ -238,9 +242,7 @@ fn configure_coreml_ep(
         tracing::info!("LOCAL_ACE_ONNX_DEVICE=cpu; using CPUExecutionProvider");
         return Ok((builder, "CPUExecutionProvider"));
     }
-    let ep = ort::ep::CoreML::default()
-        .with_subgraphs(true)
-        .build();
+    let ep = ort::ep::CoreML::default().with_subgraphs(true).build();
     match ep.register(&mut builder) {
         Ok(()) => {
             tracing::info!("Registered CoreMLExecutionProvider for local-onnx");
@@ -288,10 +290,7 @@ pub(super) fn load(cfg: &EmbeddingConfig) -> AceResult<LocalEmbedder> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .map(|v| {
-            let h = v
-                .get("hidden_size")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(512) as usize;
+            let h = v.get("hidden_size").and_then(|x| x.as_u64()).unwrap_or(512) as usize;
             let m = v
                 .get("max_position_embeddings")
                 .and_then(|x| x.as_u64())
@@ -368,7 +367,10 @@ pub(super) fn load(cfg: &EmbeddingConfig) -> AceResult<LocalEmbedder> {
     let session = builder
         .commit_from_file(&files.model)
         .map_err(|e| AceError::Internal(format!("ORT model load failed: {}", e)))?;
-    let has_token_type_ids = session.inputs().iter().any(|i| i.name() == "token_type_ids");
+    let has_token_type_ids = session
+        .inputs()
+        .iter()
+        .any(|i| i.name() == "token_type_ids");
     let has_position_ids = session.inputs().iter().any(|i| i.name() == "position_ids");
 
     Ok(LocalEmbedder {
@@ -502,11 +504,8 @@ impl OnnxBackend {
         }
 
         let lengths: Vec<usize> = encodings.iter().map(|e| e.len()).collect();
-        let microbatches = plan_length_sorted_microbatches(
-            &lengths,
-            self.max_batch_size,
-            self.max_batch_tokens,
-        );
+        let microbatches =
+            plan_length_sorted_microbatches(&lengths, self.max_batch_size, self.max_batch_tokens);
 
         let mut ordered = vec![Vec::new(); encodings.len()];
         let mut session = self
