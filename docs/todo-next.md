@@ -1,6 +1,7 @@
 # Local-ACE 下一轮迭代 TODO（代码对齐版）
 
 > **更新日期**：2026-12-13（基于 `9f1b1b8` 及其上 13 个未提交改动重新核对）
+> **执行记录（2026-12-13）**：N2–N10 已全部本地验证通过——`cargo build`、`clippy -D warnings` 零警告、`cargo test --workspace` 331 全绿、`--no-default-features` 328 全绿、`bench incremental` 8 步 missing=0 ghost=0、固定语料 `bench recall` 新旧二进制对拍逐位一致（nDCG@10 0.609）。N1 的工作树拆分已完成（`2d42004`…`22a2c01`，含 EOL renormalize 与全仓 `cargo fmt --all` 独立提交）；**仅剩 remote 接入悬置：`git remote -v` 为空，需维护者提供远端 URL 后 `git remote add origin <url>` 并推送触发云端 CI**。
 > **定位**：给另一个 IDE / AI 助手直接执行的精简派单清单。每一项都已核对最新源码，**不再包含上一轮已完成的项目**（已完成项见文末归档表）。
 > **执行铁律**：
 > 1. 每完成一项单独提交一个原子 commit，不要再把几十个文件打成一个大包。
@@ -11,7 +12,7 @@
 
 ## P0：先止血，再改功能（必须最先做）
 
-### [~] N1. 清理 Git 工作树、隔离临时目录并接入远端备份（`.gitignore` 与清单归档已完成；commit 与 remote 待维护者批准/执行）
+### [~] N1. 清理 Git 工作树、隔离临时目录并接入远端备份（commit 拆分与 `.gitignore` 归档已完成；仅剩 remote 接入待维护者提供 URL）
 - **现状**：
   - `9f1b1b8` 之后工作树又堆了 13 个未提交修改文件（+1,244 行，主要是 A10–A12 的 `chunker.rs`/`resolver.rs`/`conn_pool.rs`/`bench.rs` 与文档）以及未跟踪目录 `.workbuddy/`。
   - `git remote -v` 为空，无任何远端备份，`.github/workflows/ci.yml` 从未在云端执行过。
@@ -23,7 +24,7 @@
   4. 在 `docs/todo-p1-p2.md` 文首加一行说明：历史审计执行记录归档于此，**后续派单统一以 `docs/todo-next.md` 为准**。
 - **验收标准**：`git status` 干净无未跟踪临时文件；每个 commit 职责单一。
 
-### [x] N2. 修复写线程共享 `current_thread` Runtime 隐患 + 解除 `drain_outbox` 同步全量阻塞（原 T4，代码已改待本地 `cargo test` 验证）
+### [x] N2. 修复写线程共享 `current_thread` Runtime 隐患 + 解除 `drain_outbox` 同步全量阻塞（原 T4，2026-12-13 已本地验证）
 - **涉及文件**：
   - `crates/ace-cli/src/conn_pool.rs`
   - `crates/ace-cli/src/mcp_server.rs`
@@ -39,7 +40,7 @@
   - 新增单测：模拟慢速/阻塞的 embedder 与 500 条 outbox 记录，验证 `serve` 启动与工具调用不会无限期卡死，且后台能逐步排空。
   - 新增单测或并发测试：主线程查询嵌入与写线程排空并发运行无死锁/panic。
 
-### [x] N3. 修复后台 Watcher 对账失败后永久不重试（原 T5，代码已改待本地 `cargo test` 验证）
+### [x] N3. 修复后台 Watcher 对账失败后永久不重试（原 T5，2026-12-13 已本地验证）
 - **涉及文件**：`crates/ace-engine/src/sync/watcher.rs`
 - **现状问题**：当 `runner.run()` 返回 `Err` 时，`committed = false`，`dirty` 标志不清除，但循环立刻回到无超时的 `worker.ready.wait(st)`。如果用户之后不再保存文件，这次失败的变更**永远不会自动重试**，索引静默陈旧。
 - **改动要求**：
@@ -52,7 +53,7 @@
 
 ## P1：CI 门禁与工程基线
 
-### [x] N4. 统一行尾、补齐 `--no-default-features` 与 `cargo fmt --check` CI 门禁（原 T8；`.gitattributes` 与 `.github/workflows/ci.yml` 已完成，待本地执行 `cargo fmt --all` 与门禁验证）
+### [x] N4. 统一行尾、补齐 `--no-default-features` 与 `cargo fmt --check` CI 门禁（原 T8；EOL renormalize、全仓 `cargo fmt --all` 独立提交与 CI 门禁均已完成并本地验证，fmt --check 零 diff）
 - **涉及文件**：
   - `.gitattributes`（新建）
   - `.github/workflows/ci.yml`
@@ -70,7 +71,7 @@
 
 > 当前全仓已有 7 个超过 1,100 行的文件（最大 `sqlite.rs` 2,390 行），此前迭代甚至出现过脚本误删 `pipeline.rs` 尾部的情况。以下拆分为**纯结构重构**，要求零行为变更、每个拆分单独成 PR/commit。
 
-### [x] N5. 拆分 `crates/ace-engine/src/storage/sqlite.rs`（原 2,532 行；已拆分为 `sqlite.rs` + `sqlite/{embeddings,graph,search,tests}.rs`，待本地 `cargo test` 验证）
+### [x] N5. 拆分 `crates/ace-engine/src/storage/sqlite.rs`（原 2,532 行；已拆分为 `sqlite.rs` + `sqlite/{embeddings,graph,search,tests}.rs`，2026-12-13 已本地验证）
 - **建议拆分**：转为 `crates/ace-engine/src/storage/sqlite/` 目录模块：
   - `mod.rs`：连接打开（读写/只读/缓存配置）、schema 初始化与版本门禁、meta_state
   - `index_write.rs`：文件/符号/块/边/outbox 的批量写入与删除
@@ -79,14 +80,14 @@
   - `tests.rs`（或保留在各子模块内）
 - **验收标准**：对外 `pub` API 签名零变更，313+ 单测全绿，单文件 ≤ 700 行。
 
-### [x] N6. 拆分 `crates/ace-cli/src/mcp_server.rs`（原 2,080 行，原 T6；已拆分为 `mcp_server.rs` + `mcp_server/{session,handlers,helpers,tests}.rs`，待本地 `cargo test` 验证）
+### [x] N6. 拆分 `crates/ace-cli/src/mcp_server.rs`（原 2,080 行，原 T6；已拆分为 `mcp_server.rs` + `mcp_server/{session,handlers,helpers,tests}.rs`，2026-12-13 已本地验证）
 - **建议拆分**：转为 `crates/ace-cli/src/mcp/` 目录模块：
   - `mod.rs` / `protocol.rs`：JSON-RPC stdio 帧读写、`server.log` + panic hook、`tools/list` schema
   - `session.rs`：`WorkspaceSession` 生命周期、`refresh_derived_state`、watcher/Tier B 轮询
   - `handlers.rs`：5 个 MCP 工具（`ace_search_codebase`、`ace_symbol_outline`、`ace_find_references`、`ace_related_files`、`ace_workspace_status`）的实现与直读逻辑
 - **验收标准**：`tools/list` 输出与 5 个工具返回文本逐字节一致，单测与 stdio 冒烟全绿。
 
-### [x] N7. 拆分 `resolver.rs`（原 2,249 行）与 `embed/local.rs`（原 1,814 行，原 T7；已拆分为目录子模块，待本地 `cargo test` 与 `--no-default-features` 验证）
+### [x] N7. 拆分 `resolver.rs`（原 2,249 行）与 `embed/local.rs`（原 1,814 行，原 T7；已拆分为目录子模块，2026-12-13 已本地验证，含 `--no-default-features`）
 - **建议拆分**：
   - `parse/resolver/`：拆为导入解析（`imports.rs`）、六级符号/调用边解析（`calls.rs`）、单测（`tests.rs`）。
   - `embed/local/`：拆为模型下载与缓存校验（`model_loader.rs`）、分词与输入构批（`tokenizer.rs`）、rten 推理与池化（`inference.rs`）。
@@ -111,7 +112,7 @@
   - **选项 B**：立项分段/流式 tree-sitter 解析改造，拆分独立技术方案。
 - **验收标准**：ADR 落盘且 PRD 与实现边界一致，不再保留“纸面达标、实测 4 倍超标”的悬空承诺。
 
-### [x] N10. （可选性能优化）`ReadPool` 真并发借出 + 消除启动双次 `reconcile`（代码与并发单测已完成，待本地 `cargo test` 验证）
+### [x] N10. （可选性能优化）`ReadPool` 真并发借出 + 消除启动双次 `reconcile`（代码与并发单测已完成，2026-12-13 已本地验证，`bench recall` 固定语料对拍逐位一致）
 - **现状**：
   1. `ReadPool::get()` 返回 `&SqliteStore`（非 `Sync`），只能单线程轮转，A3-PR3 的“lex ∥ sym ∥ hop 多线程并发查库”仍被此阻塞。
   2. `WorkspaceSession::open()` 启动时先在主线程跑一次 `reconcile_workspace`，起 watcher 后又经 `writer.reconcile()` 补跑一次。
