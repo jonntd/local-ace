@@ -21,11 +21,33 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Instant;
 
+const CLI_AFTER_HELP: &str = "\
+Quick Start:
+  local-ace index --root .                  Build or incrementally update the index
+  local-ace setup --root .                  Configure MCP clients (use --semantic on for local vectors)
+  local-ace doctor --root .                 Read-only check: DB integrity, edge resolution, latency
+  local-ace serve --root .                  Start stdio MCP server
+
+Code Analysis Commands (read-only):
+  local-ace impact --root .                 Check callers & tests affected by current git diff
+  local-ace impact --symbol foo --root .    Trace reverse callers of symbol `foo`
+  local-ace path entry leaf --root .        Find shortest static call path between two symbols
+  local-ace report --root . --top 10        Generate architecture overview (hubs & coupled pairs)
+
+Example Prompts for AI Coding Assistants (MCP):
+  - \"Use ace_codebase_search to find where workspace root validation happens.\"
+  - \"Use ace_symbol_outline to list symbols in crates/ace-cli/src/main.rs.\"
+  - \"Use ace_find_references on find_callers to inspect callers and git history.\"
+  - \"Use ace_related_files on src/storage/sqlite.rs to see coupled modules before editing.\"
+  - \"Use ace_workspace_status with sync_now to refresh the index after switching branches.\"
+";
+
 #[derive(Parser)]
 #[command(
     name = "local-ace",
     version,
-    about = "Local Augment-class Context Engine (Rust v2.2)"
+    about = "Local Augment-class Context Engine (Rust v2.2)",
+    after_help = CLI_AFTER_HELP
 )]
 struct Cli {
     #[command(subcommand)]

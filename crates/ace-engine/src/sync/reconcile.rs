@@ -532,7 +532,7 @@ pub fn is_ignored_rel_path(rel: &str) -> bool {
 /// ranking with text no human edits.
 fn is_ignored_artifact(rel: &str) -> bool {
     let path = rel.to_ascii_lowercase();
-    if path.ends_with(".lock")
+    path.ends_with(".lock")
         || path == "package-lock.json"
         || path.ends_with("/package-lock.json")
         || path == "pnpm-lock.yaml"
@@ -542,10 +542,6 @@ fn is_ignored_artifact(rel: &str) -> bool {
         || path.ends_with(".min.cjs")
         || path.ends_with(".map")
         || path.ends_with(".wasm")
-    {
-        return true;
-    }
-    false
 }
 
 /// A file the walk found that is not obviously unchanged.

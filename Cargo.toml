@@ -7,11 +7,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 # Release artifacts are published from here; update if the project moves.
-repository = "https://github.com/local-ace/local-ace"
+repository = "https://github.com/jonntd/local-ace"
 
 [workspace.dependencies]
 anyhow = "1.0"
