@@ -79,6 +79,9 @@ local-ace serve --root /path/to/repo
 | `local-ace serve [--root DIR] [--allow-unmarked-root]` | 启动 stdio JSON-RPC MCP 服务（显式 `--root` 时固定工作区，不随 `roots/list_changed` 切换） |
 | `local-ace setup [--root DIR] [--client NAME] [--enforce-tools] [--semantic on\|off] [--uninstall]` | 配置/卸载 MCP 客户端（`--enforce-tools` 安装广范围 grep 拦截钩子；`--semantic` 在全局配置中开关本地语义） |
 | `local-ace doctor [--root DIR]` | 只读诊断：SQLite `integrity_check`、目录可写性、hook 状态、边解析率、嵌入延迟 |
+| `local-ace impact [--root DIR] [--symbol NAME]... [--file PATH]... [--base REF] [--depth N] [--json]` | 只读变更影响面分析：按 git diff、文件或符号反向追踪受影响的调用方与测试文件（默认深度 2，上限 6） |
+| `local-ace path <FROM> <TO> [--root DIR] [--from-file PATH] [--depth N] [--json]` | 只读最短调用路径查询：查找两个符号间的调用链路，并标注整条路径的最弱一跳置信度（默认深度 6，上限 12） |
+| `local-ace report [--root DIR] [--top N] [--out FILE] [--json]` | 只读架构概览：输出索引统计、核心枢纽文件（Hub Files）与强耦合文件对 |
 | `local-ace import-scip <FILE> [--root DIR]` | 导入编译器级 SCIP dump，将精确调用边以置信度 `1.0` 写入图 |
 | `local-ace bench <SUBCMD>` | 基准与回归：`recall`（中英双语召回）、`hot`（热路径微基准）、`incremental`（增量与冷重建等价性）、`scip`（AST 级联对拍 SCIP） |
 | `local-ace hook ...` | 供客户端 PreToolUse 调用的拦截钩子（配合 `setup --enforce-tools`） |
@@ -91,6 +94,18 @@ local-ace bench recall --root .
 
 # 仅测冷查询（关闭默认 32 条搜索 LRU 缓存）
 LOCAL_ACE_RETRIEVAL_SEARCH_CACHE_ENTRIES=0 local-ace bench hot --root .
+
+# 分析当前未提交改动影响哪些调用方与测试文件
+local-ace impact --root .
+
+# 查某个符号的反向调用链并输出 JSON
+local-ace impact --root . --symbol find_callers --depth 2 --json
+
+# 查两个符号之间的最短调用路径
+local-ace path dispatch_tool find_callers --root .
+
+# 输出项目架构概览（核心枢纽文件与强耦合文件对）
+local-ace report --root . --top 10
 
 # 卸载客户端配置
 local-ace setup --root /path/to/repo --uninstall

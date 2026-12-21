@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -51,19 +52,80 @@ jobs:
         run: cargo test --workspace --no-default-features
 
   release:
-    name: release artifact
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-latest
+    name: release (${{ matrix.label }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macos-arm64
+            bin: target/release/local-ace
+            archive: local-ace-macos-arm64.tar.gz
+          - os: ubuntu-latest
+            label: linux-x86_64
+            bin: target/release/local-ace
+            archive: local-ace-linux-x86_64.tar.gz
+          - os: windows-latest
+            label: windows-x86_64
+            bin: target/release/local-ace.exe
+            archive: local-ace-windows-x86_64.zip
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release
+          shared-key: release-${{ matrix.label }}
+
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --bin local-ace
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.bin }}" dist/local-ace
+          chmod +x dist/local-ace
+          tar -czf "${{ matrix.archive }}" -C dist local-ace
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "${{ matrix.bin }}" "dist/local-ace.exe"
+          Compress-Archive -Path "dist/local-ace.exe" -DestinationPath "${{ matrix.archive }}" -Force
+
       - uses: actions/upload-artifact@v4
         with:
-          name: local-ace-${{ github.ref_name }}
-          path: target/release/local-ace
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
           if-no-files-found: error
+
+  publish-release:
+    name: publish GitHub Release
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* --generate-notes --title "$TAG"
+          fi

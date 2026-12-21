@@ -532,6 +532,15 @@ fn walk_tree_depth(
 
         if entry.mode().is_tree() {
             if changed {
+                // A path that used to be a file and is now a directory: the old file was
+                // deleted, so record it before descending into the new subtree.
+                if old_oid.is_some() && !old_was_tree {
+                    if out.len() >= MAX_PATHS_PER_COMMIT {
+                        *overflow = true;
+                        return Ok(());
+                    }
+                    out.push(path.clone());
+                }
                 let new_sub = repo
                     .find_tree(oid)
                     .map_err(|e| AceError::Internal(format!("git tree lookup failed: {e}")))?;
@@ -1021,6 +1030,60 @@ mod tests {
                 "src/legacy/sub/y.rs".to_string(),
                 "src/legacy/x.rs".to_string()
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path that was a file and becomes a directory in the same commit must still be
+    /// reported as changed: the old file path was deleted, and omitting it dropped it from
+    /// `git_decision_files` and from every co-change pair of that commit.
+    #[test]
+    fn test_a_file_replaced_by_a_directory_keeps_the_old_file_path() {
+        let Some(dir) = git_repo("file_to_dir") else {
+            eprintln!("git unavailable, skipping");
+            return;
+        };
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .expect("git command failed")
+        };
+        std::fs::write(dir.join("src/legacy"), "pub fn old() {}\n").unwrap();
+        assert!(git(&["add", "-A"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "feat: add legacy file"])
+            .status
+            .success());
+
+        assert!(std::fs::remove_file(dir.join("src/legacy")).is_ok());
+        std::fs::create_dir_all(dir.join("src/legacy")).unwrap();
+        std::fs::write(dir.join("src/legacy/child.rs"), "pub fn child() {}\n").unwrap();
+        assert!(git(&["add", "-A"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "fix: turn legacy into dir"])
+            .status
+            .success());
+
+        let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
+        scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
+
+        let mut stmt = store
+            .conn()
+            .prepare(
+                "SELECT df.rel_path FROM git_decision_files df
+                 JOIN git_decisions d ON d.commit_hash = df.commit_hash
+                 WHERE d.subject = 'fix: turn legacy into dir'
+                 ORDER BY df.rel_path",
+            )
+            .unwrap();
+        let files: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            files,
+            vec!["src/legacy".to_string(), "src/legacy/child.rs".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

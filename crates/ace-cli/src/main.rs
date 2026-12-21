@@ -1,7 +1,10 @@
 mod bench;
+mod call_path;
 mod conn_pool;
 mod hook;
+mod impact;
 mod mcp_server;
+mod report;
 mod setup;
 
 use ace_core::config::{
@@ -81,6 +84,62 @@ enum Commands {
     Doctor {
         #[arg(long, default_value = ".")]
         root: PathBuf,
+    },
+    /// Show callers and likely tests affected by changed files or symbols.
+    Impact {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        allow_unmarked_root: bool,
+        /// Seed symbol name(s) to trace callers from (repeatable).
+        #[arg(long = "symbol")]
+        symbols: Vec<String>,
+        /// Seed relative file path(s) to trace callers from (repeatable).
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Git base ref for changed files (e.g. HEAD~1 or main). Defaults to HEAD when no seeds are given.
+        #[arg(long)]
+        base: Option<String>,
+        /// Maximum reverse call-graph hops to traverse (1..=6, default 2).
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        /// Emit structured JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find the shortest call path from one symbol to another.
+    Path {
+        from: String,
+        to: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        allow_unmarked_root: bool,
+        /// Optional relative file path to disambiguate `<from>`.
+        #[arg(long)]
+        from_file: Option<String>,
+        /// Maximum call-graph hops to traverse (1..=12, default 6).
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
+        /// Emit structured JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a read-only Markdown or JSON architecture overview from the index.
+    Report {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        allow_unmarked_root: bool,
+        /// Number of hub files and coupled pairs to show (1..=100, default 10).
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Optional output file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit structured JSON instead of Markdown.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -568,6 +627,59 @@ fn main() -> Result<()> {
                 pct(stats.edges_method_resolved, stats.edges_method),
             );
             println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+        Commands::Impact {
+            root,
+            allow_unmarked_root,
+            symbols,
+            files,
+            base,
+            depth,
+            json,
+        } => {
+            impact::run_impact(impact::ImpactArgs {
+                root: &root,
+                allow_unmarked_root,
+                symbols: &symbols,
+                files: &files,
+                base: base.as_deref(),
+                depth,
+                json,
+            })?;
+        }
+        Commands::Path {
+            from,
+            to,
+            root,
+            allow_unmarked_root,
+            from_file,
+            depth,
+            json,
+        } => {
+            call_path::run_call_path(call_path::CallPathArgs {
+                root: &root,
+                allow_unmarked_root,
+                from: &from,
+                to: &to,
+                from_file: from_file.as_deref(),
+                depth,
+                json,
+            })?;
+        }
+        Commands::Report {
+            root,
+            allow_unmarked_root,
+            top,
+            out,
+            json,
+        } => {
+            report::run_report(report::ReportArgs {
+                root: &root,
+                allow_unmarked_root,
+                top,
+                out: out.as_deref(),
+                json,
+            })?;
         }
     }
     Ok(())
