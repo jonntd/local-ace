@@ -156,6 +156,16 @@ CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id);
 -- scans the whole edge table once per level.
 CREATE INDEX IF NOT EXISTS idx_edges_unresolved ON edges(dst_name_hint)
     WHERE dst_symbol_id IS NULL;
+-- The stale-AST repair sweep in `reconcile.rs` must find every edge the FK cascade
+-- orphaned (confidence > 0 with a NULL target). Without this partial index that sweep
+-- walks all ~3.9M NULL-`dst_symbol_id` entries of `idx_edges_dst_sym` -- measured
+-- ~0.4 s CPU warm, ~2.4 s cold at 30k files, on every single-file reconcile. The
+-- index holds only the orphans (empty in steady state), so the sweep becomes a
+-- no-op probe; `INDEXED BY` pins it because the planner otherwise prefers the
+-- dst_sym index, whose NULL run is the very thing being swept.
+CREATE INDEX IF NOT EXISTS idx_edges_stale_ast ON edges(confidence)
+    WHERE dst_symbol_id IS NULL AND confidence > 0.0
+      AND source NOT IN ('scip', 'import');
 
 CREATE TABLE IF NOT EXISTS git_decisions (
     commit_hash TEXT PRIMARY KEY,
@@ -237,6 +247,12 @@ fn path_prefix_filters(prefix: &str) -> (String, String) {
     while normalised.starts_with("./") {
         normalised.replace_range(..2, "");
     }
+    // A bare `.` (or `.\`, now `.` after the separator normalisation) means the current
+    // directory, i.e. the whole repo. Without this it stayed the literal prefix `.`, which no
+    // `rel_path` starts with, so the most natural "search everything" spelling returned nothing.
+    if normalised == "." {
+        normalised.clear();
+    }
     let trimmed = normalised
         .trim_start_matches('/')
         .trim_end_matches('/')
@@ -255,7 +271,12 @@ fn path_prefix_filters(prefix: &str) -> (String, String) {
 /// columns from an existing file, so a version-2 index keeps them and every statement that
 /// names them would still work -- which is exactly why the version has to move: without it a
 /// stale index would look current while carrying a shape this build no longer describes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+///
+/// Bumped to 4 when the partial index `idx_edges_stale_ast` was added: the stale-AST
+/// repair sweep in `reconcile.rs` is pinned to it with `INDEXED BY`, so a version-3
+/// database (without the index) would make every reconcile fail its own UPDATE.
+/// Rebuild with `index --force`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Row cap for one `find_callers` / `find_callees` query.
 ///
@@ -305,15 +326,65 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(db_path: &Path) -> AceResult<Self> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let conn = Connection::open(db_path).map_err(|e| AceError::Storage(e.to_string()))?;
-        conn.execute_batch(SCHEMA_DDL)
-            .map_err(|e| AceError::Storage(e.to_string()))?;
         let store = Self {
             conn,
             stats_cache: std::cell::RefCell::new(None),
         };
+        // Set `busy_timeout` before the schema probe below so a brief concurrent write lock
+        // waits instead of failing immediately with SQLITE_BUSY and misreporting a missing
+        // schema version.
+        store
+            .conn
+            .execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        // The version gate runs *before* the DDL. `SCHEMA_DDL` is additive (`IF NOT
+        // EXISTS`), so running it first grafted the current build's tables onto an
+        // old-version database and only then rejected it -- leaving a half-migrated file
+        // behind the hard error that `index --force` exists to produce from a clean state.
+        // Only a database with none of our tables may proceed ungated: that is either a
+        // fresh file (the DDL plus the stamp below turns it into a versioned index) or a
+        // foreign one (it already has tables, so the gate below refuses it).
+        let has_our_tables: bool = store
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master
+                  WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+                  LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| AceError::Storage(e.to_string()))?
+            .is_some();
+        if has_our_tables {
+            let versioned: bool = store
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master
+                      WHERE type = 'table' AND name = 'meta_state'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|e| AceError::Storage(e.to_string()))?
+                .is_some();
+            if !versioned {
+                return Err(AceError::Storage(format!(
+                    "Index has tables but no schema_version (this build expects {}); run `local-ace index --force` to rebuild.",
+                    CURRENT_SCHEMA_VERSION
+                )));
+            }
+            store.check_schema_version()?;
+        }
+        store
+            .conn
+            .execute_batch(SCHEMA_DDL)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
         store.ensure_schema_version()?;
         Ok(store)
     }
@@ -401,7 +472,9 @@ impl SqliteStore {
             .prepare("SELECT id FROM chunks ORDER BY id LIMIT ?1")
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| r.get::<_, i64>(0))
+            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                r.get::<_, i64>(0)
+            })
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -420,7 +493,9 @@ impl SqliteStore {
             )
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -504,11 +579,18 @@ impl SqliteStore {
     /// full scans of `edges`. It was being called on *every* tool invocation just to ask
     /// "is this empty?", which cost ~124 ms per search on a 450k-edge graph.
     pub fn is_empty(&self) -> AceResult<bool> {
-        let has_chunk: Option<i64> = self
+        // `query_row` answers `QueryReturnedNoRows` for an empty `chunks` table, which is
+        // the normal "nothing indexed" case. Every other error used to be flattened into
+        // that same `Ok(true)` by `.ok()`, so a broken or locked index answered "empty" and
+        // callers reported `[ERR_INDEX_BUILDING]` instead of the real failure.
+        match self
             .conn
-            .query_row("SELECT 1 FROM chunks LIMIT 1", [], |r| r.get(0))
-            .ok();
-        Ok(has_chunk.is_none())
+            .query_row("SELECT 1 FROM chunks LIMIT 1", [], |r| r.get::<_, i64>(0))
+        {
+            Ok(_) => Ok(false),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
+            Err(e) => Err(AceError::Storage(e.to_string())),
+        }
     }
 
     /// Fingerprint of everything [`Self::compute_stats`] reads.
@@ -518,43 +600,24 @@ impl SqliteStore {
     /// without touching `files`). Counting `edges` is a covering scan of one integer column,
     /// which is why it is affordable here but not a substitute for the cached answer.
     fn stats_fingerprint(&self) -> AceResult<String> {
-        // Every table `compute_stats` counts has to appear here. It used to cover only `files`
-        // and `edges`, so draining the outbox -- which fills `embedding_cache` and empties
-        // `outbox_events` -- or scanning git history left the fingerprint untouched and
-        // `ace_workspace_status` kept reporting the pre-drain numbers until something happened
-        // to add a file.
+        // O(1) invalidation key:
+        // - `PRAGMA data_version` increments whenever any *other* connection commits (including
+        //   the watcher thread or external `local-ace index`), catching every table and even
+        //   in-place updates that preserve row counts and `MAX(id)`.
+        // - `total_changes()` increments on every INSERT/UPDATE/DELETE executed on *this*
+        //   connection (including in-place `UPDATE edges` that the old count-based key missed).
         //
-        // `chunks` is in here for a second reason: `MAX(files.indexed_at)` has one-second
-        // resolution, so an in-place edit that keeps the file and edge counts the same could
-        // land in the same second and go unnoticed. Any rewritten file deletes and reinserts
-        // its chunks, which raises `MAX(chunks.id)`.
-        //
-        // `PRAGMA data_version` catches commits from a *different* connection, which is how the
-        // watcher thread writes while a tool call reads.
-        //
-        // Cost is not a concern: measured on a 25 796-chunk index this is 0.045 ms against
-        // 0.042 ms for the old two-table version, versus 0.085 ms for a single `COUNT(*)` in
-        // `compute_stats`.
+        // Measured on ZCodium (18.6k files / 818k edges): the old multi-table COUNT/MAX scan
+        // took ~444 ms cold (~3.8 ms warm); this takes 0.007 ms.
         let data_version: i64 = self
             .conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(|e| AceError::Storage(e.to_string()))?;
-        self.conn
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM files) || ':' ||
-                        (SELECT COALESCE(MAX(indexed_at), 0) FROM files) || ':' ||
-                        (SELECT COUNT(*) FROM edges) || ':' ||
-                        (SELECT COALESCE(MAX(id), 0) FROM edges) || ':' ||
-                        (SELECT COUNT(*) FROM chunks) || ':' ||
-                        (SELECT COALESCE(MAX(id), 0) FROM chunks) || ':' ||
-                        (SELECT COUNT(*) FROM embedding_cache) || ':' ||
-                        (SELECT COUNT(*) FROM outbox_events) || ':' ||
-                        (SELECT COUNT(*) FROM git_decisions) || ':' ||
-                        ?1",
-                params![data_version],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|e| AceError::Storage(e.to_string()))
+        let total_changes: i64 = self
+            .conn
+            .query_row("SELECT total_changes()", [], |r| r.get(0))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(format!("{data_version}:{total_changes}"))
     }
 
     /// Workspace counters, memoised on [`Self::stats_fingerprint`].
@@ -590,44 +653,65 @@ impl SqliteStore {
         embedding_provider: &str,
         dirty_files: usize,
     ) -> AceResult<WorkspaceStats> {
-        let count = |table: &str| -> usize {
-            self.conn
-                .query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .unwrap_or(0) as usize
+        // These used to be `unwrap_or(0)`, which turned a broken connection or a missing
+        // table into a fully "healthy" report of zeros -- `doctor` would print
+        // `files: 0, chunks: 0, integrity ok` for a database it could not actually read, and
+        // the caller had no way to tell that apart from an empty index. `compute_stats`
+        // already returns `AceResult`; this makes that channel real.
+        let count = |table: &str| -> AceResult<usize> {
+            let sql = format!("SELECT COUNT(*) FROM {}", table);
+            let n: i64 = self
+                .conn
+                .query_row(&sql, [], |r| r.get(0))
+                .map_err(|e| AceError::Storage(format!("{}: {}", sql, e)))?;
+            Ok(n as usize)
         };
-        let scip_edges = self
+        // Fold all 8 edge counters into one sequential pass over `edges` instead of 8 separate
+        // table/index scans (measured on ZCodium's 818k edges: ~1,136 ms -> ~243 ms, exact same
+        // counts). File-level import edges (`source='import'`) are excluded from the bare trio:
+        // they exist only once their import resolved, so counting them as "bare, unresolved"
+        // would report repair work that never happens.
+        let (
+            total_edges,
+            scip_edges,
+            edges_resolved,
+            edges_bare,
+            edges_bare_resolvable,
+            edges_bare_resolved,
+            edges_method,
+            edges_method_resolved,
+        ): (usize, usize, usize, usize, usize, usize, usize, usize) = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM edges WHERE source = 'scip'",
+                "SELECT
+                     COUNT(*),
+                     COALESCE(SUM(CASE WHEN source = 'scip' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN dst_symbol_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN receiver_hint IS NULL AND source <> 'import' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN receiver_hint IS NULL AND source <> 'import'
+                                        AND EXISTS (SELECT 1 FROM symbols s WHERE s.name = edges.dst_name_hint)
+                                       THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN receiver_hint IS NULL AND source <> 'import'
+                                        AND dst_symbol_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN receiver_hint IS NOT NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN receiver_hint IS NOT NULL AND dst_symbol_id IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM edges",
                 [],
-                |r| r.get::<_, i64>(0),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as usize,
+                        r.get::<_, i64>(1)? as usize,
+                        r.get::<_, i64>(2)? as usize,
+                        r.get::<_, i64>(3)? as usize,
+                        r.get::<_, i64>(4)? as usize,
+                        r.get::<_, i64>(5)? as usize,
+                        r.get::<_, i64>(6)? as usize,
+                        r.get::<_, i64>(7)? as usize,
+                    ))
+                },
             )
-            .unwrap_or(0) as usize;
-        let scalar = |sql: &str| -> usize {
-            self.conn
-                .query_row(sql, [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0) as usize
-        };
-        // Split by call shape. `to_string()` has no definition in this workspace and never
-        // will, so counting it as an unresolved edge understates the graph by a wide
-        // margin: on this repo the headline rate is 17% while bare calls -- the ones that
-        // *can* resolve locally -- are at 58%.
-        let edges_resolved = scalar("SELECT COUNT(*) FROM edges WHERE dst_symbol_id IS NOT NULL");
-        let edges_bare = scalar("SELECT COUNT(*) FROM edges WHERE receiver_hint IS NULL");
-        let edges_bare_resolvable = scalar(
-            "SELECT COUNT(*) FROM edges e WHERE e.receiver_hint IS NULL
-             AND EXISTS (SELECT 1 FROM symbols s WHERE s.name = e.dst_name_hint)",
-        );
-        let edges_bare_resolved = scalar(
-            "SELECT COUNT(*) FROM edges WHERE receiver_hint IS NULL AND dst_symbol_id IS NOT NULL",
-        );
-        let edges_method = scalar("SELECT COUNT(*) FROM edges WHERE receiver_hint IS NOT NULL");
-        let edges_method_resolved = scalar(
-            "SELECT COUNT(*) FROM edges WHERE receiver_hint IS NOT NULL AND dst_symbol_id IS NOT NULL",
-        );
-        let total_chunks = count("chunks");
+            .map_err(|e| AceError::Storage(format!("computing edge stats: {}", e)))?;
+        let total_chunks = count("chunks")?;
         let tier = if total_chunks >= 20_000 {
             "tier_b_partitioned_ann"
         } else {
@@ -636,11 +720,11 @@ impl SqliteStore {
         Ok(WorkspaceStats {
             workspace_root: workspace_root.to_string(),
             storage_tier: tier.to_string(),
-            total_files: count("files"),
-            total_symbols: count("symbols"),
+            total_files: count("files")?,
+            total_symbols: count("symbols")?,
             total_chunks,
-            cached_embeddings: count("embedding_cache"),
-            total_edges: count("edges"),
+            cached_embeddings: count("embedding_cache")?,
+            total_edges,
             scip_edges,
             edges_resolved,
             edges_bare,
@@ -648,10 +732,10 @@ impl SqliteStore {
             edges_bare_resolved,
             edges_method,
             edges_method_resolved,
-            git_decisions: count("git_decisions"),
+            git_decisions: count("git_decisions")?,
             embedding_provider: embedding_provider.to_string(),
             dirty_files,
-            outbox_pending: count("outbox_events"),
+            outbox_pending: count("outbox_events")?,
         })
     }
 }

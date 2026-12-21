@@ -113,10 +113,22 @@ impl LocalEmbedder {
 /// Resolve local model cache directory: `<cache>/local-ace/models/<sanitized_model_id>`.
 pub fn resolve_model_cache_dir(model_id: &str) -> PathBuf {
     let safe_name = model_id.replace(['/', '\\', ':'], "_");
+    // An empty variable value is not a directory: `XDG_CACHE_HOME=` used to become an
+    // empty `PathBuf`, and the models landed in whatever the current directory was --
+    // the same "empty means unset" rule the config layer already follows.
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
         .unwrap_or_else(std::env::temp_dir);
     base.join("local-ace").join("models").join(safe_name)
 }

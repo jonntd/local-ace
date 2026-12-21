@@ -73,10 +73,26 @@ pub(super) fn external_data_repo_name(candidate_name: &str) -> String {
     format!("{}_data", candidate_name)
 }
 
+/// Inactivity bound for HF downloads. The client already has a connect timeout, but
+/// without a read timeout a server that stalls mid-stream would hang `index` forever
+/// with no diagnostic -- this bounds each read, not the total transfer, so a slow but
+/// progressing download of a large model is never cut off.
+const DEFAULT_HF_READ_TIMEOUT_SECS: u64 = 120;
+
+pub(super) fn hf_read_timeout() -> std::time::Duration {
+    let secs = std::env::var("LOCAL_ACE_HF_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_HF_READ_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
 fn build_hf_http_client() -> AceResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("local-ace/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(30));
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(hf_read_timeout());
 
     let no_proxy = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
@@ -123,6 +139,38 @@ fn hf_endpoint() -> String {
         .unwrap_or_else(|| "https://huggingface.co".to_string())
 }
 
+fn fetch_optional_hf_file(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model_id: &str,
+    rel_path: &str,
+    cache_dir: &Path,
+) -> AceResult<Option<PathBuf>> {
+    let dst = cache_dir.join(rel_path);
+    // A real cached artifact always wins over a stale absence marker.
+    if dst.is_file()
+        && std::fs::metadata(&dst)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
+        return Ok(Some(dst));
+    }
+    let absent_marker = dst.with_file_name(format!(
+        "{}.absent",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+    ));
+    if absent_marker.is_file() {
+        return Ok(None);
+    }
+    let fetched = fetch_hf_file(client, endpoint, model_id, rel_path, cache_dir)?;
+    if fetched.is_none() {
+        // Remember confirmed 404s for optional sidecar files (e.g. `model_quantized.onnx_data`)
+        // so subsequent offline or warm startups do not repeat the network probe.
+        let _ = std::fs::write(&absent_marker, b"");
+    }
+    Ok(fetched)
+}
+
 fn fetch_hf_file(
     client: &reqwest::Client,
     endpoint: &str,
@@ -147,13 +195,15 @@ fn fetch_hf_file(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let client = client.clone();
     let part_name = format!(
-        "{}.part.{}",
+        "{}.part.{}.{}",
         dst.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("download"),
-        std::process::id()
+        std::process::id(),
+        PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let part = dst.with_file_name(part_name);
     let part_clone = part.clone();
@@ -210,7 +260,13 @@ fn fetch_hf_file(
         let _ = std::fs::remove_file(&part);
         return Ok(None);
     }
-    std::fs::rename(&part, &dst)?;
+    // A failed rename (destination is a directory, permissions, cross-device swap) used to
+    // return early with `?` and leave the complete `.part.<pid>` file next to the cache;
+    // nothing ever reads or cleans it up, so every retry leaked another model-sized file.
+    if let Err(e) = std::fs::rename(&part, &dst) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
     Ok(Some(dst))
 }
 
@@ -352,7 +408,7 @@ pub(super) fn resolve_onnx_files(model_id: &str) -> AceResult<OnnxModelFiles> {
         ))
     })?;
     let ext_repo_name = external_data_repo_name(candidate_name);
-    let data = fetch_hf_file(&client, &endpoint, model_id, &ext_repo_name, &cache_dir)?;
+    let data = fetch_optional_hf_file(&client, &endpoint, model_id, &ext_repo_name, &cache_dir)?;
 
     Ok(OnnxModelFiles {
         tokenizer,
@@ -360,4 +416,181 @@ pub(super) fn resolve_onnx_files(model_id: &str) -> AceResult<OnnxModelFiles> {
         data,
         config,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A download whose stream stalls mid-body must fail with an error instead of
+    /// hanging the whole `index` run forever -- the client's read timeout is the only
+    /// guard, and this test pins it to the env override so the suite stays fast.
+    #[test]
+    fn test_a_stalled_hf_download_times_out_instead_of_hanging() {
+        std::env::set_var("LOCAL_ACE_HF_READ_TIMEOUT_SECS", "1");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // Accept, answer the request with headers and half a body, then go quiet.
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut sock, &mut buf);
+            use std::io::Write as _;
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nContent-Type: application/octet-stream\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(&[0u8; 16]);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ace_hf_stall_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = build_hf_http_client().unwrap();
+        let started = std::time::Instant::now();
+        let res = fetch_hf_file(
+            &client,
+            &format!("http://127.0.0.1:{port}"),
+            "stub/model",
+            "model.onnx",
+            &dir,
+        );
+        std::env::remove_var("LOCAL_ACE_HF_READ_TIMEOUT_SECS");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "a stalled stream must not block for {elapsed:?}"
+        );
+        assert!(res.is_err(), "a stalled stream must surface an error");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.iter().all(|n| !n.contains(".part.")),
+            "a failed download must not leave its .part file behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Keep the stalled socket thread from outliving the test binary by forcing a
+        // drop path it can observe: nothing to join (it sleeps 30s), so just detach.
+        drop(server);
+    }
+
+    /// A finished download whose final rename fails (destination is a directory, permissions,
+    /// cross-device swap) must not leave its `.part.<pid>` file behind: nothing ever reads or
+    /// deletes it, so every retry leaks another full-size model artifact next to the cache.
+    #[test]
+    fn test_a_failed_rename_does_not_leave_the_part_file_behind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut sock, &mut buf);
+            use std::io::Write as _;
+            let body = b"onnx";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(body);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ace_hf_rename_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Destination exists as a directory: `rename(file, dir)` fails on every platform.
+        std::fs::create_dir_all(dir.join("model.onnx")).unwrap();
+
+        let client = build_hf_http_client().unwrap();
+        let res = fetch_hf_file(
+            &client,
+            &format!("http://127.0.0.1:{port}"),
+            "stub/model",
+            "model.onnx",
+            &dir,
+        );
+        server.join().unwrap();
+
+        assert!(res.is_err(), "renaming over a directory must fail");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.iter().all(|n| !n.contains(".part.")),
+            "a failed rename must not leave its .part file behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_optional_hf_file_caches_404_absence_without_reprobing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ace_hf_absent_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = build_hf_http_client().unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        assert!(
+            fetch_optional_hf_file(&client, &endpoint, "stub/m", "model.onnx_data", &dir)
+                .unwrap()
+                .is_none()
+        );
+        // Second call must hit the `.absent` marker and not connect again.
+        assert!(
+            fetch_optional_hf_file(&client, &endpoint, "stub/m", "model.onnx_data", &dir)
+                .unwrap()
+                .is_none()
+        );
+        server.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // If the real file later appears in cache, it wins over the marker.
+        let real = dir.join("model.onnx_data");
+        std::fs::write(&real, b"weights").unwrap();
+        assert_eq!(
+            fetch_optional_hf_file(&client, &endpoint, "stub/m", "model.onnx_data", &dir).unwrap(),
+            Some(real)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

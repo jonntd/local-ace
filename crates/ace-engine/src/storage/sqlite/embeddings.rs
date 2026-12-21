@@ -1,7 +1,7 @@
 use super::{format_chunk_for_embedding_scoped, SqliteStore};
 use crate::storage::simd::{decode_f16_bytes_to_u16, encode_f32_to_f16_bytes, MemoryVectorStore};
 use ace_core::error::{AceError, AceResult};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl SqliteStore {
@@ -65,23 +65,46 @@ impl SqliteStore {
             return Ok(0);
         }
         let dim_key = format!("embedding_dim:{}", model_id);
-        let mut locked_dim = self.locked_embedding_dim(model_id)?;
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
+        // Take an IMMEDIATE transaction before reading the locked dimension so two concurrent
+        // writers cannot both observe `None` and commit different dimensions for one model.
         let tx = self
             .conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| AceError::Storage(e.to_string()))?;
+        let mut locked_dim: Option<usize> = tx
+            .query_row(
+                "SELECT value FROM meta_state WHERE key = ?1",
+                params![&dim_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| AceError::Storage(e.to_string()))?
+            .and_then(|s| s.parse::<usize>().ok());
         let mut count = 0usize;
         for (hash, vec) in items {
+            // An empty vector is a malformed provider response, not a chunk to quietly
+            // skip: skipping left the outbox row in place (its hash never reached the
+            // cache), so every later run paid for the same broken chunk again, forever
+            // and without a diagnostic.
             if vec.is_empty() {
-                continue;
+                return Err(AceError::Storage(format!(
+                    "Embedding provider returned an empty vector for model '{}'; refusing to store it. Check the provider response or switch `embedding.model`.",
+                    model_id
+                )));
             }
             if !vec.iter().all(|x| x.is_finite()) {
                 return Err(AceError::Storage(
                     "Refusing to store embedding containing NaN or Inf".into(),
+                ));
+            }
+            let norm_sq: f64 = vec.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            if !norm_sq.is_finite() || norm_sq < 1e-12 {
+                return Err(AceError::Storage(
+                    "Refusing to store zero-norm or overflowing embedding".into(),
                 ));
             }
             let dim = vec.len();
@@ -128,7 +151,8 @@ impl SqliteStore {
                 "SELECT c.id, ec.dim, ec.vector_f16
                  FROM chunks c
                  JOIN embedding_cache ec
-                   ON ec.content_only_hash = c.content_only_hash AND ec.model_id = ?1",
+                   ON ec.content_only_hash = c.content_only_hash AND ec.model_id = ?1
+                 ORDER BY c.id ASC",
             )
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt
@@ -144,8 +168,15 @@ impl SqliteStore {
         let mut store = MemoryVectorStore::new(0);
         for r in rows {
             let (cid, dim, blob) = r.map_err(|e| AceError::Storage(e.to_string()))?;
+            if blob.len() != dim.saturating_mul(2) {
+                continue;
+            }
             let bits = decode_f16_bytes_to_u16(&blob);
-            if bits.len() == dim {
+            if bits.len() == dim
+                && bits
+                    .iter()
+                    .all(|&b| half::f16::from_bits(b).to_f32().is_finite())
+            {
                 store.upsert_f16_bits(cid, &bits);
             }
         }
@@ -167,6 +198,12 @@ impl SqliteStore {
     }
 
     /// Next queued chunks: `(chunk_id, content_only_hash, formatted_embedding_input)`.
+    ///
+    /// One row per `content_only_hash`: identical chunks (same content copied across
+    /// files, or re-chunked within one) used to be sent to the provider once per outbox
+    /// event in the same request, paying for the same text twice. The vector is keyed by
+    /// hash, so embedding it once and letting `clear_embedded_outbox` drop the duplicate
+    /// events covers every chunk it belongs to.
     pub fn take_outbox_batch(&self, limit: usize) -> AceResult<Vec<(i64, Vec<u8>, String)>> {
         let mut stmt = self
             .conn
@@ -178,6 +215,11 @@ impl SqliteStore {
                    -- identical text or their vectors land in different spaces (§8-5).
                    LEFT JOIN symbols s ON s.id = c.primary_symbol_id
                    LEFT JOIN symbols p ON p.id = s.parent_symbol_id
+                  WHERE o.seq = (
+                      SELECT MIN(o2.seq) FROM outbox_events o2
+                        JOIN chunks c2 ON c2.id = o2.chunk_id
+                       WHERE c2.content_only_hash = c.content_only_hash
+                  )
                   ORDER BY o.seq ASC
                   LIMIT ?1",
             )

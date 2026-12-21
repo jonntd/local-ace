@@ -120,13 +120,24 @@ fn make_signature(node: Node, bytes: &[u8]) -> String {
 }
 
 /// Splits on commas that are not nested inside `()`, `<>`, `[]`, `{}` or string literals.
-fn split_top_level(input: &str) -> Vec<&str> {
+///
+/// `apostrophe_opens_string` is false only for Rust, and it has to be a parameter rather than
+/// a heuristic: `'` is a string delimiter in Python, JS, Go, C/C++ and Java, but in Rust
+/// `&'a str` is a *lifetime*. Treating the lifetime as a quote swallowed every comma up to the
+/// next apostrophe -- `x: &'a str, y: &'b str` split into one parameter instead of two, so
+/// `infer_param_arity` reported arity 1 and the L3 receiver join, which orders candidates by
+/// arity, lost its discriminator. No local rule can tell `'a` from a one-char literal `'a'`
+/// without knowing the language, and Rust has no single-quoted strings to protect.
+fn split_top_level(input: &str, apostrophe_opens_string: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut prev = '\0';
     for (idx, ch) in input.char_indices() {
+        let prev_ch = prev;
+        prev = ch;
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -138,9 +149,15 @@ fn split_top_level(input: &str) -> Vec<&str> {
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            '"' => quote = Some(ch),
+            '\'' if apostrophe_opens_string => quote = Some(ch),
             '(' | '<' | '[' | '{' => depth += 1,
-            ')' | '>' | ']' | '}' => depth -= 1,
+            // `->` / `=>` end in `>` but are not closing brackets. Counting that `>` drove
+            // depth negative, so commas inside a return tuple (`Fn() -> (u8, u8)`) split
+            // one parameter into three. Clamping at zero also absorbs stray `>` in default
+            // expressions such as `int f(int x = a > b, int y = 0)`.
+            '>' if prev_ch != '-' && prev_ch != '=' => depth = (depth - 1).max(0),
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
             ',' if depth <= 0 => {
                 out.push(&input[start..idx]);
                 start = idx + 1;
@@ -152,9 +169,54 @@ fn split_top_level(input: &str) -> Vec<&str> {
     out
 }
 
-/// Returns the text between the first `(` and its matching `)`, ignoring string literals.
-fn param_list(sig: &str) -> Option<&str> {
-    let start = sig.find('(')?;
+/// Returns the text between the parameter list's `(` and its matching `)`, ignoring string
+/// literals.
+///
+/// The opening paren is the first one *outside* any `<...>`: a generic bound can contain one
+/// (`fn f<F: Fn(u8, u8)>(x: F)`), and taking the first `(` in the header made the bound's
+/// parameter list look like the function's -- reporting two parameters for a one-parameter
+/// function.
+fn param_list<'a>(lang: &str, sig: &'a str, apostrophe_opens_string: bool) -> Option<&'a str> {
+    let mut search_from = 0usize;
+    // Go methods put a receiver parameter list `(s *Store)` between `func` and the method
+    // name. Skip that first parenthesised group so we infer arity from the actual parameters.
+    if lang == "go" && sig.starts_with("func (") {
+        let mut depth = 0i32;
+        for (idx, ch) in sig.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        search_from = idx + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let slice = &sig[search_from..];
+    let mut angle = 0i32;
+    let mut start = None;
+    let mut prev = '\0';
+    for (idx, ch) in slice.char_indices() {
+        let prev_ch = prev;
+        prev = ch;
+        match ch {
+            '<' => angle += 1,
+            // `->` / `=>` inside a generic bound end in `>`, not the generic closer.
+            // Decrementing angle on it made `fn f<F: Fn() -> (u8, u8)>(x: F)` treat the
+            // bound's return tuple `(` as the function's parameter list.
+            '>' if angle > 0 && prev_ch != '-' && prev_ch != '=' => angle -= 1,
+            '(' if angle == 0 => {
+                start = Some(search_from + idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let start = start?;
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -170,7 +232,8 @@ fn param_list(sig: &str) -> Option<&str> {
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            '"' => quote = Some(ch),
+            '\'' if apostrophe_opens_string => quote = Some(ch),
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -184,12 +247,13 @@ fn param_list(sig: &str) -> Option<&str> {
     None
 }
 
-fn infer_param_arity(sig: &str) -> Option<u32> {
-    let inner = param_list(sig)?.trim();
+fn infer_param_arity(lang: &str, sig: &str) -> Option<u32> {
+    let apostrophe_opens_string = lang != "rust";
+    let inner = param_list(lang, sig, apostrophe_opens_string)?.trim();
     if inner.is_empty() {
         return Some(0);
     }
-    let parts: Vec<&str> = split_top_level(inner)
+    let parts: Vec<&str> = split_top_level(inner, apostrophe_opens_string)
         .into_iter()
         .map(|s| s.trim())
         .filter(|s| {
@@ -201,6 +265,11 @@ fn infer_param_arity(sig: &str) -> Option<u32> {
                 && *s != "cls"
                 && *s != "*args"
                 && *s != "**kwargs"
+                // PEP 570 separators: `/` ends positional-only parameters, bare `*`
+                // starts keyword-only ones. Neither is a parameter, but a comma split
+                // used to count both, so `def f(a, /, b, *, c)` reported arity 5.
+                && *s != "/"
+                && *s != "*"
         })
         .collect();
     Some(parts.len() as u32)
@@ -261,20 +330,25 @@ fn infer_call_arity(call_node: Node) -> Option<u32> {
 /// here, and keeping them would just add rows that can never match a symbol.
 fn normalize_type_name(raw: &str) -> Option<String> {
     let mut t = raw.trim();
-    // Peel references and mutability, in whatever order they appear.
+    // Peel references, lifetimes, mutability and impl-Trait wrappers, in whatever order they
+    // appear. A lifetime (`'a Store` / `'static mut Store`) is a token of its own: keeping the
+    // word after it used to keep `mut` instead of the type name, dropping the whole parameter.
     loop {
         let before = t;
         t = t.trim_start_matches('&').trim_start();
+        if let Some(rest) = t.strip_prefix('\'') {
+            t = rest
+                .split_once(char::is_whitespace)
+                .map(|(_, after)| after.trim_start())
+                .unwrap_or("");
+        }
         t = t.trim_start_matches("mut ").trim_start();
         t = t.trim_start_matches("impl ").trim_start();
         if t == before {
             break;
         }
     }
-    // A lifetime (`'a Store`) or a generic parameter list is not part of the name.
-    if let Some(rest) = t.strip_prefix('\'') {
-        t = rest.split_whitespace().nth(1).unwrap_or("");
-    }
+    // A generic parameter list is not part of the name.
     let head: &str = t.split(['<', '(', '[', ' ', ',']).next().unwrap_or("");
     let last = head.rsplit("::").next().unwrap_or(head).trim();
     let last = last.trim_end_matches(';');
@@ -338,62 +412,74 @@ fn expand_rust_use_tree(
     line: u32,
     out: &mut Vec<ExtractedImport>,
 ) {
-    let tree = tree.trim();
-    if tree.is_empty() {
-        return;
-    }
-    if let Some(brace_start) = tree.find('{') {
-        if let Some(brace_end) = tree.rfind('}') {
+    // Iterative work stack with a nesting ceiling avoids stack overflow and quadratic blowup
+    // on pathologically deep `use a::{a::{...}}` trees within the 1 MiB file limit.
+    const MAX_USE_TREE_DEPTH: usize = 64;
+    let mut stack: Vec<(String, String, usize)> = vec![(prefix.to_string(), tree.to_string(), 0)];
+    while let Some((cur_prefix, cur_tree, depth)) = stack.pop() {
+        let cur_tree = cur_tree.trim();
+        if cur_tree.is_empty() {
+            continue;
+        }
+        if let (Some(brace_start), Some(brace_end)) = (cur_tree.find('{'), cur_tree.rfind('}')) {
             if brace_end > brace_start {
-                let head = tree[..brace_start].trim().trim_end_matches("::");
-                let next_prefix = match (prefix.is_empty(), head.is_empty()) {
+                if depth >= MAX_USE_TREE_DEPTH {
+                    continue;
+                }
+                let head = cur_tree[..brace_start].trim().trim_end_matches("::");
+                let next_prefix = match (cur_prefix.is_empty(), head.is_empty()) {
                     (true, true) => String::new(),
                     (true, false) => head.to_string(),
-                    (false, true) => prefix.to_string(),
-                    (false, false) => format!("{}::{}", prefix, head),
+                    (false, true) => cur_prefix,
+                    (false, false) => format!("{}::{}", cur_prefix, head),
                 };
-                let inside = &tree[brace_start + 1..brace_end];
-                for item in split_top_level(inside) {
-                    expand_rust_use_tree(&next_prefix, item, is_reexport, line, out);
+                let inside = &cur_tree[brace_start + 1..brace_end];
+                let items: Vec<&str> = split_top_level(inside, false);
+                for item in items.into_iter().rev() {
+                    stack.push((next_prefix.clone(), item.to_string(), depth + 1));
                 }
-                return;
+                continue;
             }
         }
+        let (path_part, alias) = if let Some((a, b)) = cur_tree.split_once(" as ") {
+            (a.trim(), Some(b.trim()))
+        } else {
+            (cur_tree, None)
+        };
+        if path_part.is_empty() || path_part == "*" {
+            continue;
+        }
+        let full = if path_part == "self" {
+            cur_prefix
+        } else if cur_prefix.is_empty() {
+            path_part.to_string()
+        } else {
+            format!("{}::{}", cur_prefix, path_part)
+        };
+        let orig = full.rsplit("::").next().unwrap_or(&full).trim().to_string();
+        if orig.is_empty() || orig == "*" {
+            continue;
+        }
+        let local_alias = alias.map(str::to_string).unwrap_or_else(|| orig.clone());
+        out.push(ExtractedImport {
+            raw_specifier: full,
+            imported_name: orig,
+            local_alias,
+            is_reexport,
+            line,
+        });
     }
-    let (path_part, alias) = if let Some((a, b)) = tree.split_once(" as ") {
-        (a.trim(), Some(b.trim()))
-    } else {
-        (tree, None)
-    };
-    if path_part.is_empty() || path_part == "*" {
-        return;
-    }
-    let full = if path_part == "self" {
-        prefix.to_string()
-    } else if prefix.is_empty() {
-        path_part.to_string()
-    } else {
-        format!("{}::{}", prefix, path_part)
-    };
-    let orig = full.rsplit("::").next().unwrap_or(&full).trim();
-    if orig.is_empty() || orig == "*" {
-        return;
-    }
-    let local_alias = alias.unwrap_or(orig).to_string();
-    out.push(ExtractedImport {
-        raw_specifier: full.clone(),
-        imported_name: orig.to_string(),
-        local_alias,
-        is_reexport,
-        line,
-    });
 }
 
 fn parse_import_statement(lang: &str, raw: &str, line: u32, out: &mut Vec<ExtractedImport>) {
     let clean = raw.trim().trim_end_matches(';').trim();
     match lang {
         "rust" => {
-            let is_reexport = clean.starts_with("pub ");
+            // `pub(crate)`/`pub(super)` re-exports are still re-exports; testing only
+            // "pub " missed them, so `pub(crate) use inner::orig` entered the imports
+            // table without the re-export flag and the chain walk in the resolver
+            // never saw it.
+            let is_reexport = clean.starts_with("pub ") || clean.starts_with("pub(");
             let mut body = clean;
             if let Some(rest) = body.strip_prefix("pub(") {
                 if let Some((_, after)) = rest.split_once(')') {
@@ -628,181 +714,160 @@ fn walk_node(
     current_sym_idx: Option<usize>,
     out: &mut AstExtractResult,
 ) {
-    let kind = node.kind();
-    let mut next_scope: Option<String> = scope_prefix.map(|s| s.to_string());
-    let mut next_sym_idx = current_sym_idx;
+    // Iterative DFS, not recursion: `walk_node` recursed once per tree level, and a
+    // pathological but legal source (1 MiB of nested parentheses is a ~1M-level tree)
+    // aborted the whole process with a stack overflow mid-index. The explicit stack
+    // walks any tree tree-sitter produces. Children are pushed in reverse so they pop
+    // left-to-right, keeping the exact pre-order the recursive form had.
+    let mut stack: Vec<(Node<'_>, Option<String>, Option<usize>)> =
+        vec![(node, scope_prefix.map(str::to_string), current_sym_idx)];
+    while let Some((node, scope_prefix_owned, current_sym_idx)) = stack.pop() {
+        let kind = node.kind();
+        let scope_prefix: Option<&str> = scope_prefix_owned.as_deref();
+        let mut next_scope: Option<String> = scope_prefix.map(str::to_string);
+        let mut next_sym_idx = current_sym_idx;
 
-    // 1. Imports
-    let is_import = matches!(
-        (lang, kind),
-        ("rust", "use_declaration")
-            | ("python", "import_statement" | "import_from_statement")
-            | (
-                "javascript" | "typescript" | "tsx",
-                "import_statement" | "export_statement"
-            )
-            | ("go", "import_spec")
-            | ("java", "import_declaration")
-            | ("cpp" | "c", "preproc_include" | "using_declaration")
-    );
-    if is_import {
-        parse_import_statement(
-            lang,
-            node_text(node, bytes),
-            (node.start_position().row + 1) as u32,
-            &mut out.imports,
+        // 1. Imports
+        let is_import = matches!(
+            (lang, kind),
+            ("rust", "use_declaration")
+                | ("python", "import_statement" | "import_from_statement")
+                | (
+                    "javascript" | "typescript" | "tsx",
+                    "import_statement" | "export_statement"
+                )
+                | ("go", "import_spec")
+                | ("java", "import_declaration")
+                | ("cpp" | "c", "preproc_include" | "using_declaration")
         );
-    }
-
-    // 2. Symbols (PRD §5.6 seven-language symbol node mapping)
-    let sym_kind = match (lang, kind) {
-        ("rust", "function_item") => Some("function"),
-        ("rust", "struct_item") => Some("struct"),
-        ("rust", "enum_item") => Some("enum"),
-        ("rust", "trait_item") => Some("trait"),
-        ("rust", "mod_item") => Some("module"),
-        ("rust", "type_item") => Some("type"),
-        ("rust", "const_item") => Some("const"),
-        ("python", "function_definition") => Some("function"),
-        ("python", "class_definition") => Some("class"),
-        ("javascript" | "typescript" | "tsx", "function_declaration") => Some("function"),
-        ("javascript" | "typescript" | "tsx", "method_definition") => Some("method"),
-        ("javascript" | "typescript" | "tsx", "class_declaration") => Some("class"),
-        ("typescript" | "tsx", "interface_declaration") => Some("interface"),
-        ("typescript" | "tsx", "type_alias_declaration") => Some("type"),
-        ("typescript" | "tsx", "enum_declaration") => Some("enum"),
-        ("go", "function_declaration") => Some("function"),
-        ("go", "method_declaration") => Some("method"),
-        ("go", "type_spec") => Some("struct"),
-        ("go", "const_spec") => Some("const"),
-        (
-            "java",
-            "class_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "record_declaration",
-        ) => Some("class"),
-        ("java", "method_declaration" | "constructor_declaration") => Some("method"),
-        ("cpp" | "c", "function_definition") => Some("function"),
-        ("cpp" | "c", "class_specifier" | "struct_specifier") => Some("class"),
-        ("cpp" | "c", "enum_specifier") => Some("enum"),
-        ("cpp" | "c", "namespace_definition") => Some("module"),
-        ("cpp" | "c", "type_definition") => Some("type"),
-        _ => None,
-    };
-
-    if let Some(sk) = sym_kind {
-        let name_node = node
-            .child_by_field_name("name")
-            .or_else(|| node.child_by_field_name("declarator"));
-        if let Some(nn) = name_node {
-            let name = node_text(nn, bytes)
-                .split(['(', '<'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !name.is_empty() && name.len() <= 128 {
-                let qname = match scope_prefix {
-                    Some(p) => format!("{}::{}", p, name),
-                    None => name.clone(),
-                };
-                let sig = make_signature(node, bytes);
-                let is_js_exported = matches!(lang, "typescript" | "tsx" | "javascript")
-                    && node
-                        .parent()
-                        .is_some_and(|p| p.kind() == "export_statement");
-                // PRD 5.4 levels the graph on `public`, so visibility cannot be a blanket
-                // "not known". Rust and TS/JS spell it out (`pub`, `export`), and a symbol
-                // without either is *explicitly* private in those languages; languages with no
-                // per-symbol export syntax (Python, Go, C/C++) keep "unknown", which the
-                // resolver treats as eligible so level 4 still works for them.
-                let vis = if sig.starts_with("pub ")
-                    || sig.starts_with("export ")
-                    || sig.starts_with("public ")
-                    || is_js_exported
-                {
-                    "public"
-                } else if matches!(lang, "rust" | "typescript" | "tsx" | "javascript") {
-                    "private"
-                } else {
-                    "unknown"
-                };
-                let arity = if matches!(sk, "function" | "method") {
-                    infer_param_arity(&sig)
-                } else {
-                    None
-                };
-                let params = if matches!(sk, "function" | "method") {
-                    extract_param_types(node, bytes)
-                } else {
-                    Vec::new()
-                };
-                let idx = out.symbols.len();
-                out.symbols.push(ExtractedSymbol {
-                    name,
-                    qualified_name: qname.clone(),
-                    kind: sk.to_string(),
-                    signature: sig,
-                    visibility: vis.to_string(),
-                    start_line: (node.start_position().row + 1) as u32,
-                    end_line: (node.end_position().row + 1) as u32,
-                    start_byte: node.start_byte(),
-                    end_byte: node.end_byte(),
-                    arity,
-                    params,
-                });
-                next_sym_idx = Some(idx);
-                next_scope = Some(qname);
+        if is_import {
+            let line = (node.start_position().row + 1) as u32;
+            if lang == "go" && kind == "import_spec" {
+                if let Some(path_node) = node.child_by_field_name("path") {
+                    let spec = node_text(path_node, bytes)
+                        .trim()
+                        .trim_matches(['"', '`'])
+                        .trim();
+                    let alias = node
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, bytes).trim())
+                        .filter(|s| !s.is_empty());
+                    if !spec.is_empty() && alias != Some("_") {
+                        let (imported_name, local_alias) = if alias == Some(".") {
+                            ("*".to_string(), "*".to_string())
+                        } else {
+                            let pkg = spec.rsplit('/').next().unwrap_or(spec).trim();
+                            (pkg.to_string(), alias.unwrap_or(pkg).to_string())
+                        };
+                        if !imported_name.is_empty() {
+                            out.imports.push(ExtractedImport {
+                                raw_specifier: spec.to_string(),
+                                imported_name,
+                                local_alias,
+                                is_reexport: false,
+                                line,
+                            });
+                        }
+                    }
+                }
+            } else {
+                parse_import_statement(lang, node_text(node, bytes), line, &mut out.imports);
             }
         }
-    } else if matches!(lang, "javascript" | "typescript" | "tsx") && kind == "variable_declarator" {
-        // PRD §5.6: capture named JS/TS arrow functions and function expressions
-        // (`const fetchData = (url: string) => { ... }`) without indexing anonymous callbacks.
-        if let (Some(name_node), Some(val_node)) = (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("value"),
-        ) {
-            if name_node.kind() == "identifier"
-                && matches!(
-                    val_node.kind(),
-                    "arrow_function" | "function_expression" | "function"
-                )
-            {
-                let name = node_text(name_node, bytes).trim().to_string();
+
+        // 2. Symbols (PRD §5.6 seven-language symbol node mapping)
+        let sym_kind = match (lang, kind) {
+            ("rust", "function_item") => Some("function"),
+            ("rust", "struct_item") => Some("struct"),
+            ("rust", "enum_item") => Some("enum"),
+            ("rust", "trait_item") => Some("trait"),
+            ("rust", "mod_item") => Some("module"),
+            ("rust", "type_item") => Some("type"),
+            ("rust", "const_item") => Some("const"),
+            ("python", "function_definition") => Some("function"),
+            ("python", "class_definition") => Some("class"),
+            ("javascript" | "typescript" | "tsx", "function_declaration") => Some("function"),
+            ("javascript" | "typescript" | "tsx", "method_definition") => Some("method"),
+            ("javascript" | "typescript" | "tsx", "class_declaration") => Some("class"),
+            ("typescript" | "tsx", "interface_declaration") => Some("interface"),
+            ("typescript" | "tsx", "type_alias_declaration") => Some("type"),
+            ("typescript" | "tsx", "enum_declaration") => Some("enum"),
+            ("go", "function_declaration") => Some("function"),
+            ("go", "method_declaration") => Some("method"),
+            ("go", "type_spec") => Some("struct"),
+            ("go", "const_spec") => Some("const"),
+            (
+                "java",
+                "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration",
+            ) => Some("class"),
+            ("java", "method_declaration" | "constructor_declaration") => Some("method"),
+            ("cpp" | "c", "function_definition") => Some("function"),
+            ("cpp" | "c", "class_specifier" | "struct_specifier") => Some("class"),
+            ("cpp" | "c", "enum_specifier") => Some("enum"),
+            ("cpp" | "c", "namespace_definition") => Some("module"),
+            ("cpp" | "c", "type_definition") => Some("type"),
+            _ => None,
+        };
+
+        if let Some(sk) = sym_kind {
+            let name_node = node
+                .child_by_field_name("name")
+                .or_else(|| node.child_by_field_name("declarator"));
+            if let Some(nn) = name_node {
+                let name = node_text(nn, bytes)
+                    .split(['(', '<'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if !name.is_empty() && name.len() <= 128 {
                     let qname = match scope_prefix {
                         Some(p) => format!("{}::{}", p, name),
                         None => name.clone(),
                     };
-                    let sig_end = val_node
-                        .child_by_field_name("body")
-                        .map(|b| b.start_byte())
-                        .unwrap_or_else(|| node.end_byte())
-                        .min(bytes.len())
-                        .max(node.start_byte());
-                    let raw_sig = String::from_utf8_lossy(&bytes[node.start_byte()..sig_end]);
-                    let header = raw_sig.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let header = header.trim_end_matches([':', ';']).trim();
-                    let sig = if header.chars().count() > 240 {
-                        let mut s: String = header.chars().take(237).collect();
-                        s.push_str("...");
-                        s
+                    let sig = make_signature(node, bytes);
+                    let is_js_exported = matches!(lang, "typescript" | "tsx" | "javascript")
+                        && node
+                            .parent()
+                            .is_some_and(|p| p.kind() == "export_statement");
+                    // PRD 5.4 levels the graph on `public`, so visibility cannot be a blanket
+                    // "not known". Rust and TS/JS spell it out (`pub`, `export`), and a symbol
+                    // without either is *explicitly* private in those languages; languages with no
+                    // per-symbol export syntax (Python, Go, C/C++) keep "unknown", which the
+                    // resolver treats as eligible so level 4 still works for them.
+                    // `pub(crate) fn` is as public as `pub fn` for this graph: L4 only
+                    // considers public symbols, and the parenthesised visibility form used
+                    // to drop these into "private".
+                    let vis = if sig.starts_with("pub ")
+                        || sig.starts_with("pub(")
+                        || sig.starts_with("export ")
+                        || sig.starts_with("public ")
+                        || is_js_exported
+                    {
+                        "public"
+                    } else if matches!(lang, "rust" | "typescript" | "tsx" | "javascript") {
+                        "private"
                     } else {
-                        header.to_string()
+                        "unknown"
                     };
-                    let is_exported = node.parent().is_some_and(|p| {
-                        p.kind() == "export_statement"
-                            || p.parent().is_some_and(|gp| gp.kind() == "export_statement")
-                    });
-                    let vis = if is_exported { "public" } else { "private" };
-                    let arity = infer_param_arity(&sig);
-                    let params = extract_param_types(val_node, bytes);
+                    let arity = if matches!(sk, "function" | "method") {
+                        infer_param_arity(lang, &sig)
+                    } else {
+                        None
+                    };
+                    let params = if matches!(sk, "function" | "method") {
+                        extract_param_types(node, bytes)
+                    } else {
+                        Vec::new()
+                    };
                     let idx = out.symbols.len();
                     out.symbols.push(ExtractedSymbol {
                         name,
                         qualified_name: qname.clone(),
-                        kind: "function".to_string(),
+                        kind: sk.to_string(),
                         signature: sig,
                         visibility: vis.to_string(),
                         start_line: (node.start_position().row + 1) as u32,
@@ -816,251 +881,366 @@ fn walk_node(
                     next_scope = Some(qname);
                 }
             }
-        }
-    } else if lang == "python" && kind == "assignment" {
-        // PRD §5.6: capture module-level UPPER_CASE Python constants without
-        // polluting the symbol table with local variables or lowercase bindings.
-        let is_top_level = node.parent().is_some_and(|p| {
-            p.kind() == "expression_statement" && p.parent().is_some_and(|gp| gp.kind() == "module")
-        });
-        if let Some(left) = is_top_level
-            .then(|| node.child_by_field_name("left"))
-            .flatten()
-            .filter(|n| n.kind() == "identifier")
+        } else if matches!(lang, "javascript" | "typescript" | "tsx")
+            && kind == "variable_declarator"
         {
-            let name = node_text(left, bytes).trim().to_string();
-            let is_upper_const = name.len() >= 2
-                && name.len() <= 128
-                && name.chars().any(|c| c.is_ascii_uppercase())
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-            if is_upper_const {
-                let qname = match scope_prefix {
-                    Some(p) => format!("{}::{}", p, name),
-                    None => name.clone(),
-                };
-                let idx = out.symbols.len();
-                out.symbols.push(ExtractedSymbol {
-                    name,
-                    qualified_name: qname.clone(),
-                    kind: "const".to_string(),
-                    signature: make_signature(node, bytes),
-                    visibility: "unknown".to_string(),
-                    start_line: (node.start_position().row + 1) as u32,
-                    end_line: (node.end_position().row + 1) as u32,
-                    start_byte: node.start_byte(),
-                    end_byte: node.end_byte(),
-                    arity: None,
-                    params: Vec::new(),
-                });
-                next_sym_idx = Some(idx);
-                next_scope = Some(qname);
-            }
-        }
-    } else if lang == "rust" && kind == "impl_item" {
-        if let Some(ty) = node.child_by_field_name("type") {
-            let ty_name = node_text(ty, bytes).trim().to_string();
-            if !ty_name.is_empty() {
-                // Emit the impl block as a symbol. Without it, methods had no container to
-                // nest under, so `symbol_outline` listed them flat alongside top-level
-                // functions and `max_depth` could not distinguish a type from its methods.
-                let qname = match scope_prefix {
-                    Some(p) => format!("{}::{}", p, ty_name),
-                    None => ty_name.clone(),
-                };
-                let idx = out.symbols.len();
-                out.symbols.push(ExtractedSymbol {
-                    name: ty_name.clone(),
-                    qualified_name: qname,
-                    kind: "impl".to_string(),
-                    signature: make_signature(node, bytes),
-                    visibility: "unknown".to_string(),
-                    start_line: (node.start_position().row + 1) as u32,
-                    end_line: (node.end_position().row + 1) as u32,
-                    start_byte: node.start_byte(),
-                    end_byte: node.end_byte(),
-                    arity: None,
-                    params: Vec::new(),
-                });
-                next_sym_idx = Some(idx);
-                next_scope = Some(ty_name);
-            }
-        }
-    }
-
-    // 3. Call expressions with receiver_hint & call_arity
-    let is_call = matches!(kind, "call_expression" | "call" | "method_invocation");
-    if is_call {
-        // CommonJS `require('./x')` is this family's import statement, not a call into a
-        // `require` symbol. Recording it in `imports` lets L1 resolve calls through the
-        // required module at the same 0.95 as an ESM `import`; leaving it out of `calls`
-        // avoids a bare `require` edge that could only bind to a same-named function by
-        // accident. The module's whole export object enters scope, so it is a star import.
-        if let Some(spec) = require_specifier(lang, node, bytes) {
-            out.imports.push(ExtractedImport {
-                raw_specifier: spec,
-                imported_name: "*".to_string(),
-                local_alias: "*".to_string(),
-                is_reexport: false,
-                line: (node.start_position().row + 1) as u32,
-            });
-        } else if let Some(fn_node) = node
-            .child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("name"))
-        {
-            let raw_callee = node_text(fn_node, bytes).trim();
-            let (receiver_hint, callee) = if let Some((recv, m)) = raw_callee.rsplit_once("::") {
-                let r_clean = recv.rsplit("::").next().unwrap_or(recv).trim();
-                let r_opt = if !r_clean.is_empty()
-                    && r_clean != "self"
-                    && r_clean != "crate"
-                    && r_clean != "super"
+            // PRD §5.6: capture named JS/TS arrow functions and function expressions
+            // (`const fetchData = (url: string) => { ... }`) without indexing anonymous callbacks.
+            if let (Some(name_node), Some(val_node)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ) {
+                if name_node.kind() == "identifier"
+                    && matches!(
+                        val_node.kind(),
+                        "arrow_function" | "function_expression" | "function"
+                    )
                 {
-                    Some(r_clean.to_string())
-                } else {
-                    None
-                };
-                (r_opt, m.trim())
-            } else if let Some((recv, m)) = raw_callee.rsplit_once('.') {
-                let r_clean = recv.rsplit('.').next().unwrap_or(recv).trim();
-                let r_opt = if !r_clean.is_empty() && r_clean != "self" && r_clean != "this" {
-                    Some(r_clean.to_string())
-                } else {
-                    None
-                };
-                (r_opt, m.trim())
-            } else {
-                (None, raw_callee)
-            };
-
-            if !callee.is_empty()
-                && callee.len() <= 64
-                && callee
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    let name = node_text(name_node, bytes).trim().to_string();
+                    if !name.is_empty() && name.len() <= 128 {
+                        let qname = match scope_prefix {
+                            Some(p) => format!("{}::{}", p, name),
+                            None => name.clone(),
+                        };
+                        let sig_end = val_node
+                            .child_by_field_name("body")
+                            .map(|b| b.start_byte())
+                            .unwrap_or_else(|| node.end_byte())
+                            .min(bytes.len())
+                            .max(node.start_byte());
+                        let raw_sig = String::from_utf8_lossy(&bytes[node.start_byte()..sig_end]);
+                        let header = raw_sig.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let header = header.trim_end_matches([':', ';']).trim();
+                        let sig = if header.chars().count() > 240 {
+                            let mut s: String = header.chars().take(237).collect();
+                            s.push_str("...");
+                            s
+                        } else {
+                            header.to_string()
+                        };
+                        let is_exported = node.parent().is_some_and(|p| {
+                            p.kind() == "export_statement"
+                                || p.parent().is_some_and(|gp| gp.kind() == "export_statement")
+                        });
+                        let vis = if is_exported { "public" } else { "private" };
+                        let arity = infer_param_arity(lang, &sig);
+                        let params = extract_param_types(val_node, bytes);
+                        let idx = out.symbols.len();
+                        out.symbols.push(ExtractedSymbol {
+                            name,
+                            qualified_name: qname.clone(),
+                            kind: "function".to_string(),
+                            signature: sig,
+                            visibility: vis.to_string(),
+                            start_line: (node.start_position().row + 1) as u32,
+                            end_line: (node.end_position().row + 1) as u32,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            arity,
+                            params,
+                        });
+                        next_sym_idx = Some(idx);
+                        next_scope = Some(qname);
+                    }
+                }
+            }
+        } else if lang == "python" && kind == "assignment" {
+            // PRD §5.6: capture module-level UPPER_CASE Python constants without
+            // polluting the symbol table with local variables or lowercase bindings.
+            let is_top_level = node.parent().is_some_and(|p| {
+                p.kind() == "expression_statement"
+                    && p.parent().is_some_and(|gp| gp.kind() == "module")
+            });
+            if let Some(left) = is_top_level
+                .then(|| node.child_by_field_name("left"))
+                .flatten()
+                .filter(|n| n.kind() == "identifier")
             {
-                out.calls.push(ExtractedCall {
-                    caller_symbol_idx: next_sym_idx,
-                    callee_name: callee.to_string(),
-                    receiver_hint,
-                    call_arity: infer_call_arity(node),
-                    call_line: (node.start_position().row + 1) as u32,
-                    edge_kind: "calls",
-                });
+                let name = node_text(left, bytes).trim().to_string();
+                let is_upper_const = name.len() >= 2
+                    && name.len() <= 128
+                    && name.chars().any(|c| c.is_ascii_uppercase())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                if is_upper_const {
+                    let qname = match scope_prefix {
+                        Some(p) => format!("{}::{}", p, name),
+                        None => name.clone(),
+                    };
+                    let idx = out.symbols.len();
+                    out.symbols.push(ExtractedSymbol {
+                        name,
+                        qualified_name: qname.clone(),
+                        kind: "const".to_string(),
+                        signature: make_signature(node, bytes),
+                        visibility: "unknown".to_string(),
+                        start_line: (node.start_position().row + 1) as u32,
+                        end_line: (node.end_position().row + 1) as u32,
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        arity: None,
+                        params: Vec::new(),
+                    });
+                    next_sym_idx = Some(idx);
+                    next_scope = Some(qname);
+                }
             }
-        }
-    }
-
-    // 4. Type-level relations: extends / implements / instantiates / references.
-    //
-    // These are the edges PRD §5.8 asks for and the only ones that make the per-kind weights in
-    // `load_weighted_file_graph` reachable. Before this, every writer stored the literal
-    // 'calls', so the five other PRD weights were dead branches and the graph only ever knew
-    // about call sites -- a subclass contributed nothing to its base class's relatedness.
-    //
-    // `next_sym_idx` here is the enclosing symbol (the class for a heritage clause, the
-    // function for `new`), which is exactly the source the resolver expects.
-    match kind {
-        // TS/TSX: `class A extends B implements C` -> class_heritage { extends_clause, ... }.
-        "extends_clause" => {
-            if let Some(value) = node.child_by_field_name("value") {
-                push_type_edge(out, "extends", value, bytes, next_sym_idx);
-            }
-        }
-        // JS has no extends_clause: the heritage node holds the expression directly.
-        "class_heritage" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() != "extends_clause" && child.kind() != "implements_clause" {
-                    push_type_edge(out, "extends", child, bytes, next_sym_idx);
+        } else if lang == "rust" && kind == "impl_item" {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let raw_ty = node_text(ty, bytes).trim();
+                // Strip generic args (`Store<T>` -> `Store`) so method `qualified_name`
+                // matches `normalize_type_name` during L3 receiver resolution.
+                let ty_name = raw_ty
+                    .split('<')
+                    .next()
+                    .unwrap_or(raw_ty)
+                    .trim()
+                    .to_string();
+                if !ty_name.is_empty() {
+                    // Emit the impl block as a symbol. Without it, methods had no container to
+                    // nest under, so `symbol_outline` listed them flat alongside top-level
+                    // functions and `max_depth` could not distinguish a type from its methods.
+                    let qname = match scope_prefix {
+                        Some(p) => format!("{}::{}", p, ty_name),
+                        None => ty_name.clone(),
+                    };
+                    let idx = out.symbols.len();
+                    out.symbols.push(ExtractedSymbol {
+                        name: ty_name.clone(),
+                        qualified_name: qname.clone(),
+                        kind: "impl".to_string(),
+                        signature: make_signature(node, bytes),
+                        visibility: "unknown".to_string(),
+                        start_line: (node.start_position().row + 1) as u32,
+                        end_line: (node.end_position().row + 1) as u32,
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        arity: None,
+                        params: Vec::new(),
+                    });
+                    next_sym_idx = Some(idx);
+                    // Every other symbol branch scopes children under its full qualified
+                    // name; passing the bare type name here dropped an enclosing module
+                    // (`mod m { impl Foo { fn bar } }` -> `Foo::bar`), colliding with a
+                    // same-named method on a top-level type.
+                    next_scope = Some(qname);
                 }
             }
         }
-        "implements_clause" => {
-            // No fields on this node: each named child is one implemented type.
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                push_type_edge(out, "implements", child, bytes, next_sym_idx);
-            }
-        }
-        // Java: `class A extends B implements C, D`.
-        "superclass" => {
-            if let Some(child) = node.named_child(0) {
-                push_type_edge(out, "extends", child, bytes, next_sym_idx);
-            }
-        }
-        "super_interfaces" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "type_list" {
-                    let mut inner = child.walk();
-                    for t in child.named_children(&mut inner) {
-                        push_type_edge(out, "implements", t, bytes, next_sym_idx);
+
+        // 3. Call expressions with receiver_hint & call_arity
+        let is_call = matches!(kind, "call_expression" | "call" | "method_invocation");
+        if is_call {
+            // CommonJS `require('./x')` is this family's import statement, not a call into a
+            // `require` symbol. Recording it in `imports` lets L1 resolve calls through the
+            // required module at the same 0.95 as an ESM `import`; leaving it out of `calls`
+            // avoids a bare `require` edge that could only bind to a same-named function by
+            // accident. The module's whole export object enters scope, so it is a star import.
+            if let Some(spec) = require_specifier(lang, node, bytes) {
+                out.imports.push(ExtractedImport {
+                    raw_specifier: spec,
+                    imported_name: "*".to_string(),
+                    local_alias: "*".to_string(),
+                    is_reexport: false,
+                    line: (node.start_position().row + 1) as u32,
+                });
+            } else if kind == "method_invocation" {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let callee = node_text(name_node, bytes).trim();
+                    let receiver_hint = node.child_by_field_name("object").and_then(|obj| {
+                        let raw = node_text(obj, bytes).trim();
+                        let last = raw.rsplit('.').next().unwrap_or(raw).trim();
+                        if !last.is_empty() && last != "this" && last != "super" && last != "self" {
+                            Some(last.to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if !callee.is_empty()
+                        && callee.len() <= 64
+                        && callee
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        out.calls.push(ExtractedCall {
+                            caller_symbol_idx: next_sym_idx,
+                            callee_name: callee.to_string(),
+                            receiver_hint,
+                            call_arity: infer_call_arity(node),
+                            call_line: (node.start_position().row + 1) as u32,
+                            edge_kind: "calls",
+                        });
                     }
+                }
+            } else if let Some(fn_node) = node
+                .child_by_field_name("function")
+                .or_else(|| node.child_by_field_name("name"))
+            {
+                let raw_callee = node_text(fn_node, bytes).trim();
+                let (receiver_hint, callee) = if let Some((recv, m)) = raw_callee.rsplit_once("::")
+                {
+                    let r_clean = recv.rsplit("::").next().unwrap_or(recv).trim();
+                    let r_opt = if !r_clean.is_empty()
+                        && r_clean != "self"
+                        && r_clean != "crate"
+                        && r_clean != "super"
+                    {
+                        Some(r_clean.to_string())
+                    } else {
+                        None
+                    };
+                    (r_opt, m.trim())
+                } else if let Some((recv, m)) = raw_callee.rsplit_once('.') {
+                    let r_clean = recv.rsplit('.').next().unwrap_or(recv).trim();
+                    let r_opt = if !r_clean.is_empty() && r_clean != "self" && r_clean != "this" {
+                        Some(r_clean.to_string())
+                    } else {
+                        None
+                    };
+                    (r_opt, m.trim())
                 } else {
+                    (None, raw_callee)
+                };
+
+                if !callee.is_empty()
+                    && callee.len() <= 64
+                    && callee
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.calls.push(ExtractedCall {
+                        caller_symbol_idx: next_sym_idx,
+                        callee_name: callee.to_string(),
+                        receiver_hint,
+                        call_arity: infer_call_arity(node),
+                        call_line: (node.start_position().row + 1) as u32,
+                        edge_kind: "calls",
+                    });
+                }
+            }
+        }
+
+        // 4. Type-level relations: extends / implements / instantiates / references.
+        //
+        // These are the edges PRD §5.8 asks for and the only ones that make the per-kind weights in
+        // `load_weighted_file_graph` reachable. Before this, every writer stored the literal
+        // 'calls', so the five other PRD weights were dead branches and the graph only ever knew
+        // about call sites -- a subclass contributed nothing to its base class's relatedness.
+        //
+        // `next_sym_idx` here is the enclosing symbol (the class for a heritage clause, the
+        // function for `new`), which is exactly the source the resolver expects.
+        match kind {
+            // TS/TSX: `class A extends B implements C` -> class_heritage { extends_clause, ... }.
+            "extends_clause" => {
+                if let Some(value) = node.child_by_field_name("value") {
+                    push_type_edge(out, "extends", value, bytes, next_sym_idx);
+                }
+            }
+            // JS has no extends_clause: the heritage node holds the expression directly.
+            "class_heritage" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() != "extends_clause" && child.kind() != "implements_clause" {
+                        push_type_edge(out, "extends", child, bytes, next_sym_idx);
+                    }
+                }
+            }
+            "implements_clause" => {
+                // No fields on this node: each named child is one implemented type.
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
                     push_type_edge(out, "implements", child, bytes, next_sym_idx);
                 }
             }
-        }
-        // C++: `class A : public B, private C`.
-        "base_class_clause" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() != "access_specifier" {
+            // Java: `class A extends B implements C, D`.
+            "superclass" => {
+                if let Some(child) = node.named_child(0) {
                     push_type_edge(out, "extends", child, bytes, next_sym_idx);
                 }
             }
-        }
-        // Python spells inheritance as a positional argument list on the class node.
-        "class_definition" => {
-            if let Some(supers) = node.child_by_field_name("superclasses") {
-                let mut cursor = supers.walk();
-                for child in supers.named_children(&mut cursor) {
-                    push_type_edge(out, "extends", child, bytes, next_sym_idx);
+            "super_interfaces" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "type_list" {
+                        let mut inner = child.walk();
+                        for t in child.named_children(&mut inner) {
+                            push_type_edge(out, "implements", t, bytes, next_sym_idx);
+                        }
+                    } else {
+                        push_type_edge(out, "implements", child, bytes, next_sym_idx);
+                    }
                 }
             }
-        }
-        // Construction is a dependency at least as strong as a call: the type must exist and
-        // its constructor must keep its signature.
-        "new_expression" | "object_creation_expression" => {
-            if let Some(ty) = node
-                .child_by_field_name("constructor")
-                .or_else(|| node.child_by_field_name("type"))
-            {
-                push_type_edge(out, "instantiates", ty, bytes, next_sym_idx);
+            // C++: `class A : public B, private C`.
+            "base_class_clause" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() != "access_specifier" {
+                        push_type_edge(out, "extends", child, bytes, next_sym_idx);
+                    }
+                }
             }
-        }
-        "composite_literal" => {
-            if let Some(ty) = node.child_by_field_name("type") {
-                push_type_edge(out, "instantiates", ty, bytes, next_sym_idx);
+            // Python spells inheritance as a positional argument list on the class node.
+            "class_definition" => {
+                if let Some(supers) = node.child_by_field_name("superclasses") {
+                    let mut cursor = supers.walk();
+                    for child in supers.named_children(&mut cursor) {
+                        // `metaclass=Meta` and `**kwargs` configure class creation, they are
+                        // not base classes; pushing them used to claim an inheritance edge
+                        // the class does not have.
+                        if matches!(
+                            child.kind(),
+                            "keyword_argument" | "dictionary_splat" | "list_splat"
+                        ) {
+                            continue;
+                        }
+                        push_type_edge(out, "extends", child, bytes, next_sym_idx);
+                    }
+                }
             }
-        }
-        // A decorator is a reference: `@app.route(...)` couples this handler to `route`.
-        "decorator" => {
-            if let Some(child) = node.named_child(0) {
-                push_type_edge(out, "references", child, bytes, next_sym_idx);
-            }
-        }
-        // JSX component usage (`<Foo />`). Lowercase names are host elements (`<div>`), not
-        // symbols, so `push_type_edge` rejects anything that does not start uppercase.
-        "jsx_opening_element" | "jsx_self_closing_element" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                let raw = node_text(name, bytes);
-                if raw
-                    .trim_start()
-                    .starts_with(|c: char| c.is_ascii_uppercase())
+            // Construction is a dependency at least as strong as a call: the type must exist and
+            // its constructor must keep its signature.
+            "new_expression" | "object_creation_expression" => {
+                if let Some(ty) = node
+                    .child_by_field_name("constructor")
+                    .or_else(|| node.child_by_field_name("type"))
                 {
-                    push_type_edge(out, "references", name, bytes, next_sym_idx);
+                    push_type_edge(out, "instantiates", ty, bytes, next_sym_idx);
                 }
             }
+            "composite_literal" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    push_type_edge(out, "instantiates", ty, bytes, next_sym_idx);
+                }
+            }
+            // A decorator is a reference: `@app.route(...)` couples this handler to `route`.
+            "decorator" => {
+                if let Some(child) = node.named_child(0) {
+                    push_type_edge(out, "references", child, bytes, next_sym_idx);
+                }
+            }
+            // JSX component usage (`<Foo />`). Lowercase names are host elements (`<div>`), not
+            // symbols, so `push_type_edge` rejects anything that does not start uppercase.
+            "jsx_opening_element" | "jsx_self_closing_element" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let raw = node_text(name, bytes);
+                    if raw
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_uppercase())
+                    {
+                        push_type_edge(out, "references", name, bytes, next_sym_idx);
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_node(child, lang, bytes, next_scope.as_deref(), next_sym_idx, out);
+        let mut cursor = node.walk();
+        let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, next_scope.clone(), next_sym_idx));
+        }
     }
 }
 
@@ -1325,6 +1505,21 @@ mod tests {
         );
     }
 
+    /// A lifetime followed by `mut` used to consume the wrong token: stripping `'a` kept
+    /// the *second* whitespace word (`mut`), which fails the capitalisation check and drops
+    /// the type entirely. The receiver join then lost its parameter type.
+    #[test]
+    fn test_type_normalisation_peels_a_lifetime_before_mut() {
+        assert_eq!(
+            normalize_type_name("&'a mut Store").as_deref(),
+            Some("Store")
+        );
+        assert_eq!(
+            normalize_type_name("&'static mut crate::db::Store").as_deref(),
+            Some("Store")
+        );
+    }
+
     #[test]
     fn test_rust_nested_brace_use_expansion() {
         let src = r#"
@@ -1357,10 +1552,99 @@ mod tests {
     #[test]
     fn test_param_arity_ignores_commas_and_parens_inside_strings() {
         assert_eq!(
-            infer_param_arity(r#"def fmt(sep=",", end=")", count=1)"#),
+            infer_param_arity("python", r#"def fmt(sep=",", end=")", count=1)"#),
             Some(3)
         );
-        assert_eq!(infer_param_arity(r#"def fmt(a='x,y', b="(z)")"#), Some(2));
+        assert_eq!(
+            infer_param_arity("python", r#"def fmt(a='x,y', b="(z)")"#),
+            Some(2),
+            "a single-quoted default is a string in Python, not a lifetime"
+        );
+        assert_eq!(infer_param_arity("java", "void f(char c, char d)"), Some(2));
+        assert_eq!(
+            infer_param_arity("c", "int f(char a, char b)"),
+            Some(2),
+            "a C char literal is quoted, so `','` must not split"
+        );
+    }
+
+    /// Rust lifetimes read as apostrophes. Treating `&'a str` as a quoted string swallowed the
+    /// separating commas, so a two-parameter function reported arity 1 -- and the L3 receiver
+    /// join orders candidates by arity, so it lost its discriminator.
+    #[test]
+    fn test_param_arity_counts_parameters_that_carry_lifetimes() {
+        assert_eq!(
+            infer_param_arity("rust", "fn pick<'a>(x: &'a str, y: &'a str)"),
+            Some(2),
+            "a lifetime is not a quote; both parameters must be counted"
+        );
+        assert_eq!(
+            infer_param_arity(
+                "rust",
+                "fn borrow<'a, 'b>(a: &'a str, b: &'b str, n: usize)"
+            ),
+            Some(3)
+        );
+        // A real char literal still hides its contents, including a comma.
+        assert_eq!(
+            infer_param_arity("rust", "fn f(a: &'a mut [u8], b: usize)"),
+            Some(2),
+            "`&'a mut` is a lifetime and a type, not one quoted blob"
+        );
+    }
+
+    /// A generic bound can contain a parameter list of its own. Taking the first `(` in the
+    /// header made `Fn(u8, u8)` look like the function's parameters.
+    #[test]
+    fn test_param_arity_ignores_parens_inside_generic_bounds() {
+        assert_eq!(
+            infer_param_arity("rust", "fn run<F: Fn(u8, u8) -> bool>(f: F)"),
+            Some(1),
+            "the bound's `(u8, u8)` is not the function's parameter list"
+        );
+        assert_eq!(
+            infer_param_arity("rust", "fn run<F: Fn()>(f: F, n: usize)"),
+            Some(2),
+            "an empty bound list must not be mistaken for an empty parameter list"
+        );
+    }
+
+    /// `->` contains a `>` that used to close the `<...>` generic depth early. Once the
+    /// depth dropped to zero, the next `(` inside the bound -- here the return tuple of
+    /// `Fn() -> (u8, u8)` -- looked like the function's parameter list, so a one-parameter
+    /// function reported arity 2.
+    #[test]
+    fn test_param_arity_arrow_inside_generic_bound_does_not_close_angle_depth() {
+        assert_eq!(
+            infer_param_arity("rust", "fn run<F: Fn() -> (u8, u8)>(f: F)"),
+            Some(1),
+            "the `>` in `->` is an arrow, not the end of `<F: ...>`"
+        );
+        assert_eq!(
+            infer_param_arity(
+                "rust",
+                "fn run<F: Fn(u8) -> (bool, u8), G: Clone>(f: F, g: G)"
+            ),
+            Some(2),
+            "a return tuple inside a bound must not become the parameter list"
+        );
+    }
+
+    /// The `>` in `->` (and `=>`) is an arrow, not a closing bracket. Decrementing depth for
+    /// it drove depth negative, so a comma inside the return tuple of `Fn() -> (u8, u8)` was
+    /// treated as a parameter separator and a two-parameter function reported arity 3.
+    #[test]
+    fn test_param_arity_commas_inside_arrow_return_tuple_do_not_split_parameters() {
+        assert_eq!(
+            infer_param_arity("rust", "fn run(g: impl Fn() -> (u8, u8), n: usize)"),
+            Some(2),
+            "the comma inside `(u8, u8)` belongs to the parameter type"
+        );
+        assert_eq!(
+            infer_param_arity("rust", "fn run(g: Box<dyn Fn(u8) -> (bool, u8)>, n: usize)"),
+            Some(2),
+            "a nested return tuple after `->` must not split the parameter list"
+        );
     }
 
     /// PRD §5.4 (audit 5.7): C/C++ imports. An `#include` and a `using namespace` pull a
@@ -1601,5 +1885,146 @@ mod tests {
             .any(|s| s.name == "MAX_RETRIES" && s.kind == "const"));
         assert!(!py.symbols.iter().any(|s| s.name == "lower_var"));
         assert!(!py.symbols.iter().any(|s| s.name == "LOCAL_CONST"));
+    }
+
+    /// `pub(crate)` is a visibility restriction, not a privacy statement: L4 only
+    /// considers public symbols, and the parenthesised form used to land in "private".
+    #[test]
+    fn test_pub_crate_items_are_public_and_reexported() {
+        let rs = extract_symbols_and_calls("rust", "pub(crate) fn helper() {}\n");
+        assert_eq!(
+            rs.symbols
+                .iter()
+                .find(|s| s.name == "helper")
+                .expect("helper extracted")
+                .visibility,
+            "public"
+        );
+
+        let rs = extract_symbols_and_calls("rust", "pub(crate) use inner::orig;\n");
+        let imp = rs
+            .imports
+            .iter()
+            .find(|i| i.raw_specifier == "inner::orig")
+            .expect("re-export extracted");
+        assert!(imp.is_reexport, "pub(crate) use is a re-export");
+    }
+
+    /// PEP 570's `/` and bare `*` separate parameter kinds, they are not parameters.
+    #[test]
+    fn test_param_arity_skips_python_positional_and_keyword_separators() {
+        let py = extract_symbols_and_calls("python", "def f(a, /, b, *, c):\n    pass\n");
+        assert_eq!(
+            py.symbols
+                .iter()
+                .find(|s| s.name == "f")
+                .expect("f extracted")
+                .arity,
+            Some(3),
+            "a, b and c are the parameters; / and * are separators"
+        );
+    }
+
+    /// `metaclass=Meta` configures class creation; it is not a base class, and the
+    /// extends edge it used to produce claimed inheritance the class does not have.
+    #[test]
+    fn test_python_metaclass_keyword_is_not_a_base_class() {
+        let py =
+            extract_symbols_and_calls("python", "class Foo(Base, metaclass=Meta):\n    pass\n");
+        let bases: Vec<&str> = py
+            .calls
+            .iter()
+            .filter(|c| c.edge_kind == "extends")
+            .map(|c| c.callee_name.as_str())
+            .collect();
+        assert!(bases.contains(&"Base"), "{bases:?}");
+        assert!(!bases.contains(&"Meta"), "{bases:?}");
+    }
+
+    /// A Rust `impl` nested in a module must scope its methods the same way every
+    /// other item does: the branch passed the bare type name to children, so the
+    /// module prefix vanished (`Foo::bar` instead of `m::Foo::bar`) and a method
+    /// on a nested type collided with a same-named method on a top-level type.
+    #[test]
+    fn test_a_nested_impl_method_keeps_its_module_qualified_name() {
+        let rs = extract_symbols_and_calls(
+            "rust",
+            "mod m {\n    struct Foo;\n    impl Foo {\n        fn bar(&self) {}\n    }\n}\n",
+        );
+        let impl_sym = rs
+            .symbols
+            .iter()
+            .find(|s| s.kind == "impl")
+            .expect("impl extracted");
+        assert_eq!(impl_sym.qualified_name, "m::Foo");
+        let bar = rs
+            .symbols
+            .iter()
+            .find(|s| s.name == "bar")
+            .expect("method extracted");
+        assert_eq!(
+            bar.qualified_name, "m::Foo::bar",
+            "the impl's children must inherit the impl's full qualified name"
+        );
+    }
+
+    /// A pathological but legal 1 MiB-class source can nest expressions far deeper
+    /// than the call stack: `walk_node` recursed once per tree level, so deeply nested
+    /// (usually machine-generated) input killed the process with a stack overflow
+    /// mid-index. The walk must survive any tree tree-sitter produces.
+    #[test]
+    fn test_deeply_nested_source_does_not_overflow_the_walk() {
+        let depth = 100_000usize;
+        let src = format!("{}x{}", "(".repeat(depth), ")".repeat(depth));
+        let js = extract_symbols_and_calls("javascript", &src);
+        assert!(js.symbols.is_empty() && js.calls.is_empty());
+    }
+
+    #[test]
+    fn test_java_method_invocation_keeps_receiver_hint() {
+        let src = "class Svc { void run(Store store) { store.save(1); } }";
+        let ex = extract_symbols_and_calls("java", src);
+        let call = ex
+            .calls
+            .iter()
+            .find(|c| c.callee_name == "save")
+            .expect("save call");
+        assert_eq!(call.receiver_hint.as_deref(), Some("store"));
+    }
+
+    #[test]
+    fn test_go_method_arity_skips_receiver_and_imports_preserve_alias() {
+        let src = r#"package p
+import myalias "example.com/mod/pkg/foo"
+import _ "net/http/pprof"
+import . "example.com/mod/pkg/bar"
+func (s *Store) Close() error { return nil }
+func (s *Store) Query(ctx Context, q string, limit int) error { return nil }
+"#;
+        let ex = extract_symbols_and_calls("go", src);
+        let close = ex.symbols.iter().find(|s| s.name == "Close").unwrap();
+        let query = ex.symbols.iter().find(|s| s.name == "Query").unwrap();
+        assert_eq!(close.arity, Some(0));
+        assert_eq!(query.arity, Some(3));
+        assert_eq!(ex.imports.len(), 2);
+        assert_eq!(ex.imports[0].raw_specifier, "example.com/mod/pkg/foo");
+        assert_eq!(ex.imports[0].local_alias, "myalias");
+        assert_eq!(ex.imports[1].local_alias, "*");
+    }
+
+    #[test]
+    fn test_deeply_nested_rust_use_tree_does_not_overflow() {
+        let depth = 1_000usize;
+        let src = format!("use {}x{};", "a::{".repeat(depth), "}".repeat(depth));
+        let ex = extract_symbols_and_calls("rust", &src);
+        assert!(ex.imports.is_empty());
+    }
+
+    #[test]
+    fn test_rust_generic_impl_strips_type_args_from_method_qname() {
+        let src = "impl<T> Store<T> { pub fn save(&self) {} }";
+        let ex = extract_symbols_and_calls("rust", src);
+        let save = ex.symbols.iter().find(|s| s.name == "save").unwrap();
+        assert_eq!(save.qualified_name, "Store::save");
     }
 }

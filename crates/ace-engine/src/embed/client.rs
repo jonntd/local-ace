@@ -91,7 +91,7 @@ struct EmbedItem {
     embedding: Vec<f32>,
 }
 
-fn order_embed_items(mut items: Vec<EmbedItem>, expected: usize) -> Result<Vec<Vec<f32>>, String> {
+fn order_embed_items(items: Vec<EmbedItem>, expected: usize) -> Result<Vec<Vec<f32>>, String> {
     if items.len() != expected {
         return Err(format!(
             "Embedding API returned {} items for {} inputs",
@@ -99,16 +99,24 @@ fn order_embed_items(mut items: Vec<EmbedItem>, expected: usize) -> Result<Vec<V
             expected
         ));
     }
-    if items.iter().all(|item| item.index.is_some()) {
-        items.sort_by_key(|item| item.index.unwrap());
-        for (pos, item) in items.iter().enumerate() {
-            if item.index != Some(pos) {
+    if items.iter().any(|item| item.index.is_some()) {
+        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(items.len());
+        for item in items {
+            let idx = item.index.ok_or_else(|| {
+                "Embedding API returned mixed indexed and unindexed items".to_string()
+            })?;
+            indexed.push((idx, item.embedding));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        for (pos, (idx, _)) in indexed.iter().enumerate() {
+            if *idx != pos {
                 return Err(format!(
-                    "Embedding API returned invalid index {:?} at position {}",
-                    item.index, pos
+                    "Embedding API returned invalid index {} at position {}",
+                    idx, pos
                 ));
             }
         }
+        return Ok(indexed.into_iter().map(|(_, emb)| emb).collect());
     }
     Ok(items.into_iter().map(|d| d.embedding).collect())
 }
@@ -268,7 +276,10 @@ impl EmbeddingClient {
         } else {
             EmbedBackend::Http
         };
+        // Never follow HTTP redirects: a loopback endpoint that skips redaction could otherwise
+        // bounce unredacted POST bodies to a remote host.
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(cfg.timeout_secs))
             .build()
             .map_err(|e| AceError::Internal(e.to_string()))?;
@@ -555,6 +566,9 @@ impl EmbeddingClient {
         items: &[(Vec<u8>, String)],
         on_batch: &mut dyn FnMut(Vec<(Vec<u8>, Vec<f32>)>) -> AceResult<()>,
     ) -> AceResult<usize> {
+        if !self.is_enabled() {
+            return Err(AceError::Internal("Embedding provider is disabled".into()));
+        }
         if items.is_empty() {
             return Ok(0);
         }
@@ -971,5 +985,20 @@ mod tests {
                 "{remote} must be treated as remote"
             );
         }
+    }
+
+    #[test]
+    fn test_order_embed_items_rejects_mixed_indexed_and_unindexed_entries() {
+        let items = vec![
+            EmbedItem {
+                index: Some(1),
+                embedding: vec![1.0],
+            },
+            EmbedItem {
+                index: None,
+                embedding: vec![0.0],
+            },
+        ];
+        assert!(order_embed_items(items, 2).is_err());
     }
 }

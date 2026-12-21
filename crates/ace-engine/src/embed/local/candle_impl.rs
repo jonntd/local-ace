@@ -121,9 +121,12 @@ impl CandleBackend {
             .map_err(|e| AceError::Internal(format!("Tokenization failed: {}", e)))?;
 
         let batch_size = encodings.len();
-        let seq_len = encodings.first().map(|e| e.len()).unwrap_or(0);
-        if batch_size == 0 || seq_len == 0 {
+        if batch_size == 0 {
             return Ok(Vec::new());
+        }
+        let seq_len = encodings.first().map(|e| e.len()).unwrap_or(0);
+        if seq_len == 0 {
+            return Ok(vec![vec![0.0f32; self.hidden_size]; batch_size]);
         }
 
         let mut ids_flat = Vec::with_capacity(batch_size * seq_len);

@@ -1,14 +1,49 @@
 use super::helpers::{
     arg_keys, collect_callers, index_building_age_secs, missing_required, read_symbol_body,
-    render_outline, OutlineNode, STALE_FALLBACK,
+    render_outline, validate_arg_types, OutlineNode, STALE_FALLBACK,
 };
 use super::session::{RelatedGraphCache, SearchKey, WorkspaceSession};
+use ace_core::compression::estimate_tokens;
 use ace_engine::graph::pagerank::personalized_pagerank;
 use ace_engine::retrieval::packer::{format_full, format_peek};
 use ace_engine::retrieval::pipeline::{search_codebase_with_sym_store, SearchOptions};
 use ace_engine::storage::ann_tier_b::VectorIndex;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+/// First 7 characters of a commit hash, cut on a UTF-8 boundary.
+///
+/// Git hashes are ASCII, but the column is plain TEXT; a corrupted row with a multi-byte
+/// prefix used to make `&hash[..7]` land inside a character and panic the stdio server.
+fn short_commit_hash(hash: &str) -> &str {
+    let mut end = hash.len().min(7);
+    while end > 0 && !hash.is_char_boundary(end) {
+        end -= 1;
+    }
+    &hash[..end]
+}
+
+/// `@note` lines are prepended *after* the packer has spent its budget, so the packer
+/// cannot see them. Charge them up front instead of letting a reply advertised as
+/// `~N tok` land above N whenever a caller passes an unknown enum value.
+fn budget_after_notes(max_tokens: usize, notes: &str) -> usize {
+    max_tokens.saturating_sub(estimate_tokens(notes))
+}
+
+/// Build the full note prefix a search reply carries, including the provider-failure note.
+/// Charging only `mode_note` left the failure note outside `max_tokens`, so a failing
+/// embedder pushed the reply past the budget the caller asked for.
+fn search_note_prefix(mode_note: &str, embed_failure: Option<&str>) -> String {
+    let mut notes = String::new();
+    if let Some(err) = embed_failure {
+        notes.push_str(&format!(
+            "@note: semantic channel skipped (query embedding failed: {err}); \
+             results are lexical + symbol graph only\n"
+        ));
+    }
+    notes.push_str(mode_note);
+    notes
+}
 
 impl WorkspaceSession {
     pub(super) fn dispatch_tool(
@@ -31,22 +66,28 @@ impl WorkspaceSession {
         // would return empty results that read as "no matches". Report the real cause instead.
         // `ace_workspace_status` stays available -- it is the tool used to diagnose this.
         if let Some(err) = startup_error {
-            if name != "ace_workspace_status" && store.is_empty().unwrap_or(false) {
-                return (
-                    format!(
-                        "{}\n\nThe workspace index is empty, so no results can be returned. \
+            if name != "ace_workspace_status" {
+                match store.is_empty() {
+                    Ok(true) => {
+                        return (
+                            format!(
+                                "{}\n\nThe workspace index is empty, so no results can be returned. \
                      Run `local-ace index` and retry.",
-                        err
-                    ),
-                    true,
-                );
+                                err
+                            ),
+                            true,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => return (e.to_string(), true),
+                }
             }
         }
         if let Some(key) = missing_required(name, args) {
             return (
                 format!(
                     "[ERR_MISSING_ARG] `{}` requires `{}`. Supplied arguments: [{}]. \
-                 See tools/list for the expected schema.",
+                     See tools/list for the expected schema.",
                     name,
                     key,
                     arg_keys(args)
@@ -54,27 +95,40 @@ impl WorkspaceSession {
                 true,
             );
         }
+        if let Some(err) = validate_arg_types(name, args) {
+            return (err, true);
+        }
         // A search against an index that is still being built (or was never built) returns an
         // empty result set that reads as "nothing matched". Report the real state instead;
         // `ace_workspace_status` stays available because it is how the caller diagnoses this.
         if name != "ace_workspace_status" {
-            if let Some(age) = index_building_age_secs(store) {
-                return (
-                    format!(
-                        "[ERR_INDEX_BUILDING] Initial index is still building (started {}s ago); \
+            match index_building_age_secs(store) {
+                Ok(Some(age)) => {
+                    return (
+                        format!(
+                            "[ERR_INDEX_BUILDING] Initial index is still building (started {}s ago); \
                      retry shortly or use mode=\"lexical\".",
-                        age
-                    ),
-                    true,
-                );
+                            age
+                        ),
+                        true,
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return (e.to_string(), true),
             }
-            if store.is_empty().unwrap_or(false) {
-                return (
-                    "[ERR_INDEX_BUILDING] The index holds 0 chunks: it was never built, or the \
+            // `is_empty` returns Err for a broken or locked index; `.unwrap_or(false)` used to
+            // swallow that and let the tool run against a database it could not read.
+            match store.is_empty() {
+                Ok(true) => {
+                    return (
+                        "[ERR_INDEX_BUILDING] The index holds 0 chunks: it was never built, or the \
                  last build produced nothing. Run `local-ace index --root <dir>` first."
-                        .to_string(),
-                    true,
-                );
+                            .to_string(),
+                        true,
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => return (e.to_string(), true),
             }
         }
         match name {
@@ -97,10 +151,47 @@ impl WorkspaceSession {
                     ),
                     ),
                 };
-                let detail = args
+                // `vector` mode runs *only* the semantic channel, so with no vectors loaded it
+                // returns nothing -- and an empty reply is indistinguishable from "the query
+                // matched nothing". Say which one it is: the index may simply never have been
+                // built with an embedding provider, which is the default configuration.
+                let mode_note = if mode == "vector"
+                    && self
+                        .vec_index
+                        .as_ref()
+                        .map(|v| v.is_empty())
+                        .unwrap_or(true)
+                {
+                    if let Some(reason) = &self.degraded_reason {
+                        format!(
+                            "{}@note: mode=vector unavailable ({}); use mode=hybrid or mode=lexical\n",
+                            mode_note, reason
+                        )
+                    } else {
+                        format!(
+                            "{}@note: mode=vector found no vectors in this index; run `local-ace \
+                             index` with an embedding provider configured, or use mode=hybrid\n",
+                            mode_note
+                        )
+                    }
+                } else {
+                    mode_note
+                };
+                let requested_detail = args
                     .get("detail")
                     .and_then(|v| v.as_str())
                     .unwrap_or("peek");
+                let (detail, detail_note) = match requested_detail {
+                    "peek" | "full" => (requested_detail, String::new()),
+                    other => (
+                        "peek",
+                        format!(
+                            "@note: unknown detail {:?} ignored; valid: peek|full\n",
+                            other
+                        ),
+                    ),
+                };
+                let mode_note = format!("{}{}", mode_note, detail_note);
                 let path_prefix = args.get("path_prefix").and_then(|v| v.as_str());
                 // Same reasoning as the outline path below: `..` is never a repo-relative prefix,
                 // and a LIKE filter on `rel_path` would answer "0 hits" as if the search had run.
@@ -123,15 +214,16 @@ impl WorkspaceSession {
                 // purpose: a stale banner is time-dependent, so a reply that carries one must
                 // never be replayed later.
                 //
-                // The key uses `requested_mode`, not the normalised `mode`. An unknown mode falls
-                // back to hybrid and the reply carries a `@note:` saying so; keying on the
-                // normalised value would file that note under `hybrid` and replay it for callers
-                // who asked for hybrid outright.
+                // The key uses `requested_mode` and `requested_detail`, not the normalised
+                // values. An unknown mode falls back to hybrid and an unknown detail to peek,
+                // and each reply carries a `@note:` saying so; keying on the normalised value
+                // would file that note under the fallback slot and replay it for callers who
+                // asked for hybrid or peek outright.
                 let cache_key = SearchKey {
                     query: query.to_string(),
                     mode: requested_mode.to_string(),
                     path_prefix: path_prefix.map(|p| p.to_string()),
-                    detail: detail.to_string(),
+                    detail: requested_detail.to_string(),
                     max_tokens,
                 };
                 let cacheable = dirty.is_empty();
@@ -148,6 +240,13 @@ impl WorkspaceSession {
                 } else {
                     None
                 };
+                // A provider that is configured but failing (endpoint down, network cut)
+                // used to vanish into `.ok()`: the semantic channel contributed nothing
+                // and the caller received a perfectly normal lexical reply with no hint
+                // that half the channels had been skipped. Record the first failure and
+                // surface it after the search. A missing provider stays silent -- the
+                // semantic channel being absent is the default configuration.
+                let mut embed_failure: Option<String> = None;
                 match search_codebase_with_sym_store(
                     store,
                     sym_guard,
@@ -169,7 +268,13 @@ impl WorkspaceSession {
                         // query-side caller share the same cache instead of each keeping a
                         // private copy that only this tool benefits from.
                         let client = embed_client?;
-                        rt.block_on(client.embed_query_cached(q)).ok()
+                        match rt.block_on(client.embed_query_cached(q)) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                embed_failure.get_or_insert(e.to_string());
+                                None
+                            }
+                        }
                     },
                 ) {
                     Ok(hits) => {
@@ -179,11 +284,13 @@ impl WorkspaceSession {
                             &hit_paths,
                             Duration::from_secs(cfg.sync.stale_banner_grace_secs),
                         );
+                        let note_prefix = search_note_prefix(&mode_note, embed_failure.as_deref());
+                        let body_budget = budget_after_notes(max_tokens, &note_prefix);
                         let mut formatted = if detail == "full" {
                             format_full(
                                 &hits,
                                 mode,
-                                max_tokens,
+                                body_budget,
                                 cfg.retrieval.max_chunks_per_file,
                                 cfg.retrieval.enable_path_compression,
                                 banner.as_deref(),
@@ -192,15 +299,25 @@ impl WorkspaceSession {
                             format_peek(
                                 &hits,
                                 mode,
-                                max_tokens,
+                                body_budget,
                                 cfg.retrieval.enable_path_compression,
                                 banner.as_deref(),
                             )
                         };
-                        if !mode_note.is_empty() {
-                            formatted = format!("{}{}", mode_note, formatted);
+                        if !note_prefix.is_empty() {
+                            formatted = format!("{}{}", note_prefix, formatted);
                         }
-                        if cacheable && banner.is_none() {
+                        // `dirty` can change while the search runs. The banner only mentions
+                        // paths that happened to appear in this reply, so `banner.is_none()`
+                        // alone is not proof that the index was clean for the whole call.
+                        // A provider failure is likewise not part of the answer: it is a
+                        // transient condition, and freezing it into the cache slot would
+                        // keep reporting it after the endpoint recovered.
+                        if cacheable
+                            && banner.is_none()
+                            && dirty.is_empty()
+                            && embed_failure.is_none()
+                        {
                             self.search_cache.insert(
                                 self.synced_revision,
                                 cache_key,
@@ -213,7 +330,11 @@ impl WorkspaceSession {
                 }
             }
             "ace_symbol_outline" => {
-                if let Some(ids) = args.get("symbol_ids").and_then(|v| v.as_array()) {
+                if let Some(ids) = args
+                    .get("symbol_ids")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty())
+                {
                     let mut out = String::new();
                     let mut found = 0usize;
                     // One statement for the whole batch instead of one per id: a caller asking
@@ -316,10 +437,20 @@ impl WorkspaceSession {
             }
             "ace_find_references" => {
                 let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
-                let direction = args
+                let requested_direction = args
                     .get("direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("callers");
+                let (direction, direction_note) = match requested_direction {
+                    "callers" | "callees" | "both" => (requested_direction, String::new()),
+                    other => (
+                        "callers",
+                        format!(
+                            "@note: unknown direction {:?} ignored; valid: callers|callees|both\n",
+                            other
+                        ),
+                    ),
+                };
                 let include_history = args
                     .get("include_history")
                     .and_then(|v| v.as_bool())
@@ -334,7 +465,10 @@ impl WorkspaceSession {
                     .unwrap_or(1)
                     .clamp(1, 5) as usize;
 
-                let mut out = format!("@target: {} (direction={}", symbol, direction);
+                let mut out = format!(
+                    "{}@target: {} (direction={}",
+                    direction_note, symbol, direction
+                );
                 if let Some(hint) = file_hint {
                     out.push_str(&format!(", file_hint={}", hint));
                 }
@@ -412,8 +546,26 @@ impl WorkspaceSession {
                 if direction == "callees" || direction == "both" {
                     match store.find_callees(symbol, file_hint) {
                         Ok(edges) => {
-                            out.push_str(&format!("@callees: {}\n", edges.len()));
+                            let truncated =
+                                edges.len() >= ace_engine::storage::sqlite::NEIGHBOUR_QUERY_LIMIT;
+                            out.push_str(&format!("@callees: {}", edges.len()));
+                            if truncated {
+                                out.push_str(&format!(
+                                    ", truncated at {}",
+                                    ace_engine::storage::sqlite::NEIGHBOUR_QUERY_LIMIT
+                                ));
+                            }
+                            if direction == "callees" && depth > 1 {
+                                out.push_str(" (depth ignored for callees; direct calls only)");
+                            }
+                            out.push('\n');
                             for (i, e) in edges.iter().enumerate() {
+                                // A callee's file is just as much a "touched file" as a
+                                // caller's: without this, `direction=callees` (or `both`)
+                                // silently returned no `@git_decisions` at all.
+                                if let Some(path) = &e.dst_file_path {
+                                    touched_files.push(path.clone());
+                                }
                                 out.push_str(&format!(
                                     "[{}] -> {} ({}:{}) [{}:{:.2}]\n",
                                     i + 1,
@@ -429,19 +581,22 @@ impl WorkspaceSession {
                     }
                 }
                 if include_history && !touched_files.is_empty() {
-                    if let Ok(decs) = store.get_git_decisions_for_files(&touched_files, 5) {
-                        if !decs.is_empty() {
-                            out.push_str("\n@git_decisions:\n");
-                            for d in decs {
-                                out.push_str(&format!(
-                                    "- [{}] {} ({}): {}\n",
-                                    d.decision_type,
-                                    &d.commit_hash[..d.commit_hash.len().min(7)],
-                                    d.rel_path,
-                                    d.subject
-                                ));
+                    match store.get_git_decisions_for_files(&touched_files, 5) {
+                        Ok(decs) => {
+                            if !decs.is_empty() {
+                                out.push_str("\n@git_decisions:\n");
+                                for d in decs {
+                                    out.push_str(&format!(
+                                        "- [{}] {} ({}): {}\n",
+                                        d.decision_type,
+                                        short_commit_hash(&d.commit_hash),
+                                        d.rel_path,
+                                        d.subject
+                                    ));
+                                }
                             }
                         }
+                        Err(e) => out.push_str(&format!("\n@note: git history unavailable: {e}\n")),
                     }
                 }
                 (out, false)
@@ -466,16 +621,25 @@ impl WorkspaceSession {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
+                // A failed graph read must not look like "no related files": the tool's whole
+                // answer is derived from this slice, so an empty fallback would report a
+                // confident zero ranking over SQL that never ran.
+                let edges_vec = match &self.related_graph_cache {
+                    Some(cache) if cache.revision == self.synced_revision => None,
+                    _ => match store.load_weighted_file_graph() {
+                        Ok(edges) => Some(edges),
+                        Err(e) => return (format!("[ERR_GRAPH] {e:#}"), true),
+                    },
+                };
+                if let Some(edges) = edges_vec {
+                    self.related_graph_cache = Some(RelatedGraphCache {
+                        revision: self.synced_revision,
+                        edges,
+                    });
+                }
                 let edges_slice: &[(String, String, f64)] = match &self.related_graph_cache {
-                    Some(cache) if cache.revision == self.synced_revision => &cache.edges,
-                    _ => {
-                        let edges_vec = store.load_weighted_file_graph().unwrap_or_default();
-                        self.related_graph_cache = Some(RelatedGraphCache {
-                            revision: self.synced_revision,
-                            edges: edges_vec,
-                        });
-                        &self.related_graph_cache.as_ref().unwrap().edges
-                    }
+                    Some(cache) => &cache.edges,
+                    None => return ("[ERR_GRAPH] related-file graph is unavailable".into(), true),
                 };
                 let ranked = personalized_pagerank(edges_slice, &paths, limit);
                 let mut out = format!(
@@ -484,60 +648,105 @@ impl WorkspaceSession {
                     ranked.len()
                 );
                 let mut rel_paths = Vec::new();
+                let mut repo_map_error: Option<String> = None;
                 for (i, (p, score)) in ranked.iter().enumerate() {
                     rel_paths.push(p.clone());
                     out.push_str(&format!("[{}] {} (score={:.4})\n", i + 1, p, score));
                     if include_repo_map {
-                        if let Ok(syms) = store.get_symbols_by_path(p) {
-                            let key_syms: Vec<String> = syms
-                                .into_iter()
-                                .filter(|s| s.rel_path == *p && s.kind != "module")
-                                .take(4)
-                                .map(|s| format!("{}[id:{}]", s.name, s.id))
-                                .collect();
-                            if !key_syms.is_empty() {
-                                out.push_str(&format!("    exports: {}\n", key_syms.join(", ")));
+                        match store.get_symbols_by_path(p) {
+                            Ok(syms) => {
+                                let key_syms: Vec<String> = syms
+                                    .into_iter()
+                                    .filter(|s| s.rel_path == *p && s.kind != "module")
+                                    .take(4)
+                                    .map(|s| format!("{}[id:{}]", s.name, s.id))
+                                    .collect();
+                                if !key_syms.is_empty() {
+                                    out.push_str(&format!(
+                                        "    exports: {}\n",
+                                        key_syms.join(", ")
+                                    ));
+                                }
+                            }
+                            // A failed symbols read must not silently erase the `exports:`
+                            // lines: record it once and keep the ranking itself.
+                            Err(e) => {
+                                if repo_map_error.is_none() {
+                                    repo_map_error = Some(e.to_string());
+                                }
                             }
                         }
                     }
                 }
+                if let Some(e) = repo_map_error {
+                    out.push_str(&format!("\n@note: repo map unavailable: {e}\n"));
+                }
                 if include_history && !rel_paths.is_empty() {
-                    if let Ok(decs) = store.get_git_decisions_for_files(&rel_paths, 5) {
-                        if !decs.is_empty() {
-                            out.push_str("\n@git_decisions:\n");
-                            for d in decs {
-                                out.push_str(&format!(
-                                    "- [{}] {} ({}): {}\n",
-                                    d.decision_type,
-                                    &d.commit_hash[..d.commit_hash.len().min(7)],
-                                    d.rel_path,
-                                    d.subject
-                                ));
+                    match store.get_git_decisions_for_files(&rel_paths, 5) {
+                        Ok(decs) => {
+                            if !decs.is_empty() {
+                                out.push_str("\n@git_decisions:\n");
+                                for d in decs {
+                                    out.push_str(&format!(
+                                        "- [{}] {} ({}): {}\n",
+                                        d.decision_type,
+                                        short_commit_hash(&d.commit_hash),
+                                        d.rel_path,
+                                        d.subject
+                                    ));
+                                }
                             }
                         }
+                        Err(e) => out.push_str(&format!("\n@note: git history unavailable: {e}\n")),
                     }
                 }
                 (out, false)
             }
             "ace_workspace_status" => {
                 drop(store_guard);
-                let action = args
+                let requested_action = args
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("status");
+                let (action, action_note) = match requested_action {
+                    "status" | "sync_now" => (requested_action, String::new()),
+                    other => (
+                        "status",
+                        format!(
+                            "@note: unknown action {:?} ignored; valid: status|sync_now\n",
+                            other
+                        ),
+                    ),
+                };
                 if action == "sync_now" {
                     // Bumping the revision invalidates every revision-keyed cache (SearchCache,
                     // RelatedGraphCache). Updating `self.synced_revision` immediately afterwards
                     // ensures we do not trigger a redundant second outbox drain + vector rebuild
                     // on the very next tool call.
+                    let mut changed = false;
+                    let cutoff = std::time::Instant::now();
                     match self.writer.reconcile() {
                         Ok(report) => {
-                            if report.added_or_updated > 0 || report.deleted > 0 {
-                                self.dirty.bump_revision();
-                                self.synced_revision = self.dirty.revision();
-                            }
+                            self.dirty.clear_all_older_than(cutoff);
+                            changed |= report.added_or_updated > 0 || report.deleted > 0;
                         }
                         Err(e) => return (e.to_string(), true),
+                    }
+                    // File reconciliation and git history are separate tables: a commit of
+                    // already-indexed files leaves the file walk unchanged, so without this
+                    // scan `include_history` and the co-change graph stay stale until restart.
+                    match self.writer.scan_git_history() {
+                        Ok(report) => {
+                            changed |= !report.skipped
+                                && (report.commits_scanned > 0
+                                    || report.decisions_recorded > 0
+                                    || report.cochange_pairs > 0);
+                        }
+                        Err(e) => eprintln!("[ERR_GIT_SCAN] git history scan failed: {e:#}"),
+                    }
+                    if changed {
+                        self.dirty.bump_revision();
+                        self.synced_revision = self.dirty.revision();
                     }
                     self.refresh_derived_state();
                 }
@@ -552,6 +761,17 @@ impl WorkspaceSession {
                             if let Some(err) = self.startup_error.as_deref() {
                                 obj.insert("startup_error".to_string(), json!(err));
                             }
+                            // A watcher that failed to register is a dead background
+                            // reindexer: later disk edits would never enter the index.
+                            obj.insert(
+                                "watcher_healthy".to_string(),
+                                json!(self.watcher.is_healthy()),
+                            );
+                            // M3: another process replaced the index database; this
+                            // session is serving the orphaned old inode until restart.
+                            if let Some(msg) = self.db_replaced.as_deref() {
+                                obj.insert("db_replaced".to_string(), json!(msg));
+                            }
                             // `stats()` derives `storage_tier` from chunk counts; the session
                             // knows what is actually being served and, while degraded, why
                             // (PRD 4.14/4.15). Surface both instead of the estimate.
@@ -562,24 +782,51 @@ impl WorkspaceSession {
                                         json!("tier_b_partitioned_ann"),
                                     );
                                 }
-                                Some(VectorIndex::TierA(_)) => {
-                                    if let Some(reason) = self.degraded_reason.as_deref() {
-                                        obj.insert(
-                                            "storage_tier".to_string(),
-                                            json!("tier_a_sqlite_simd (degraded)"),
-                                        );
-                                        obj.insert("degraded_reason".to_string(), json!(reason));
-                                    }
+                                Some(VectorIndex::TierA(_)) if self.degraded_reason.is_some() => {
+                                    obj.insert(
+                                        "storage_tier".to_string(),
+                                        json!("tier_a_sqlite_simd (degraded)"),
+                                    );
                                 }
                                 _ => {}
                             }
+                            // Degradation is independent of whether a vector index exists: a
+                            // provider whose client failed to construct (or a snapshot that
+                            // failed to load) leaves `vec_index = None`, and gating the reason
+                            // on `Some(TierA)` silently dropped it in exactly the case the
+                            // diagnostic is needed for.
+                            if let Some(reason) = self.degraded_reason.as_deref() {
+                                obj.insert("degraded_reason".to_string(), json!(reason));
+                            }
                         }
-                        (serde_json::to_string_pretty(&v).unwrap_or_default(), false)
+                        let mut text = serde_json::to_string_pretty(&v).unwrap_or_default();
+                        if !action_note.is_empty() {
+                            text = format!("{}{}", action_note, text);
+                        }
+                        (text, false)
                     }
                     Err(e) => (e.to_string(), true),
                 }
             }
             _ => (format!("[ERR_UNKNOWN_TOOL] Unknown tool: {}", name), true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_prepended_note_is_charged_against_the_reply_budget() {
+        assert_eq!(budget_after_notes(600, ""), 600);
+        let note = "@note: unknown mode \"bogus\" ignored; valid: hybrid|lexical|vector|regex\n";
+        let budget = budget_after_notes(600, note);
+        assert!(budget < 600, "the note must cost something: {budget}");
+        assert!(
+            budget + estimate_tokens(note) == 600,
+            "body plus note must equal the advertised budget"
+        );
+        assert_eq!(budget_after_notes(1, note), 0, "never underflow");
     }
 }

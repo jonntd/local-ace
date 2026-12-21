@@ -21,6 +21,9 @@ impl RrfWeights {
     /// total, so a capped run is still comparable to an uncapped one -- only the balance
     /// between channels changes, not the overall score scale.
     pub fn with_semantic_cap(self, cap: f64) -> Self {
+        if !cap.is_finite() {
+            return self;
+        }
         let cap = cap.clamp(0.0, 1.0);
         if self.sem <= cap {
             return self;
@@ -110,6 +113,14 @@ const TEST_DEMOTION_MULT: f64 = 0.72;
 const DOC_DEMOTION_MULT: f64 = 0.80;
 /// Demotion applied to glossary/i18n translation tables when the query is not asking about them.
 const GLOSSARY_DEMOTION_MULT: f64 = 0.55;
+
+/// Upper bound on how many clauses a decomposed query may fan out into.
+///
+/// Every clause costs one query embedding and one fused search, so the count is a latency and
+/// cost multiplier, not a quality knob. Eight is the point where the 0.1-per-clause weight
+/// decay still leaves the last clause at 0.3 -- beyond that the tail contributes nothing but
+/// work. See the floor on `weight` at the decompose call site.
+const MAX_DECOMPOSE_CLAUSES: usize = 8;
 
 const KNOWN_FILE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cc", "cpp",
@@ -224,9 +235,13 @@ fn fast_path_hits(
             chunk.primary_symbol_id.is_some() && chunk.symbol_name.eq_ignore_ascii_case(q_ident)
         });
 
-    if definition.is_none() && lex_hits.len() != 1 {
-        return None;
-    }
+    // Only a found definition makes the lexical answer conclusive. A single lexical row used
+    // to qualify on its own (`lex_hits.len() == 1`), which turned the fast path into a recall
+    // hole: one chunk that merely *mentions* the identifier -- a comment, a call site, a doc
+    // line -- suppressed the semantic channel entirely, and the caller got one weak hit where
+    // the fused path would have returned the definition. "Cheaper, never less accurate" only
+    // holds if the definition is actually in hand.
+    definition?;
 
     let mut ordered: Vec<&ace_core::model::ChunkRecord> = Vec::with_capacity(lex_hits.len());
     if let Some(idx) = definition {
@@ -390,6 +405,11 @@ where
     if opts.decompose {
         let parts = decompose_query(query);
         if parts.len() > 1 {
+            // Bounded here rather than in `decompose_query`: splitting is a pure text
+            // operation and its output is public, but *consuming* every clause costs one
+            // query embedding plus a full fused search each. A comma-heavy query (fifty
+            // clauses is a paste away) used to fan out into fifty embedding calls.
+            let parts = &parts[..parts.len().min(MAX_DECOMPOSE_CLAUSES)];
             let mut merged: HashMap<i64, SearchHit> = HashMap::new();
             for (i, part) in parts.iter().enumerate() {
                 let part_vec = if can_embed { embed_query(part) } else { None };
@@ -404,11 +424,19 @@ where
                     top_k,
                     SearchOptions {
                         decompose: false,
+                        rerank: false,
                         ..opts
                     },
                 )?;
                 // Earlier clauses keep a slight edge; later ones cannot dominate.
-                let weight = 1.0 - 0.1 * i as f64;
+                //
+                // Floored at zero: `1.0 - 0.1 * i` reaches exactly 0.0 at i = 10 and goes
+                // negative after that, and a negative multiplier does not "demote" a clause --
+                // it inverts the merge, because `h.score > existing.score` then keeps the
+                // *worse* candidate. The clause cap above already keeps `i <= 7`; the floor
+                // is what makes that invariant local to this line instead of a fact about a
+                // constant three screens away.
+                let weight = (1.0 - 0.1 * i as f64).max(0.0);
                 for mut h in sub {
                     h.score *= weight;
                     match merged.get_mut(&h.chunk_id) {
@@ -429,10 +457,12 @@ where
                 }
             }
             let mut out: Vec<SearchHit> = merged.into_values().collect();
-            if opts.rerank {
-                rerank(&mut out, query, opts.glossary);
+            if !is_vector_only {
+                if opts.rerank {
+                    rerank(&mut out, query, opts.glossary);
+                }
+                apply_code_priority(&mut out, query);
             }
-            apply_code_priority(&mut out, query);
             sort_hits(&mut out);
             out.truncate(top_k);
             return Ok(out);
@@ -445,7 +475,8 @@ where
     // the lexical scoring does not depend on a call that may never happen.
     let weights =
         classify_query_weights(query, can_embed).with_semantic_cap(opts.max_semantic_weight);
-    let q_lower = query.to_ascii_lowercase();
+    let q_trimmed = query.trim();
+    let q_lower = q_trimmed.to_ascii_lowercase();
     // `personalized pagerank` must still match the identifier `personalized_pagerank`.
     // Without this, natural-language phrasing of an exact symbol name loses to chunks that
     // merely mention both words.
@@ -614,7 +645,15 @@ where
         if let (Some(vi), Some(qv)) = (vec_index, query_vec) {
             if (mode == "hybrid" || is_vector_only) && !vi.is_empty() {
                 let sem_hits = if let Some(pref) = path_prefix {
-                    let allowed = store.get_chunk_ids_by_path_prefix(pref)?;
+                    // A `HashSet`, not the `Vec` the query returns: the predicate runs once per
+                    // probed candidate, and Tier B probes whole partitions when the filter
+                    // rejects most of them, so a linear scan here turns a `path_prefix` search
+                    // into O(candidates x chunks-in-prefix) -- quadratic on a wide prefix like
+                    // `crates/`.
+                    let allowed: std::collections::HashSet<i64> = store
+                        .get_chunk_ids_by_path_prefix(pref)?
+                        .into_iter()
+                        .collect();
                     if allowed.is_empty() {
                         Vec::new()
                     } else {
@@ -683,25 +722,64 @@ where
         Ok(out)
     })
 }
+/// Splits a query into lowercase ASCII words for the "did the caller ask about X" tests.
+///
+/// Whole-word comparison, not `contains`: `"test"` is a substring of `latest`, `contest` and
+/// `greatest`, `"spec"` of `specific` and `inspect`, `"doc"` of `docker`. Any of those turned
+/// the corresponding demotion off for a query that never mentioned tests, specs or docs --
+/// e.g. "latest release" silently stopped demoting test files.
+fn query_words(query: &str) -> Vec<String> {
+    query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when any query word is exactly one of `needles`.
+///
+/// An explicit list rather than a prefix match: `doc*` would match `docker`, which is the bug
+/// this replaced. Adding a spelling here is cheap; guessing at morphology is not.
+fn mentions_any(words: &[String], needles: &[&str]) -> bool {
+    words.iter().any(|w| needles.contains(&w.as_str()))
+}
+
 fn query_mentions_tests(query: &str) -> bool {
-    let q = query.to_ascii_lowercase();
-    q.contains("test")
-        || q.contains("spec")
-        || q.contains("mock")
-        || q.contains("bench")
-        || query.contains("测试")
+    let words = query_words(query);
+    mentions_any(
+        &words,
+        &[
+            "test",
+            "tests",
+            "spec",
+            "specs",
+            "mock",
+            "mocks",
+            "bench",
+            "benchmark",
+            "benchmarks",
+        ],
+    ) || query.contains("测试")
         || query.contains("单测")
         || query.contains("基准")
 }
 
 fn query_mentions_docs(query: &str) -> bool {
-    let q = query.to_ascii_lowercase();
-    q.contains("doc")
-        || q.contains("readme")
-        || q.contains("prd")
-        || q.contains("guide")
-        || q.contains("markdown")
-        || query.contains("文档")
+    let words = query_words(query);
+    mentions_any(
+        &words,
+        &[
+            "doc",
+            "docs",
+            "documentation",
+            "readme",
+            "prd",
+            "guide",
+            "guides",
+            "markdown",
+        ],
+    ) || query.contains("文档")
         || query.contains("指南")
         || query.contains("说明")
 }
@@ -783,9 +861,18 @@ pub(crate) fn sort_hits(out: &mut [SearchHit]) {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.symbol_name.is_empty().cmp(&a.symbol_name.is_empty()))
+            // Ascending on `is_empty`, so `false` (has a symbol name) sorts before `true`.
+            // The comparator used to read `b...cmp(&a...)`, which put every symbol-less chunk
+            // ahead of every definition on a tie -- the exact opposite of what this line is
+            // for. RRF ties are common (the score depends only on rank), so the reversal was
+            // visible in most replies, not an edge case.
+            .then_with(|| a.symbol_name.is_empty().cmp(&b.symbol_name.is_empty()))
             .then_with(|| a.rel_path.cmp(&b.rel_path))
             .then_with(|| a.start_line.cmp(&b.start_line))
+            // Same file and same start line is reachable (merged siblings, overlapping
+            // fallback windows); without a unique final key the stable sort kept the
+            // HashMap order and `truncate(top_k)` could pick a different hit per run.
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
     });
 }
 
@@ -1808,6 +1895,189 @@ mod tests {
                 b.score
             );
         }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Builds one lexical-pool row. `primary_symbol_id` is what distinguishes a definition
+    /// chunk from a chunk that merely mentions the name.
+    fn lex_row(
+        id: i64,
+        symbol: &str,
+        primary: Option<i64>,
+        content: &str,
+    ) -> (ace_core::model::ChunkRecord, f64) {
+        (
+            ace_core::model::ChunkRecord {
+                id,
+                file_id: 1,
+                primary_symbol_id: primary,
+                rel_path: "src/a.rs".to_string(),
+                symbol_name: symbol.to_string(),
+                start_line: 1,
+                end_line: 2,
+                non_ws_chars: content.len(),
+                content: content.to_string(),
+                pretokenized: String::new(),
+            },
+            1.0,
+        )
+    }
+
+    /// RRF scores depend only on rank, so an equal score is the common case, not an edge case.
+    /// The comparator sorted symbol-less chunks *first* -- the opposite of its own comment --
+    /// so prose and file headers outranked definitions on every tie.
+    #[test]
+    fn test_a_chunk_with_a_symbol_name_wins_a_score_tie() {
+        let mut hits = vec![
+            hit("a.rs", "", "prose that happens to mention save", 0.0166),
+            hit("b.rs", "save", "fn save(&mut self) {}", 0.0166),
+        ];
+        sort_hits(&mut hits);
+        assert_eq!(
+            hits[0].symbol_name, "save",
+            "the definition must win a tie against a symbol-less chunk"
+        );
+        assert_eq!(hits[1].rel_path, "a.rs");
+    }
+
+    /// Two chunks in the same file can start on the same line (a merged sibling and its
+    /// first symbol, or overlapping fallback windows). The comparator stopped at
+    /// `start_line`, so their relative order -- and which one survives `truncate(top_k)` --
+    /// came from `HashMap` iteration order and changed between runs.
+    #[test]
+    fn test_a_full_score_tie_is_broken_by_chunk_id() {
+        let mut a = hit("a.rs", "save", "fn save() {}", 0.0166);
+        a.chunk_id = 7;
+        let mut b = hit("a.rs", "save", "fn save() {}", 0.0166);
+        b.chunk_id = 3;
+
+        let mut forward = vec![a.clone(), b.clone()];
+        sort_hits(&mut forward);
+        let mut reversed = vec![b, a];
+        sort_hits(&mut reversed);
+
+        assert_eq!(
+            forward[0].chunk_id, 3,
+            "chunk id must break the remaining tie"
+        );
+        assert_eq!(
+            forward.iter().map(|h| h.chunk_id).collect::<Vec<_>>(),
+            reversed.iter().map(|h| h.chunk_id).collect::<Vec<_>>(),
+            "order must not depend on the input order"
+        );
+    }
+
+    /// A single lexical row used to qualify on its own, so one comment mentioning the
+    /// identifier suppressed the semantic channel and the caller got that row instead of the
+    /// definition. Only an actual definition makes the lexical answer conclusive.
+    #[test]
+    fn test_fast_path_declines_a_lone_mention_that_is_not_the_definition() {
+        let weights = RrfWeights {
+            lex: 0.60,
+            sem: 0.0,
+            sym: 0.40,
+        };
+
+        let mention = vec![lex_row(
+            10,
+            "comment",
+            None,
+            "// see save() for the write path",
+        )];
+        assert!(
+            fast_path_hits(&mention, "save", "save", weights, 60.0).is_none(),
+            "a lone non-definition must not short-circuit the semantic channel"
+        );
+
+        let definition = vec![lex_row(11, "save", Some(100), "fn save(&mut self) {}")];
+        assert!(
+            fast_path_hits(&definition, "save", "save", weights, 60.0).is_some(),
+            "the definition itself still qualifies"
+        );
+    }
+
+    /// A query word must match whole. Substring matching made `"test"` fire on `latest` and
+    /// `"doc"` on `docker`, which silently turned the test/doc demotion off for queries that
+    /// never mentioned either.
+    #[test]
+    fn test_a_test_or_doc_mention_must_be_a_whole_word() {
+        assert!(!query_mentions_tests("latest release notes"));
+        assert!(!query_mentions_tests("a contest of wits"));
+        assert!(!query_mentions_docs("docker compose setup"));
+        assert!(!query_mentions_docs("inspect the specific path"));
+
+        assert!(query_mentions_tests("unit test for sync"));
+        assert!(query_mentions_tests("benchmarks for the hot path"));
+        assert!(query_mentions_docs("read the docs"));
+        assert!(query_mentions_docs("prd section 7"));
+    }
+
+    /// Every clause costs one query embedding plus one fused search, so a comma-heavy query
+    /// must not fan out without bound.
+    #[test]
+    fn test_decompose_stops_after_the_clause_cap() {
+        use crate::storage::simd::MemoryVectorStore;
+
+        let path = std::env::temp_dir().join(format!(
+            "ace_decomp_cap_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SqliteStore::open(&path).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1, 'src/auth.rs', 'rust', 20, 1, X'01', 0);
+                 INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 'src/auth.rs', 'verify_token', X'02', 1, 3, 16, 'fn verify_token() {}', 'fn verify token');",
+            )
+            .unwrap();
+
+        let mut mem = MemoryVectorStore::new(2);
+        mem.upsert_f32(10, &[1.0, 0.0]);
+        let vi = VectorIndex::TierA(mem);
+
+        // 12 clauses, each two words so the >= 2-word filter keeps every one of them.
+        let query: String = (1..=12)
+            .map(|i| format!("auth clause{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(
+            decompose_query(&query).len(),
+            12,
+            "the split itself is unbounded"
+        );
+
+        let mut embed_calls = 0usize;
+        let _ = search_codebase_with_embedder(
+            &store,
+            Some(&vi),
+            &query,
+            "hybrid",
+            None,
+            60.0,
+            5,
+            SearchOptions {
+                decompose: true,
+                rerank: false,
+                ..Default::default()
+            },
+            |_| {
+                embed_calls += 1;
+                Some(vec![1.0, 0.0])
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            embed_calls, MAX_DECOMPOSE_CLAUSES,
+            "the consumer must bound the fan-out even though decompose_query does not"
+        );
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

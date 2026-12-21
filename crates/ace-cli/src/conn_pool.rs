@@ -423,6 +423,10 @@ where
     if max_chunks == 0 {
         return Ok(0);
     }
+    // Reconcile queues every chunk of a changed file, including unchanged chunks whose
+    // vector is already in `embedding_cache`. Clear those rows before taking work so a
+    // cached hash is never sent to the provider (and billed) again.
+    store.clear_embedded_outbox(model)?;
     let started = Instant::now();
     let mut total = 0usize;
     loop {
@@ -589,6 +593,64 @@ mod tests {
         assert_eq!(drained, 0);
         drop(store);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// An outbox row whose chunk already has a cached vector must not be sent to the
+    /// provider again. Reconcile re-queues every chunk of a changed file, so an edit to one
+    /// function used to re-embed (and re-bill) every unchanged sibling chunk in that file.
+    #[test]
+    fn test_drain_skips_outbox_rows_whose_vector_is_already_cached() {
+        let dir =
+            std::env::temp_dir().join(format!("ace_conn_pool_drain_cached_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn a() -> usize { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "pub fn b() -> usize { 2 }\n").unwrap();
+        let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
+        let mut cfg = AceConfig::default();
+        cfg.embedding.provider = "openai_compat".to_string();
+        cfg.embedding.model = "test-model".to_string();
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let unembedded = store.get_unembedded_chunks("test-model").unwrap();
+        assert!(
+            unembedded.len() >= 2,
+            "the fixture must queue at least two chunks"
+        );
+        // Give the first queued chunk its vector, leaving its outbox row behind as a crash
+        // between the cache write and the queue clear would.
+        let cached_hash = unembedded[0].0.clone();
+        store
+            .insert_embeddings_batch("test-model", &[(cached_hash.clone(), vec![1.0, 0.0])])
+            .unwrap();
+
+        let mut sent_hashes: Vec<Vec<u8>> = Vec::new();
+        let drained = drain_outbox_with(
+            &mut store,
+            "test-model",
+            64,
+            Duration::from_secs(1),
+            |items, on_batch| {
+                sent_hashes.extend(items.iter().map(|(h, _)| h.clone()));
+                let vecs: Vec<(Vec<u8>, Vec<f32>)> = items
+                    .iter()
+                    .map(|(h, _)| (h.clone(), vec![1.0, 0.0]))
+                    .collect();
+                let n = vecs.len();
+                on_batch(vecs)?;
+                Ok(n)
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !sent_hashes.contains(&cached_hash),
+            "a chunk whose vector is already cached must not be sent to the provider"
+        );
+        assert!(drained >= 1, "the other queued chunks still need embedding");
+        assert_eq!(store.outbox_pending_count().unwrap(), 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// N2: a slow embedder facing 500 queued outbox entries must yield once its

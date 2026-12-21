@@ -29,7 +29,7 @@ pub fn personalized_pagerank(
         if adj.len() < needed {
             adj.resize_with(needed, Vec::new);
         }
-        if *w > 0.0 {
+        if w.is_finite() && *w > 0.0 {
             adj[uid].push((vid, *w));
             adj[vid].push((uid, *w * 0.8));
         }
@@ -59,7 +59,7 @@ pub fn personalized_pagerank(
         }
         for u in 0..n {
             let out_sum: f64 = adj[u].iter().map(|(_, w)| *w).sum();
-            if out_sum > 0.0 {
+            if out_sum.is_finite() && out_sum > 0.0 {
                 for &(v, w) in &adj[u] {
                     next[v] += alpha * rank[u] * (w / out_sum);
                 }
@@ -79,7 +79,13 @@ pub fn personalized_pagerank(
         .filter(|(name, score)| !seeds.contains(name) && *score > 0.0)
         .collect();
 
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            // Node ids follow edge order, which comes from unordered SQL rows. Without a
+            // path tiebreak, symmetric neighbors swapped places between runs.
+            .then_with(|| a.0.cmp(&b.0))
+    });
     ranked.truncate(limit);
     ranked
 }
@@ -97,5 +103,48 @@ mod tests {
         let res = personalized_pagerank(&edges, &["a.rs".into()], 5);
         assert_eq!(res[0].0, "b.rs");
         assert!(res[0].1 > res[1].1);
+    }
+
+    /// Equal PPR scores used to keep whatever order the edge slice arrived in, and that
+    /// slice comes from unordered SQL rows. Two symmetric neighbors must come back in path
+    /// order regardless of which edge was listed first.
+    #[test]
+    fn test_related_file_ties_break_by_path_not_edge_order() {
+        let first = personalized_pagerank(
+            &[
+                ("c.rs".into(), "a.rs".into(), 1.0),
+                ("b.rs".into(), "a.rs".into(), 1.0),
+            ],
+            &["a.rs".into()],
+            5,
+        );
+        let second = personalized_pagerank(
+            &[
+                ("b.rs".into(), "a.rs".into(), 1.0),
+                ("c.rs".into(), "a.rs".into(), 1.0),
+            ],
+            &["a.rs".into()],
+            5,
+        );
+        let names =
+            |r: &[(String, f64)]| -> Vec<String> { r.iter().map(|(n, _)| n.clone()).collect() };
+        assert_eq!(
+            names(&first),
+            names(&second),
+            "ties must not depend on edge order"
+        );
+        assert_eq!(names(&first), vec!["b.rs".to_string(), "c.rs".to_string()]);
+    }
+
+    #[test]
+    fn test_infinite_edge_weights_do_not_poison_pagerank_with_nan() {
+        let edges = vec![
+            ("a.rs".to_string(), "b.rs".to_string(), f64::INFINITY),
+            ("a.rs".to_string(), "c.rs".to_string(), 1.0),
+        ];
+        let ranked = personalized_pagerank(&edges, &["a.rs".to_string()], 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].0, "c.rs");
+        assert!(ranked[0].1.is_finite());
     }
 }

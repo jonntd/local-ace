@@ -4,10 +4,10 @@ mod tests_cascade;
 #[cfg(test)]
 mod tests_imports;
 
-use imports::resolve_imports;
 pub(crate) use imports::{module_candidates, normalize_crate_name, parent_dir, probe_js_path};
+use imports::{resolve_imports, sync_import_edges};
 
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
@@ -21,7 +21,7 @@ use std::path::Path;
 /// candidate whose arity matches the call site" tie-break cannot live in a scalar
 /// subquery. Joining first puts both columns in one scope and sidesteps the limitation.
 pub fn resolve_edges_in_tx(tx: &Transaction) -> rusqlite::Result<usize> {
-    resolve_edges_in_tx_scoped(tx, false, None)
+    resolve_edges_in_tx_scoped(tx, false, &[], None)
 }
 
 /// Filter appended to every level's `WHERE` when resolution is scoped.
@@ -47,12 +47,16 @@ fn with_scope(sql: &str, scoped: bool) -> String {
 ///
 /// `scoped = true` means the caller has filled the temp table `_edge_scope(edge_id)` with the
 /// edges that could have changed; see `SCOPE_FILTER` for why that is a safe restriction.
+/// `changed_files` are the file ids the reconcile rewrote or deleted; they, together with the
+/// files whose imports `resolve_imports` resolves here, define which file-level import edges
+/// `sync_import_edges` has to repair.
 ///
 /// `workspace_root` feeds the config-file import maps (tsconfig/Cargo.toml/go.mod, PRD
 /// §5.19): `None` skips that layer, which is what the in-memory test databases do.
 pub fn resolve_edges_in_tx_scoped(
     tx: &Transaction,
     scoped: bool,
+    changed_files: &[i64],
     workspace_root: Option<&Path>,
 ) -> rusqlite::Result<usize> {
     // Defensive: an empty scope resolves nothing, which is the safe failure mode. A missing
@@ -64,8 +68,14 @@ pub fn resolve_edges_in_tx_scoped(
     }
     // Imports are deliberately left unscoped: resolving one is a path lookup, the pass costs
     // well under a millisecond, and a new file can make an import in an *unchanged* file
-    // resolvable.
-    resolve_imports(tx, workspace_root)?;
+    // resolvable. It reports which files it touched so the import-edge repair below stays
+    // correct for those files too.
+    let (_resolved_imports, reimported_files) = resolve_imports(tx, workspace_root)?;
+    // Freshly resolved imports (and any left over from an older index without these rows)
+    // gain their file edges here, so the graph sees PRD §7.3's `imports`/`reexports`
+    // weights without a full reindex. Scoped, this touches only the changed files -- an
+    // unscoped repair scans every `edges` row because `source` has no index.
+    sync_import_edges(tx, scoped, changed_files, &reimported_files)?;
 
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _edge_match(
@@ -133,12 +143,20 @@ fn apply_level(tx: &Transaction, conf: f64, match_sql: &str) -> rusqlite::Result
 /// symbol (`pub use crate::core::thing;`) never resolved. The chain is walked in Rust because
 /// it is a variable-length path over `imports`, which SQLite cannot express without recursion
 /// that the bundled build does not enable.
+///
+/// The old implementation loaded every import and every symbol into memory before walking.
+/// That was fine for a full reindex, but the walk also runs on single-file edits, where a
+/// handful of pending edges pulled 180k rows through HashMap inserts. All three maps are now
+/// loaded on demand from indexes: aliases for the pending edges' own files (the only lookup
+/// keys the start of a walk can produce), and re-export rows / symbols per BFS node. The
+/// `ORDER BY id` clauses replicate the old full-scan order, so duplicate keys resolve to the
+/// same winner (last row for `HashMap::insert` maps, first row for the `or_insert` symbol
+/// map) and the walk's results are unchanged.
 fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
     const MAX_HOPS: usize = 3;
 
-    // The pending set comes first: this function loads every import and every symbol into
-    // memory, which is only worth paying for when there is at least one unresolved bare call.
-    // A scoped pass usually has none, and then the maps are pure overhead.
+    // The pending set comes first: the maps below are only worth loading when there is at
+    // least one unresolved bare call.
     let mut pending: Vec<(i64, i64, String)> = Vec::new();
     {
         let sql = with_scope(
@@ -162,17 +180,35 @@ fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usi
         return Ok(0);
     }
 
-    // (file_id, local_alias) -> (imported_name, resolved_file_id)
+    // (file_id, local_alias) -> (imported_name, resolved_file_id), restricted to the files
+    // that own a pending edge: `aliases.get(&(src_file, hint))` is the only read, and a
+    // walk can only start from a pending edge's file. The driving set goes through a temp
+    // table -- a full reconcile can name every file in the repo, which would blow past
+    // SQLite's bound-parameter limit as an IN-list.
+    let mut alias_files: Vec<i64> = pending.iter().map(|(_, f, _)| *f).collect();
+    alias_files.sort_unstable();
+    alias_files.dedup();
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _alias_files(file_id INTEGER PRIMARY KEY);
+         DELETE FROM _alias_files;",
+    )?;
+    {
+        let mut insert = tx.prepare("INSERT OR IGNORE INTO _alias_files(file_id) VALUES (?1)")?;
+        for id in &alias_files {
+            insert.execute(params![id])?;
+        }
+    }
     let mut aliases: HashMap<(i64, String), (String, i64)> = HashMap::new();
-    // (file_id, exported_name) -> (target_file_id, upstream_name) for named re-exports
-    let mut reexports: HashMap<(i64, String), (i64, String)> = HashMap::new();
-    // file_id -> target_file_ids for wildcard re-exports (`export * from ...`)
-    let mut star_reexports: HashMap<i64, Vec<i64>> = HashMap::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT file_id, local_alias, imported_name, resolved_file_id, is_reexport
-               FROM imports
-              WHERE resolved_file_id IS NOT NULL",
+            "SELECT i.file_id, i.local_alias, i.imported_name, i.resolved_file_id
+               FROM _alias_files f
+               JOIN imports i ON i.file_id = f.file_id
+              WHERE i.resolved_file_id IS NOT NULL
+                AND i.local_alias <> ''
+                AND i.imported_name <> ''
+                AND NOT (i.local_alias = '*' AND i.imported_name = '*')
+              ORDER BY i.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -180,41 +216,37 @@ fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usi
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)? == 1,
             ))
         })?;
         for row in rows {
-            let (file_id, alias, imported, target, is_reexport) = row?;
-            if alias.is_empty() || imported.is_empty() {
-                continue;
-            }
-            if is_reexport && alias == "*" && imported == "*" {
-                star_reexports.entry(file_id).or_default().push(target);
-                continue;
-            }
-            aliases.insert((file_id, alias.clone()), (imported.clone(), target));
-            if is_reexport {
-                // `pub use inner::orig as other` exposes `other` and resolves to `orig` in `target`.
-                reexports.insert((file_id, alias), (target, imported));
-            }
+            let (file_id, alias, imported, target) = row?;
+            aliases.insert((file_id, alias), (imported, target));
         }
     }
+    tx.execute_batch("DELETE FROM _alias_files;")?;
 
-    let mut symbols: HashMap<(i64, String), (i64, i64)> = HashMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT file_id, name, id FROM symbols")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (file_id, name, sym_id) = row?;
-            symbols.entry((file_id, name)).or_insert((sym_id, file_id));
-        }
-    }
+    // First symbol with (file_id, name) in rowid order, matching the old full-scan
+    // `or_insert` map that kept the first row it met.
+    let mut find_symbol =
+        tx.prepare("SELECT id FROM symbols WHERE file_id = ?1 AND name = ?2 ORDER BY id LIMIT 1")?;
+    // `pub use inner::orig as other` exposes `other` and resolves to `orig` in `target`.
+    // `ORDER BY id ... LIMIT 1` with DESC keeps the *last* row for duplicate aliases, the
+    // same winner the old map (built by overwriting inserts in scan order) produced.
+    let mut find_reexport = tx.prepare(
+        "SELECT imported_name, resolved_file_id FROM imports
+          WHERE file_id = ?1 AND local_alias = ?2 AND is_reexport = 1
+            AND imported_name <> '' AND resolved_file_id IS NOT NULL
+          ORDER BY id DESC LIMIT 1",
+    )?;
+    // file_id -> target_file_ids for wildcard re-exports (`export * from ...`), in rowid
+    // order like the old scan-built Vec.
+    let mut find_star_reexports = tx.prepare(
+        "SELECT resolved_file_id FROM imports
+          WHERE file_id = ?1 AND is_reexport = 1
+            AND local_alias = '*' AND imported_name = '*'
+            AND resolved_file_id IS NOT NULL
+          ORDER BY id",
+    )?;
 
     let mut matched = 0usize;
     for (edge_id, src_file, hint) in pending {
@@ -228,20 +260,35 @@ fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usi
         queue.push_back((start_file, start_name, 0));
 
         while let Some((file, name, hop)) = queue.pop_front() {
-            if let Some(sym) = symbols.get(&(file, name.clone())) {
-                found = Some(*sym);
+            // A symbol hit ends the walk; the first match in rowid order wins, as before.
+            if let Some(sym_id) = find_symbol
+                .query_row(params![file, name], |r| r.get::<_, i64>(0))
+                .optional()?
+            {
+                found = Some((sym_id, file));
                 break;
             }
-            if hop + 1 >= MAX_HOPS {
+            // `hop` counts re-export edges already followed from the alias target, so a
+            // node at `MAX_HOPS` may not expand further. The old `hop + 1 >= MAX_HOPS`
+            // guard stopped one short: the 3-deep chain the doc comment and PRD §5.4
+            // promise ("up to 3 hops") never resolved.
+            if hop >= MAX_HOPS {
                 continue;
             }
-            if let Some((next_file, next_name)) = reexports.get(&(file, name.clone())) {
-                if visited.insert((*next_file, next_name.clone())) {
-                    queue.push_back((*next_file, next_name.clone(), hop + 1));
+            if let Some((next_file, next_name)) = find_reexport
+                .query_row(params![file, name], |r| {
+                    Ok((r.get::<_, i64>(1)?, r.get::<_, String>(0)?))
+                })
+                .optional()?
+            {
+                if visited.insert((next_file, next_name.clone())) {
+                    queue.push_back((next_file, next_name, hop + 1));
                 }
             }
-            if let Some(targets) = star_reexports.get(&file) {
-                for &next_file in targets {
+            {
+                let rows = find_star_reexports.query_map(params![file], |r| r.get::<_, i64>(0))?;
+                for next_file in rows {
+                    let next_file = next_file?;
                     if visited.insert((next_file, name.clone())) {
                         queue.push_back((next_file, name.clone(), hop + 1));
                     }
@@ -266,8 +313,8 @@ fn apply_reexport_chains(tx: &Transaction, scoped: bool) -> rusqlite::Result<usi
              dst_symbol_id = m.sym_id,
              dst_file_id   = m.file_id,
              confidence    = 0.95
-         FROM _edge_match m
-         WHERE edges.id = m.edge_id AND edges.dst_symbol_id IS NULL",
+          FROM _edge_match m
+          WHERE edges.id = m.edge_id AND edges.dst_symbol_id IS NULL",
         [],
     )?;
     tx.execute_batch("DELETE FROM _edge_match;")?;
@@ -359,14 +406,23 @@ SELECT edge_id, sym_id, file_id, 0.85 FROM (
       ON s.name = e.dst_name_hint
      AND (
             LOWER(s.qualified_name) = LOWER(e.receiver_hint) || '::' || LOWER(e.dst_name_hint)
-         OR LOWER(s.qualified_name) LIKE '%::' || LOWER(e.receiver_hint) || '::' || LOWER(e.dst_name_hint)
+         -- Suffix equality instead of `LIKE '%::' || receiver || '::' || name`. A `LIKE`
+         -- pattern built from a column treats `_` and `%` in the receiver as wildcards, and
+         -- `_` is the normal spelling of a receiver (`store_guard`, `tx_ctx`): receiver `a_b`
+         -- also matched a symbol qualified as `aXb::m`. `substr(x, -n)` counts characters
+         -- from the right and returns the whole string when n exceeds its length, so this is
+         -- exactly the old pattern with the wildcards gone -- `%` could only ever match the
+         -- empty string here, since the literal `::` follows it.
+         OR substr(LOWER(s.qualified_name), -(length(e.receiver_hint) + length(e.dst_name_hint) + 4))
+            = '::' || LOWER(e.receiver_hint) || '::' || LOWER(e.dst_name_hint)
          OR EXISTS (
                 SELECT 1 FROM symbol_locals L
                 WHERE L.symbol_id = e.src_symbol_id
                   AND L.name = e.receiver_hint
                   AND (
                       LOWER(s.qualified_name) = LOWER(L.type_name) || '::' || LOWER(e.dst_name_hint)
-                   OR LOWER(s.qualified_name) LIKE '%::' || LOWER(L.type_name) || '::' || LOWER(e.dst_name_hint)
+                   OR substr(LOWER(s.qualified_name), -(length(L.type_name) + length(e.dst_name_hint) + 4))
+                      = '::' || LOWER(L.type_name) || '::' || LOWER(e.dst_name_hint)
                   )
             )
          )
@@ -389,16 +445,20 @@ SELECT edge_id, sym_id, file_id, 0.85 FROM (
 ///
 /// The uniqueness count is over public symbols only, so a public definition with the same name
 /// as three private ones is *not* ambiguous -- the private ones cannot be called anyway.
+/// Receiver calls (`x.push()`, `text.map()`, `Math.round()`) are excluded: binding them to
+/// whichever unrelated type happens to define the sole public method of that name creates
+/// massive false graphs (measured on ZCodium: 49,653 / 51,528 resolved method calls were L4
+/// false positives such as `text.map -> foundation.ts::map` and
+/// `diagnostics.push -> JsonLineDecoder::push`). Receiver calls belong to L3.
 const L4_SQL: &str = r#"
 SELECT e.id, s.id, s.file_id, 0.75
 FROM edges e
 JOIN symbols s ON s.name = e.dst_name_hint
 WHERE e.dst_symbol_id IS NULL AND e.source = 'ast'
+  AND e.receiver_hint IS NULL
   AND s.visibility <> 'private'
   AND (SELECT COUNT(*) FROM symbols s2 WHERE s2.name = e.dst_name_hint
-         AND s2.visibility <> 'private') = 1
-  -- See L3: a receiver call cannot be a self-call, because `self.x()` arrives with no receiver.
-  AND (e.receiver_hint IS NULL OR e.src_symbol_id IS NULL OR s.id <> e.src_symbol_id){scope}
+         AND s2.visibility <> 'private') = 1{scope}
 "#;
 
 /// L2 continued: bare calls that resolve at *package* scope instead of file scope.
@@ -419,6 +479,7 @@ fn apply_l2_package_scope(tx: &Transaction, scoped: bool) -> rusqlite::Result<us
            JOIN files f ON f.id = s.file_id
           WHERE e.dst_symbol_id IS NULL AND e.source = 'ast' AND e.receiver_hint IS NULL
             AND sf.language IN ('go', 'java', 'python')
+            AND f.language = sf.language
             AND f.id <> e.src_file_id{scope}
           ORDER BY e.id, s.id",
         scoped,

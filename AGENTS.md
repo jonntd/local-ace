@@ -12,7 +12,7 @@
 | 只读 | `local_ace_v2_3_prd.md`（需求基线）、`docs/**`（部署指南，不参与构建） |
 | 不适用 | `tools/**`（被 `.git/info/exclude` 排除，不在版本控制内） |
 
-规模只作量级参考，不要抄进其他文档：约 3 个 crate、1.9 万行生产代码、230 项测试、4 个集成测试 target。准确值以命令为准：`cargo test --workspace`、`find crates -name '*.rs' | xargs wc -l`。
+规模只作量级参考，不要抄进其他文档：约 3 个 crate、2.1 万行生产代码、410+ 项测试、6 个集成测试 target。准确值以命令为准：`cargo test --workspace`、`find crates -name '*.rs' | xargs wc -l`。
 
 ## 2. 协作角色
 
@@ -134,19 +134,19 @@ CI 是权威门禁，本地命令必须与 CI 一致（§6.1）。提交前在�
 |---|---|
 | 触发 | push 到 `main`、任意 PR、手动 `workflow_dispatch` |
 | 矩阵 | `ubuntu-latest` + `macos-latest`，`fail-fast: false` |
-| 顺序 | `cargo build --workspace --all-targets` → `cargo clippy --workspace --all-targets -- -D warnings` → `cargo test --workspace` |
+| 顺序 | `cargo fmt --all -- --check` → `cargo build --workspace --all-targets` → `cargo clippy --workspace --all-targets -- -D warnings` → `cargo test --workspace` → `cargo test --workspace --no-default-features` |
 | 缓存 | `Swatinem/rust-cache`，按 OS 分 key；`CARGO_INCREMENTAL=0` 以便缓存命中 |
 | 并发 | 同一 ref 的新推送取消尚未完成的旧任务 |
 | 发布 | 仅 tag 触发：`cargo build --release`，上传 `target/release/local-ace` |
 
 先 build 再 clippy，顺序不可调换：否则一个编译错误会被报成几十条 lint 失败，掩盖真实原因。
 
-**为什么没有 `cargo fmt --check`**：全库现有 **274 处**不符合 rustfmt 的输出；`main.rs`、`reconcile.rs`、`packer.rs`、`chunker.rs`、`compression.rs` 还是 CRLF。一次全量格式化会产出数千行与语义无关的 diff，并让之后每个触及这些文件的改动都冲突。开 fmt 门禁是独立任务：先提交一次只含格式化的改动，再开门禁。在那之前，新代码要跟随所在文件的既有风格，不要顺手重排整个文件。
+**fmt 门禁已开**：CI 第一步就是 `cargo fmt --all -- --check`。历史包袱已清：全库曾有 274 处不符合 rustfmt，且 5 个核心文件为 CRLF；分两次独立提交归一（先 CRLF 归一，再全量 `cargo fmt`），然后才开门禁，避免格式 diff 淹没语义改动。新代码必须通过 fmt 检查，不要提交未格式化的文件。
 
 **为什么 PR 不跑 release**：默认特性是 RTen，release 构建耗时数分钟且不增加正确性信息；发布产物由 tag 任务负责。
 
 **已实测的环境前提**（决定 CI 在干净机器上能否通过）：
-- 在空的 `HOME` / `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` 下跑全量测试，229 项全绿——没有测试依赖本机全局配置或家目录残留。
+- 在空的 `HOME` / `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` 下跑全量测试，412 项全绿——没有测试依赖本机全局配置或家目录残留。
 - Git 测试用临时目录自建仓库（`scanner.rs` 的 `git_repo`，自带 `user.email`/`user.name`），不读当前仓库历史，所以 `actions/checkout` 的浅克隆不影响它们。
 - 测试不访问网络：`reqwest` 只在生产代码里，`embedding.provider` 默认 `disabled`。
 
@@ -194,7 +194,7 @@ CI 是权威门禁，本地命令必须与 CI 一致（§6.1）。提交前在�
 8. **缓存与快路径必须是分数中性的。** 把 Hit@5 挪动的性能改动，本质是检索改动披了性能外衣。跑 `bench recall`，指标应逐位一致。
 9. **工作区根必须校验。** `/`、`/usr`、`~`、`~/Desktop`、`~/Downloads` 一律拒绝；无标记目录需 `--allow-unmarked-root`。别放宽：这个二进制会在被指向的任何位置旁边写数据库。
 10. **walk 无变化时 reconcile 不得写库。** 逐文件 `stat` 之后若既无候选文件也无消失路径，必须在开写事务前返回；不许再补一句「顺手清理」的 DML。旧实现依赖「零行 `DELETE` 不脏页」才碰巧不落盘，这种巧合是缺陷的温床。由 `test_a_reconcile_that_finds_no_change_writes_nothing` 钉住（该测试同时比较 db/WAL 字节与临时表数量）。
-11. **watcher 的停止信号必须与唤醒同锁。** `Stopping` 标志和 `pending` 队列在同一把 `Mutex` 下，`signal_stop` 持锁置位并 `notify_all`；等待用无超时的 `Condvar::wait`。拆开写就留下「检查完状态、还没进入 wait」的窗口，超时则把丢唤醒伪装成变慢。事件路径的前缀剥离要同时试 `root` 与 `root.canonicalize()`：平台上报的是解析后路径，`$TMPDIR`、`/tmp` 这类符号链接会让事件**静默全丢**且没有任何报错。由 `test_stop_does_not_wait_for_a_poll_interval`、`test_a_change_wakes_a_waiting_worker` 钉住。
+11. **watcher 的停止信号必须与唤醒同锁。** `Stopping` 标志和 `pending` 队列在同一把 `Mutex` 下，`signal_stop` 持锁置位并 `notify_all`；工作线程的等待是 deadline 有界的 `Condvar::wait_timeout`，deadline 取「重试退避」与「周期全量对账」（`sync.full_stat_reconcile_secs`，默认 300s，0 关闭）两者的最小值——周期对账兜底平台 backend 停止投递事件时的静默丢失，且不得引入第二条会独立 reconcile 的线程。拆开写就留下「检查完状态、还没进入 wait」的窗口，超时则把丢唤醒伪装成变慢。事件路径的前缀剥离要同时试 `root` 与 `root.canonicalize()`：平台上报的是解析后路径，`$TMPDIR`、`/tmp` 这类符号链接会让事件**静默全丢**且没有任何报错。由 `test_stop_does_not_wait_for_a_poll_interval`、`test_a_change_wakes_a_waiting_worker`、`test_a_full_stat_reconcile_runs_without_any_file_event` 钉住。
 
 ## 9. 一次查询的流转
 
@@ -235,10 +235,8 @@ cargo run -- import-scip <dump.scip> --root .
 | 缺口 | 影响 | 处置 |
 |---|---|---|
 | CI 已定义但尚未接入 | 仓库无 remote，`.github/workflows/ci.yml` 不会自动触发；接入 GitHub 后按 §6.1 生效 | 接入前以本地命令为门禁，不得因「CI 会兜底」省略验证 |
-| 无 `cargo fmt` 门禁 | 全库 274 处未格式化，格式不被强制 | 待办：先提交一次纯格式化改动，再在 CI 增加该步骤 |
-| 语义检索默认关闭（`embedding.provider = "disabled"`） | 向量通道及其约 2700 行开箱不运行；开启后本仓库实测 +0.086 Hit@5，但需下载模型 | 保持显式 opt-in；`doctor` 与 `index` 各打一行提示 |
-| 行尾混用：`main.rs`、`reconcile.rs`、`packer.rs`、`chunker.rs`、`compression.rs` 及数个 TOML 为 CRLF | 整文件重写会显示成数百行 diff | 判 diff 真伪用 `git diff --ignore-cr-at-eol`；不在无关改动里修行尾 |
+| 语义检索默认关闭（`embedding.provider = "disabled"`） | 向量通道及其约 2700 行开箱不运行；小模型（MiniLM 384 维）路线已实测 SLO 内可用（180k 块：serve 稳态 267.1 MiB、peek P95 77.6 ms、语义首开一次性 43 min），质量混合（EN +0.069 Hit@5 / MRR −0.075，ZH 持平——模型无中文）；0.6B 级模型 serve 恒超 2× SLO 且全量嵌入 ~18 h | 保持显式 opt-in；`doctor` 与 `index` 各打一行提示；模型选型（bge-small / 代码专用）为调优轴，见 `docs/perf-analysis.md` §13 |
+| Tier B 驻留内存随维数线性（`ann_tier_b.rs` 全量堆驻留，非 mmap） | 180k 块实测：384 维稳态 268.7 MiB ✓（真实 MiniLM 嵌入复验 267.1 MiB ✓，含模型驻留）但加载瞬态峰值 424–473 MiB 超 350 MB SLO；1024 维稳态 531.5 MiB ✗；0.6B 模型 serve 714.7 MiB ✗ 且查询嵌入 48 ms | 见 `docs/perf-analysis.md` §12–§13；修法（流式/mmap 加载、加载窗预算 carve-out、维数约束、SLO 修订）均动 §8 不变式相邻行为或 PRD，须维护者裁定后立项 |
 | 未解析调用边仍在 `edges` 里（`dst_symbol_id IS NULL`），本仓库约占 85% | 6 个 COUNT 查询耗时偏高；删掉可 0.85 ms → 0.11 ms | 前提是先把 `doctor` 的 `edges_bare_resolvable` 改成 reconcile 期计数器 |
 | `tools/ace_playground.py` 被 `.git/info/exclude` 排除 | 换机器或重新 clone 会丢 | 移入版本控制或删除 |
 | 大文件流式解析不存在：10 MB 单文件实测峰值 RSS 601 MB；纯文本对照 158 MB 已超 PRD §1.4 的 150 MB | 大文件内存边界不达标 | 已按 `docs/adr-0002-large-single-file-limit.md` 裁定：维持默认 1 MiB 边界，不推流式解析 |
-| watcher 没有健康信号：平台 backend 停止投递事件时，索引只是不再更新，没有任何报错 | 只能靠 `ace_workspace_status` 的 revision 不动来间接发现 | 未做：需要 backend 存活回调，或定期做一次有节流的全量 stat 对账 |

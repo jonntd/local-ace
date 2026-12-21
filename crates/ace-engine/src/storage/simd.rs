@@ -58,20 +58,20 @@ impl MemoryVectorStore {
     }
 
     pub fn upsert_f32(&mut self, chunk_id: i64, vec: &[f32]) -> bool {
-        if self.dim == 0 {
-            self.dim = vec.len();
-        }
-        if vec.len() != self.dim || self.dim == 0 {
+        if vec.is_empty() || (self.dim != 0 && vec.len() != self.dim) {
             return false;
         }
-        let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
+        let norm_sq: f64 = vec.iter().map(|&x| (x as f64) * (x as f64)).sum();
         if !norm_sq.is_finite() || norm_sq < 1e-12 {
             return false;
+        }
+        if self.dim == 0 {
+            self.dim = vec.len();
         }
         let inv_norm = 1.0 / norm_sq.sqrt();
         let encoded: Vec<u16> = vec
             .iter()
-            .map(|&x| f16::from_f32(x * inv_norm).to_bits())
+            .map(|&x| f16::from_f32((x as f64 * inv_norm) as f32).to_bits())
             .collect();
         self.upsert_f16_bits(chunk_id, &encoded)
     }
@@ -126,7 +126,14 @@ impl MemoryVectorStore {
             })
             .collect();
 
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            // `total_cmp` keeps a strict total order even if a score is NaN, avoiding
+            // Rust's sort_by order-consistency panic.
+            b.1.total_cmp(&a.1)
+                // Duplicate chunks share one vector and score identically; tie-break by chunk id
+                // so the reply order does not depend on load order.
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scored.truncate(k);
         scored
     }
@@ -289,7 +296,7 @@ unsafe fn dot_f16_f32_neon(a_bits: &[u16], b: &[f32]) -> f32 {
 }
 
 pub fn encode_f32_to_f16_bytes(vec: &[f32]) -> Vec<u8> {
-    let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
+    let norm_sq: f64 = vec.iter().map(|&x| (x as f64) * (x as f64)).sum();
     let inv_norm = if norm_sq.is_finite() && norm_sq > 1e-12 {
         1.0 / norm_sq.sqrt()
     } else {
@@ -297,7 +304,7 @@ pub fn encode_f32_to_f16_bytes(vec: &[f32]) -> Vec<u8> {
     };
     let mut out = Vec::with_capacity(vec.len() * 2);
     for &x in vec {
-        let bits = f16::from_f32(x * inv_norm).to_bits();
+        let bits = f16::from_f32((x as f64 * inv_norm) as f32).to_bits();
         out.extend_from_slice(&bits.to_le_bytes());
     }
     out
@@ -410,5 +417,30 @@ mod tests {
         query[0] = 0.1;
         let top = store.search_top_k(&query, 1);
         assert_eq!(top[0].0, 20, "the tail-region vector must win");
+    }
+
+    /// Identical vectors (duplicate chunks share one cached vector) score exactly the same,
+    /// so the order must not depend on which chunk id happened to be loaded first.
+    #[test]
+    fn test_equal_scoring_vectors_tie_break_by_chunk_id() {
+        let mut store = MemoryVectorStore::new(4);
+        assert!(store.upsert_f32(20, &[1.0, 0.0, 0.0, 0.0]));
+        assert!(store.upsert_f32(10, &[1.0, 0.0, 0.0, 0.0]));
+        let top = store.search_top_k(&[1.0, 0.0, 0.0, 0.0], 2);
+        let ids: Vec<i64> = top.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![10, 20]);
+    }
+
+    #[test]
+    fn test_large_finite_vectors_normalize_without_f16_infinity() {
+        let bytes = encode_f32_to_f16_bytes(&[1e20, 0.0, 0.0, 0.0]);
+        let bits = decode_f16_bytes_to_u16(&bytes);
+        assert_eq!(bits.len(), 4);
+        assert!((f16::from_bits(bits[0]).to_f32() - 1.0).abs() < 1e-3);
+        assert!(bits.iter().all(|&b| f16::from_bits(b).to_f32().is_finite()));
+
+        let mut store = MemoryVectorStore::new(0);
+        assert!(!store.upsert_f32(1, &[0.0, 0.0, 0.0, 0.0]));
+        assert!(store.upsert_f32(2, &[1.0, 0.0]));
     }
 }

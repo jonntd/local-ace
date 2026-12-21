@@ -43,6 +43,12 @@ pub struct SyncConfig {
     pub debounce_ms: u64,
     pub stale_banner_grace_secs: u64,
     pub reconcile_threads: usize,
+    /// Full stat-reconcile cadence for the background watcher, in seconds. A platform
+    /// watcher backend can be alive yet silently stop delivering events -- the only
+    /// symptom is an index revision that never moves. This periodic pass re-stats the
+    /// workspace so the loss is caught within one cadence; a no-change pass writes
+    /// nothing (invariant §8-10), so the cost is one stat walk. 0 disables it.
+    pub full_stat_reconcile_secs: u64,
 }
 
 impl Default for SyncConfig {
@@ -51,6 +57,7 @@ impl Default for SyncConfig {
             debounce_ms: 1800,
             stale_banner_grace_secs: 30,
             reconcile_threads: 0,
+            full_stat_reconcile_secs: 300,
         }
     }
 }
@@ -250,6 +257,28 @@ impl RootPlatform {
 /// *canonicalised* strings: on Windows `canonicalize` yields `\` separators plus a `\\?\`
 /// verbatim prefix, which is stripped here because no user ever types it; comparison is
 /// case-insensitive there because the filesystem is.
+/// The raw blacklist for `platform`. Shared by the literal pass in
+/// [`forbidden_root_reason`] and the resolved pass in [`validate_workspace_root`] so the
+/// two cannot drift apart.
+fn forbidden_entries(platform: RootPlatform) -> Vec<&'static str> {
+    match platform {
+        RootPlatform::Unix => vec![
+            "/",
+            "/usr",
+            "/etc",
+            "/var",
+            "/tmp",
+            "/System",
+            "/Applications",
+        ],
+        RootPlatform::Windows => vec![
+            "c:\\windows",
+            "c:\\program files",
+            "c:\\program files (x86)",
+        ],
+    }
+}
+
 pub fn forbidden_root_reason(
     canonical: &str,
     home: Option<&str>,
@@ -257,29 +286,13 @@ pub fn forbidden_root_reason(
 ) -> Option<String> {
     const VERBATIM_PREFIX: &str = r"\\?\";
     let (path, sep, forbidden): (String, &str, Vec<&str>) = match platform {
-        RootPlatform::Unix => (
-            canonical.to_string(),
-            "/",
-            vec![
-                "/",
-                "/usr",
-                "/etc",
-                "/var",
-                "/tmp",
-                "/System",
-                "/Applications",
-            ],
-        ),
+        RootPlatform::Unix => (canonical.to_string(), "/", forbidden_entries(platform)),
         RootPlatform::Windows => {
             let stripped = canonical.strip_prefix(VERBATIM_PREFIX).unwrap_or(canonical);
             (
                 stripped.to_ascii_lowercase(),
                 "\\",
-                vec![
-                    "c:\\windows",
-                    "c:\\program files",
-                    "c:\\program files (x86)",
-                ],
+                forbidden_entries(platform),
             )
         }
     };
@@ -336,6 +349,36 @@ pub fn validate_workspace_root(root: &Path, allow_unmarked: bool) -> AceResult<P
         .map(|h| h.to_string_lossy().into_owned());
     if let Some(reason) = forbidden_root_reason(&s, home.as_deref(), RootPlatform::current()) {
         return Err(AceError::ForbiddenRoot(reason));
+    }
+
+    // macOS resolves `/tmp` -> `/private/tmp` (likewise `/var`, `/etc`), and default APFS is
+    // case-insensitive (`/system`, `/applications`, `~/desktop`), so literal case-sensitive
+    // comparisons miss valid spellings of forbidden roots on this OS.
+    let same_path = |a: &str, b: &str| {
+        if cfg!(target_os = "macos") {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if let Some(h) = home.as_deref() {
+        if same_path(&s, h) {
+            return Err(AceError::ForbiddenRoot(s.into_owned()));
+        }
+        for leaf in ["Desktop", "Downloads"] {
+            let candidate = format!("{h}/{leaf}");
+            if same_path(&s, &candidate) {
+                return Err(AceError::ForbiddenRoot(s.into_owned()));
+            }
+        }
+    }
+    for entry in forbidden_entries(RootPlatform::current()) {
+        let resolved = std::fs::canonicalize(entry)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| entry.to_string());
+        if same_path(&s, &resolved) || same_path(&s, entry) {
+            return Err(AceError::ForbiddenRoot(s.into_owned()));
+        }
     }
 
     if !allow_unmarked {
@@ -409,11 +452,14 @@ pub fn safe_resolve_path(workspace_root: &Path, rel_path: &str) -> AceResult<Pat
     if has_parent_dir_component(rel_path) {
         return Err(AceError::PathTraversal(rel_path.to_string()));
     }
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|_| AceError::PathTraversal(rel_path.to_string()))?;
     let candidate = workspace_root.join(rel_path);
     let canonical = candidate
         .canonicalize()
         .map_err(|_| AceError::PathTraversal(rel_path.to_string()))?;
-    if !canonical.starts_with(workspace_root) {
+    if !canonical.starts_with(&canonical_root) {
         return Err(AceError::PathTraversal(rel_path.to_string()));
     }
     Ok(canonical)
@@ -467,22 +513,58 @@ pub fn ensure_git_info_exclude(workspace_root: &Path) {
         })
         .unwrap_or_else(|| git_dir.clone());
 
-    let exclude_path = common_dir.join("info").join("exclude");
-    if !exclude_path.exists() {
+    let info_dir = common_dir.join("info");
+    let exclude_path = info_dir.join("exclude");
+    if let Err(e) = std::fs::create_dir_all(&info_dir) {
+        // The signature stays fire-and-forget (it is hygiene, not indexing correctness),
+        // but a failure here used to be invisible: the database stayed un-ignored with no
+        // hint why.
+        eprintln!(
+            "[WARN] could not create {}: {} -- `.local-ace/` will stay visible to git",
+            info_dir.display(),
+            e
+        );
         return;
     }
-    if let Ok(content) = std::fs::read_to_string(&exclude_path) {
-        if !content
-            .lines()
-            .any(|l| l.trim() == ".local-ace/" || l.trim() == ".local-ace")
-        {
-            let sep = if content.ends_with('\n') || content.is_empty() {
-                ""
-            } else {
-                "\n"
-            };
-            let updated = format!("{}{}.local-ace/\n", content, sep);
-            let _ = std::fs::write(&exclude_path, updated);
+    // A repo can legitimately lack `info/exclude` (worktrees whose main `.git` was
+    // created by tooling that skips it); starting a fresh file still gives the entry a
+    // home instead of quietly doing nothing.
+    //
+    // "Absent" and "unreadable" are not the same thing. Git stores exclude patterns as raw
+    // bytes, so a file with a Latin-1 path in it is a valid file that `read_to_string`
+    // rejects -- and `unwrap_or_default()` made that indistinguishable from empty, after
+    // which the write below replaced every pattern the user had with the one line this
+    // function adds. A file this tool does not own is never rewritten blind: report it and
+    // leave the bytes alone (invariant §8-4).
+    let content = match std::fs::read_to_string(&exclude_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            eprintln!(
+                "[WARN] not touching {}: it cannot be read as UTF-8 ({}) -- add \
+                 `.local-ace/` to it by hand, or the index database will stay visible to git",
+                exclude_path.display(),
+                e
+            );
+            return;
+        }
+    };
+    if !content
+        .lines()
+        .any(|l| l.trim() == ".local-ace/" || l.trim() == ".local-ace")
+    {
+        let sep = if content.ends_with('\n') || content.is_empty() {
+            ""
+        } else {
+            "\n"
+        };
+        let updated = format!("{}{}.local-ace/\n", content, sep);
+        if let Err(e) = std::fs::write(&exclude_path, updated) {
+            eprintln!(
+                "[WARN] could not add `.local-ace/` to {}: {} -- the index database will stay visible to git",
+                exclude_path.display(),
+                e
+            );
         }
     }
 }
@@ -592,6 +674,24 @@ fn validate_numeric_settings(cfg: &mut AceConfig) -> Vec<String> {
         "must be a finite number greater than 0",
     );
 
+    // A zero commit cap walks no commits and a zero file cap records no co-change pairs,
+    // yet the scanner still stamps the history as scanned -- indistinguishable from a
+    // repository with no history.
+    if cfg.git.max_commits_scan == 0 {
+        warnings.push(
+            "ignoring git.max_commits_scan=0: must be at least 1, or no git history is scanned"
+                .to_string(),
+        );
+        cfg.git.max_commits_scan = defaults.git.max_commits_scan;
+    }
+    if cfg.git.max_files_per_cochange_commit == 0 {
+        warnings.push(
+            "ignoring git.max_files_per_cochange_commit=0: must be at least 1, or no co-change pairs are recorded"
+                .to_string(),
+        );
+        cfg.git.max_files_per_cochange_commit = defaults.git.max_files_per_cochange_commit;
+    }
+
     let ratio = &mut cfg.embedding.sliding_window_overlap_ratio;
     if !ratio.is_finite() || !(0.0..=1.0).contains(ratio) {
         warnings.push(format!(
@@ -601,7 +701,145 @@ fn validate_numeric_settings(cfg: &mut AceConfig) -> Vec<String> {
         *ratio = defaults.embedding.sliding_window_overlap_ratio;
     }
 
+    // Counts that a caller cannot distinguish from "no results" when they are zero. A zero
+    // `default_top_k` truncates every reply to nothing, and a zero `max_chunks_per_file` makes
+    // `format_full` skip every block, leaving a header and no content -- both look exactly like
+    // a search that found nothing, so the misconfiguration is invisible. A zero token budget is
+    // left alone on purpose: the packers degrade to a heading and the caller can see that.
+    require_at_least_one(
+        &mut warnings,
+        "retrieval.default_top_k",
+        &mut cfg.retrieval.default_top_k,
+        defaults.retrieval.default_top_k,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "retrieval.max_chunks_per_file",
+        &mut cfg.retrieval.max_chunks_per_file,
+        defaults.retrieval.max_chunks_per_file,
+    );
+
+    // A zero file/line limit looks like an empty repository, and a zero request timeout
+    // becomes `Duration::ZERO` in reqwest (an immediate timeout on every embedding call).
+    require_at_least_one_u64(
+        &mut warnings,
+        "workspace.max_file_bytes",
+        &mut cfg.workspace.max_file_bytes,
+        defaults.workspace.max_file_bytes,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "workspace.max_line_chars",
+        &mut cfg.workspace.max_line_chars,
+        defaults.workspace.max_line_chars,
+    );
+    require_at_least_one_u64(
+        &mut warnings,
+        "embedding.timeout_secs",
+        &mut cfg.embedding.timeout_secs,
+        defaults.embedding.timeout_secs,
+    );
+
+    // Chunk sizes must be strictly ordered. `merge_small_siblings` already honours the
+    // tighter of target/max, but a hand-edited config should say what it means instead of
+    // quietly producing one chunk per line or never merging at all.
+    require_at_least_one(
+        &mut warnings,
+        "chunking.min_non_ws_chars",
+        &mut cfg.chunking.min_non_ws_chars,
+        defaults.chunking.min_non_ws_chars,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "chunking.target_non_ws_chars",
+        &mut cfg.chunking.target_non_ws_chars,
+        defaults.chunking.target_non_ws_chars,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "chunking.max_non_ws_chars",
+        &mut cfg.chunking.max_non_ws_chars,
+        defaults.chunking.max_non_ws_chars,
+    );
+    if cfg.chunking.min_non_ws_chars > cfg.chunking.target_non_ws_chars {
+        warnings.push(format!(
+            "ignoring chunking.min_non_ws_chars={}: must not exceed target_non_ws_chars={}",
+            cfg.chunking.min_non_ws_chars, cfg.chunking.target_non_ws_chars
+        ));
+        cfg.chunking.min_non_ws_chars = cfg.chunking.target_non_ws_chars;
+    }
+    if cfg.chunking.target_non_ws_chars > cfg.chunking.max_non_ws_chars {
+        warnings.push(format!(
+            "ignoring chunking.max_non_ws_chars={}: must be at least target_non_ws_chars={}",
+            cfg.chunking.max_non_ws_chars, cfg.chunking.target_non_ws_chars
+        ));
+        cfg.chunking.max_non_ws_chars = cfg.chunking.target_non_ws_chars;
+    }
+
+    // The watcher clamps to 300 ms. Report the override rather than letting the effective
+    // value differ silently from what the operator configured.
+    if cfg.sync.debounce_ms < 300 {
+        warnings.push(format!(
+            "ignoring sync.debounce_ms={}: the watcher floor is 300 ms",
+            cfg.sync.debounce_ms
+        ));
+        cfg.sync.debounce_ms = 300;
+    }
+
+    // Hysteresis requires room between the two thresholds; an inverted pair flips the
+    // tier on every open for a workspace near the boundary.
+    require_at_least_one(
+        &mut warnings,
+        "storage_tier.upgrade_chunk_threshold",
+        &mut cfg.storage_tier.upgrade_chunk_threshold,
+        defaults.storage_tier.upgrade_chunk_threshold,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "storage_tier.downgrade_chunk_threshold",
+        &mut cfg.storage_tier.downgrade_chunk_threshold,
+        defaults.storage_tier.downgrade_chunk_threshold,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "storage_tier.tier_b_partitions",
+        &mut cfg.storage_tier.tier_b_partitions,
+        defaults.storage_tier.tier_b_partitions,
+    );
+    require_at_least_one(
+        &mut warnings,
+        "storage_tier.tier_b_probe",
+        &mut cfg.storage_tier.tier_b_probe,
+        defaults.storage_tier.tier_b_probe,
+    );
+    if cfg.storage_tier.upgrade_chunk_threshold <= cfg.storage_tier.downgrade_chunk_threshold {
+        warnings.push(format!(
+            "ignoring storage_tier thresholds {}/{}: upgrade must exceed downgrade",
+            cfg.storage_tier.upgrade_chunk_threshold, cfg.storage_tier.downgrade_chunk_threshold
+        ));
+        cfg.storage_tier.upgrade_chunk_threshold = defaults.storage_tier.upgrade_chunk_threshold;
+        cfg.storage_tier.downgrade_chunk_threshold =
+            defaults.storage_tier.downgrade_chunk_threshold;
+    }
+
     warnings
+}
+
+fn require_at_least_one(warnings: &mut Vec<String>, name: &str, value: &mut usize, default: usize) {
+    if *value == 0 {
+        warnings.push(format!(
+            "ignoring {}={}: must be at least 1, or every reply is empty",
+            name, *value
+        ));
+        *value = default;
+    }
+}
+
+fn require_at_least_one_u64(warnings: &mut Vec<String>, name: &str, value: &mut u64, default: u64) {
+    if *value == 0 {
+        warnings.push(format!("ignoring {}={}: must be at least 1", name, *value));
+        *value = default;
+    }
 }
 
 fn require_finite(
@@ -655,8 +893,13 @@ fn load_config_layers_with_global(workspace_root: &Path, global_cfg: Option<&Pat
     candidates.push(workspace_root.join(".local-ace").join("config.toml"));
 
     for candidate in candidates {
-        let Ok(text) = std::fs::read_to_string(&candidate) else {
-            continue;
+        let text = match std::fs::read_to_string(&candidate) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("ignoring {}: {}", candidate.display(), e);
+                continue;
+            }
         };
         let overlay = match toml::from_str::<toml::Value>(&text) {
             Ok(v) => v,
@@ -724,6 +967,9 @@ pub fn apply_env_overrides(cfg: &mut AceConfig) -> Vec<String> {
         .map_err(|e| e.to_string()));
     set!(sync, reconcile_threads, |s: &str| s
         .parse::<usize>()
+        .map_err(|e| e.to_string()));
+    set!(sync, full_stat_reconcile_secs, |s: &str| s
+        .parse::<u64>()
         .map_err(|e| e.to_string()));
 
     set!(chunking, min_non_ws_chars, |s: &str| s
@@ -936,6 +1182,70 @@ mod tests {
         );
     }
 
+    /// Zero limits look like an empty repository, `timeout_secs = 0` is an immediate
+    /// reqwest timeout, and inverted chunk/tier thresholds make the setting mean the
+    /// opposite of what the operator wrote. All four must be reported and repaired.
+    #[test]
+    fn test_zero_and_inverted_count_settings_are_repaired() {
+        let mut cfg = AceConfig::default();
+        cfg.workspace.max_file_bytes = 0;
+        cfg.workspace.max_line_chars = 0;
+        cfg.embedding.timeout_secs = 0;
+        cfg.sync.debounce_ms = 10;
+        cfg.chunking.min_non_ws_chars = 5000;
+        cfg.chunking.target_non_ws_chars = 4000;
+        cfg.chunking.max_non_ws_chars = 3000;
+        cfg.storage_tier.upgrade_chunk_threshold = 10;
+        cfg.storage_tier.downgrade_chunk_threshold = 100;
+        cfg.storage_tier.tier_b_partitions = 0;
+        cfg.storage_tier.tier_b_probe = 0;
+
+        let warnings = validate_numeric_settings(&mut cfg);
+        let d = AceConfig::default();
+        assert_eq!(warnings.len(), 9, "{:?}", warnings);
+        assert_eq!(cfg.workspace.max_file_bytes, d.workspace.max_file_bytes);
+        assert_eq!(cfg.workspace.max_line_chars, d.workspace.max_line_chars);
+        assert_eq!(cfg.embedding.timeout_secs, d.embedding.timeout_secs);
+        assert_eq!(cfg.sync.debounce_ms, 300);
+        assert!(
+            cfg.chunking.min_non_ws_chars <= cfg.chunking.target_non_ws_chars,
+            "{:?}",
+            cfg.chunking
+        );
+        assert!(
+            cfg.chunking.target_non_ws_chars <= cfg.chunking.max_non_ws_chars,
+            "{:?}",
+            cfg.chunking
+        );
+        assert!(
+            cfg.storage_tier.upgrade_chunk_threshold > cfg.storage_tier.downgrade_chunk_threshold
+        );
+        assert_eq!(
+            cfg.storage_tier.tier_b_partitions,
+            d.storage_tier.tier_b_partitions
+        );
+        assert_eq!(cfg.storage_tier.tier_b_probe, d.storage_tier.tier_b_probe);
+    }
+
+    /// `git.max_commits_scan = 0` walks zero commits and `max_files_per_cochange_commit = 0`
+    /// records no co-change pairs, yet the scanner still stamps the history as scanned --
+    /// indistinguishable from a repository with no history. Reset both with a warning.
+    #[test]
+    fn test_zero_git_scan_limits_are_rejected_because_they_erase_git_history() {
+        let mut cfg = AceConfig::default();
+        cfg.git.max_commits_scan = 0;
+        cfg.git.max_files_per_cochange_commit = 0;
+
+        let warnings = validate_numeric_settings(&mut cfg);
+        let d = AceConfig::default();
+        assert_eq!(warnings.len(), 2, "{:?}", warnings);
+        assert_eq!(cfg.git.max_commits_scan, d.git.max_commits_scan);
+        assert_eq!(
+            cfg.git.max_files_per_cochange_commit,
+            d.git.max_files_per_cochange_commit
+        );
+    }
+
     /// The same guard has to cover values that arrive from a TOML file, not just the
     /// environment: TOML accepts `nan` and `inf` literals directly.
     #[test]
@@ -948,7 +1258,12 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = load_config(&dir);
+        // `load_config` applies `LOCAL_ACE_*` on top of the file layers, and the environment is
+        // process-global: `test_env_overrides_every_section` sets
+        // `LOCAL_ACE_RETRIEVAL_RRF_K=12.5` in a parallel thread, so reading without the lock
+        // saw 12.5 instead of the default this file's `nan` must fall back to. Every test that
+        // goes through `load_config` takes `ENV_LOCK`, including this one.
+        let cfg = with_env(&[], || load_config(&dir));
         let d = AceConfig::default();
         assert_eq!(cfg.retrieval.rrf_k, d.retrieval.rrf_k);
         assert_eq!(
@@ -956,6 +1271,38 @@ mod tests {
             d.retrieval.max_semantic_weight
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A zero count parses fine and is indistinguishable from "the search found nothing": the
+    /// reply is truncated to an empty string with no error. Reset it instead of honouring it.
+    ///
+    /// Holds `ENV_LOCK` like every other test that goes through `load_config`: another test
+    /// sets `LOCAL_ACE_RETRIEVAL_DEFAULT_TOP_K` and the env is process-global, so reading
+    /// config without the lock sees that value instead of the file's.
+    #[test]
+    fn test_a_zero_count_is_rejected_because_it_empties_every_reply() {
+        with_env(&[], || {
+            let dir = temp_dir("zero_counts");
+            std::fs::create_dir_all(dir.join(".local-ace")).unwrap();
+            std::fs::write(
+                dir.join(".local-ace").join("config.toml"),
+                "[retrieval]\ndefault_top_k = 0\nmax_chunks_per_file = 0\n",
+            )
+            .unwrap();
+
+            let cfg = load_config(&dir);
+            assert!(
+                cfg.retrieval.default_top_k > 0,
+                "a zero top_k must be reset, got {}",
+                cfg.retrieval.default_top_k
+            );
+            assert!(
+                cfg.retrieval.max_chunks_per_file > 0,
+                "a zero per-file cap must be reset, got {}",
+                cfg.retrieval.max_chunks_per_file
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1215,6 +1562,9 @@ mod tests {
     }
 
     /// A `local-ace.toml` at the repository root is the name the PRD's config section uses.
+    ///
+    /// Takes `ENV_LOCK` for the same reason as every other `load_config` test: the layer merge
+    /// it checks is followed by the `LOCAL_ACE_*` overrides, which a parallel test mutates.
     #[test]
     fn test_repository_config_is_read_from_either_location() {
         let dir = temp_dir("cfg_location");
@@ -1223,7 +1573,7 @@ mod tests {
             "[chunking]\ntarget_non_ws_chars = 999\n",
         )
         .unwrap();
-        let cfg = load_config(&dir);
+        let cfg = with_env(&[], || load_config(&dir));
         assert_eq!(cfg.chunking.target_non_ws_chars, 999);
 
         // `.local-ace/config.toml` is the documented location, so it takes precedence.
@@ -1233,7 +1583,12 @@ mod tests {
             "[chunking]\ntarget_non_ws_chars = 111\n",
         )
         .unwrap();
-        assert_eq!(load_config(&dir).chunking.target_non_ws_chars, 111);
+        assert_eq!(
+            with_env(&[], || load_config(&dir))
+                .chunking
+                .target_non_ws_chars,
+            111
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1386,6 +1741,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An exclude file that exists but is not valid UTF-8 must be left byte-for-byte alone.
+    ///
+    /// `.git/info/exclude` is a user-owned file and git accepts arbitrary bytes in it, so a
+    /// Latin-1 path pasted into it is a real file, not a corrupt one. `read_to_string` fails,
+    /// `unwrap_or_default()` turned that into "the file is empty", and the write below then
+    /// replaced every pattern the user had with the single `.local-ace/` line -- silently, on
+    /// every `index` and every `serve` start. That is invariant §8-4 for a file this tool does
+    /// not own.
+    #[test]
+    fn test_an_unreadable_exclude_file_is_refused_not_overwritten() {
+        let root = temp_dir("binary_exclude");
+        let info = root.join(".git").join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        let path = info.join("exclude");
+        // Valid exclude patterns plus a non-UTF-8 byte, which is what a Latin-1 file name
+        // pasted from a terminal looks like.
+        let original: Vec<u8> = b"target/\nsecret-notes.env\ncaf\xe9-local/\n".to_vec();
+        std::fs::write(&path, &original).unwrap();
+
+        ensure_git_info_exclude(&root);
+
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            after,
+            original,
+            "an exclude file that cannot be read must not be rewritten, got {:?}",
+            String::from_utf8_lossy(&after)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The ordinary layout must keep working.
     #[test]
     fn test_git_exclude_is_written_when_dot_git_is_a_directory() {
@@ -1398,6 +1785,75 @@ mod tests {
         let exclude =
             std::fs::read_to_string(root.join(".git").join("info").join("exclude")).unwrap();
         assert!(exclude.contains(".local-ace/"), "got {exclude:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repo whose `.git` has no `info/` (tooling-created checkouts, a worktree whose
+    /// main gitdir lost the directory) used to leave `ensure_git_info_exclude` without a
+    /// word: `info/exclude` did not exist, so the function returned early and the index
+    /// database stayed un-ignored. The file is created instead.
+    #[test]
+    fn test_git_exclude_is_created_when_info_directory_is_missing() {
+        let root = temp_dir("no_info_exclude");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        ensure_git_info_exclude(&root);
+
+        let exclude = std::fs::read_to_string(root.join(".git").join("info").join("exclude"))
+            .expect("the exclude file must be created, not skipped");
+        assert!(exclude.contains(".local-ace/"), "got {exclude:?}");
+
+        // Re-running on an already-excluding repo must not duplicate the entry.
+        ensure_git_info_exclude(&root);
+        let exclude =
+            std::fs::read_to_string(root.join(".git").join("info").join("exclude")).unwrap();
+        assert_eq!(
+            exclude.matches(".local-ace/").count(),
+            1,
+            "the entry must be added exactly once, got {exclude:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// macOS resolves `/tmp` to `/private/tmp`, so `canonicalize` returned a string the
+    /// literal `/tmp` blacklist entry never matched and `--root /tmp` bypassed the very
+    /// rule written for it. The refusal must survive the symlink on macOS and match the
+    /// literal on Linux.
+    #[test]
+    #[cfg(unix)]
+    fn test_a_symlinked_tmp_is_still_refused_as_a_root() {
+        let err = validate_workspace_root(Path::new("/tmp"), true)
+            .expect_err("/tmp must be refused as a workspace root")
+            .to_string();
+        assert!(err.contains("tmp"), "got {err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_macos_alternate_casing_cannot_bypass_forbidden_roots() {
+        for root in ["/system", "/applications"] {
+            if Path::new(root).exists() {
+                assert!(
+                    validate_workspace_root(Path::new(root), true).is_err(),
+                    "{root} must be refused on case-insensitive macOS"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_safe_resolve_path_works_with_non_canonical_workspace_root() {
+        let root = temp_dir("safe_resolve_non_canon");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hello.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let link = std::env::temp_dir().join(format!("ace_link_{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let resolved = safe_resolve_path(&link, "hello.rs").expect("symlinked root must resolve");
+        assert_eq!(resolved, file.canonicalize().unwrap());
+        let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

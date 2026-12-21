@@ -37,12 +37,14 @@ fn is_workspace_wide_against(target_path: &str, cwd: Option<&Path>) -> bool {
     if matches!(target_path, "" | "." | "./" | ".\\") {
         return true;
     }
-    let p = Path::new(target_path);
-    if !p.is_absolute() {
-        return false;
-    }
     let Some(cwd) = cwd else { return false };
-    let (Ok(arg), Ok(cwd)) = (p.canonicalize(), cwd.canonicalize()) else {
+    let p = Path::new(target_path);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    let (Ok(arg), Ok(cwd)) = (candidate.canonicalize(), cwd.canonicalize()) else {
         return false;
     };
     arg == cwd
@@ -184,6 +186,16 @@ mod tests {
             "a subdirectory is a narrowed search and must not be blocked"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_relative_spellings_of_workspace_root_are_broad() {
+        let dir = std::env::temp_dir().join(format!("ace_hook_rel_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        assert!(is_workspace_wide_against("./.", Some(&dir)));
+        assert!(is_workspace_wide_against("src/..", Some(&dir)));
+        assert!(!is_workspace_wide_against("src", Some(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

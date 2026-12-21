@@ -6,7 +6,7 @@ use ace_engine::storage::ann_tier_b::VectorIndex;
 use ace_engine::storage::sqlite::SqliteStore;
 use ace_engine::sync::reconcile::reconcile_workspace;
 use anyhow::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
@@ -229,6 +229,13 @@ pub fn run_scip_bench_repo(root: &Path, scip: &Path) -> Result<()> {
         })
         .collect();
 
+    // A SCIP index covers only what the build tool actually compiled. guava
+    // ships an `android/` flavor tree its Maven reactor never touches, so our
+    // edges there can never match a truth occurrence -- scoring them would
+    // manufacture ghosts and understate precision. Restrict predictions to the
+    // source set the index saw; for single-tree repos this is a no-op.
+    let scip_paths: BTreeSet<String> = decoded.iter().map(|e| e.src_path.clone()).collect();
+
     let base = std::env::temp_dir().join(format!("local_ace_scip_repo_{}", std::process::id()));
     if base.exists() {
         std::fs::remove_dir_all(&base)?;
@@ -238,7 +245,10 @@ pub fn run_scip_bench_repo(root: &Path, scip: &Path) -> Result<()> {
     let mut store = SqliteStore::open(&base.join("index.db"))?;
     let t = Instant::now();
     reconcile_workspace(&mut store, &root, &cfg)?;
-    let predicted = dump_resolved(&store)?;
+    let predicted_all = dump_resolved(&store)?;
+    let total_predicted = predicted_all.len();
+    let predicted = restrict_predicted_to_scip_paths(predicted_all, &scip_paths);
+    let outside = total_predicted - predicted.len();
 
     println!(
         "repo {} indexed in {:.1}s: {} chunks",
@@ -252,10 +262,27 @@ pub fn run_scip_bench_repo(root: &Path, scip: &Path) -> Result<()> {
         truth.len(),
         scip.display()
     );
-    println!("  predicted edges  {}", predicted.len());
+    println!(
+        "  predicted edges  {} ({} dropped: source not in the SCIP index)",
+        predicted.len(),
+        outside
+    );
     println!("  note: report-only; the 0.90 gate runs on the synthetic fixture");
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
+}
+
+/// Keeps only predictions whose source path appears in the SCIP index. The
+/// difference is normally zero; it is nonzero when the checkout contains source
+/// trees the indexed build never compiles (guava's `android/` flavor).
+fn restrict_predicted_to_scip_paths(
+    predicted: BTreeSet<TruthEdge>,
+    scip_paths: &BTreeSet<String>,
+) -> BTreeSet<TruthEdge> {
+    predicted
+        .into_iter()
+        .filter(|e| scip_paths.contains(&e.0))
+        .collect()
 }
 
 /// Prints precision / recall / F1 plus the first misses and ghosts, and returns the
@@ -512,23 +539,31 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
         anyhow::bail!("the index holds 0 chunks; run `local-ace index` first");
     }
 
-    let embed_client = EmbeddingClient::new(cfg.embedding.clone())
-        .ok()
-        .filter(|c| c.is_enabled());
+    let embed_client = match EmbeddingClient::new(cfg.embedding.clone()) {
+        Ok(client) if client.is_enabled() => Some(client),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("[ERR_EMBED] bench: embedding client unavailable: {e:#}");
+            None
+        }
+    };
     let vec_index: Option<VectorIndex> = if embed_client.is_some() {
-        store
-            .load_vector_store(&cfg.embedding.model)
-            .ok()
-            .filter(|m| !m.is_empty())
-            .map(|mem_store| {
+        match store.load_vector_store(&cfg.embedding.model) {
+            Ok(mem_store) if !mem_store.is_empty() => Some(
                 VectorIndex::build_with_hysteresis(
                     mem_store,
                     tier_b_path.exists(),
                     &cfg.storage_tier,
                     &tier_b_path,
                 )
-                .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path)
-            })
+                .finish_synchronously(&store, &cfg.storage_tier, &tier_b_path),
+            ),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("[ERR_VECTOR] bench: vector snapshot unavailable: {e:#}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -547,23 +582,34 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
     let mut rr_sum = 0.0f64;
     let mut ndcg_sum = 0.0f64;
     let mut latencies: Vec<f64> = Vec::new();
-    let mut skipped = 0usize;
+    let mut skipped_missing_symbol = 0usize;
+    let mut skipped_anti_water = 0usize;
     let mut scored = 0usize;
     let mut misses: Vec<String> = Vec::new();
     let mut per_lang = [0usize; 2]; // [en, zh] scored
     let mut per_lang_hit = [0usize; 2];
     let mut cache = ContentCache::default();
+    // A query whose embedding fails silently drops to the lexical channel while the run is
+    // still reported as `hybrid`. That mixes two different systems into one score, so keep
+    // a count and refuse to publish the numbers if it happens.
+    let mut embed_failures = 0usize;
+    let mut first_embed_error: Option<String> = None;
 
     for q in RECALL_QUERIES {
         let Some(expected) = symbol_file(&store, q.symbol)? else {
-            skipped += 1;
+            skipped_missing_symbol += 1;
             continue;
         };
         for (lang_idx, query) in [q.en, q.zh].iter().enumerate() {
             // Anti-water filter (PRD §11.1): if the query string appears verbatim in the
             // expected file, one `rg -l` would answer it -- it tests nothing about ranking.
-            if cache.contains(root, &expected, query) {
-                skipped += 1;
+            // The check is case-insensitive and ignores whether other files also contain the
+            // string, so it is a strict superset of the PRD's "single `rg -l` with 100%
+            // hits" rule: every rg-solvable query is caught here, plus instances that would
+            // be unwinnable anyway because the self-match filter below removes any file
+            // containing the query verbatim from the hit list.
+            if cache.contains(root, &expected, query)? {
+                skipped_anti_water += 1;
                 continue;
             }
             let t0 = Instant::now();
@@ -577,7 +623,16 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
                 cfg.retrieval.default_top_k,
                 opts,
                 |q| match (&embed_client, &rt) {
-                    (Some(client), Some(rt)) => rt.block_on(client.embed_single(q)).ok(),
+                    (Some(client), Some(rt)) => match rt.block_on(client.embed_single(q)) {
+                        Ok(vec) => Some(vec),
+                        Err(e) => {
+                            embed_failures += 1;
+                            if first_embed_error.is_none() {
+                                first_embed_error = Some(format!("{e:#}"));
+                            }
+                            None
+                        }
+                    },
                     _ => None,
                 },
             )?;
@@ -585,10 +640,13 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
             // tree, so every query string is also a literal in bench.rs. A file that
             // contains the query verbatim is a duplicate of the harness, not a retrieval
             // hit; without this, all 30 Chinese queries "found" the bench file first.
-            let hits: Vec<_> = hits
-                .into_iter()
-                .filter(|h| !cache.contains(root, &h.rel_path, query))
-                .collect();
+            let mut kept = Vec::with_capacity(hits.len());
+            for h in hits {
+                if !cache.contains(root, &h.rel_path, query)? {
+                    kept.push(h);
+                }
+            }
+            let hits = kept;
             latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
             scored += 1;
             per_lang[lang_idx] += 1;
@@ -634,6 +692,13 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
         }
     }
 
+    if embed_failures > 0 {
+        anyhow::bail!(
+            "recall bench is not a clean hybrid run: {embed_failures} query embedding(s) failed \
+             and silently fell back to lexical. First error: {}",
+            first_embed_error.unwrap_or_else(|| "unknown".into())
+        );
+    }
     if scored == 0 {
         anyhow::bail!("no recall query could be scored against this index");
     }
@@ -641,9 +706,11 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
     let p95 = latencies[((latencies.len() as f64 * 0.95) as usize).min(latencies.len() - 1)];
 
     println!(
-        "Recall bench: {} queries scored, {} skipped (mode={}, rerank={}, decompose={})",
+        "Recall bench: {} queries scored, {} skipped (missing-symbol {}, anti-water {}; mode={}, rerank={}, decompose={})",
         scored,
-        skipped,
+        skipped_missing_symbol + skipped_anti_water,
+        skipped_missing_symbol,
+        skipped_anti_water,
         if semantic_active {
             "hybrid"
         } else {
@@ -677,7 +744,11 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
     let zh_rate = ratio(per_lang_hit[1], per_lang[1]);
     let cached_embeddings = store.cached_embedding_count()?;
 
-    if cached_embeddings == 0 {
+    // The gate must describe what actually ran, not what the index happens to hold.
+    // A broken embedder or a missing vector snapshot leaves cached rows in SQLite but
+    // disables the semantic channel; grading those lexical numbers with the hybrid
+    // threshold would turn a configuration failure into a false "gate passed".
+    if !semantic_active {
         // Without vectors the only cross-lingual bridge is the glossary, which translates
         // the query's terms into English identifiers. That is a keyword mapping, not a
         // language model: it gets a Chinese question into the right neighbourhood, and it
@@ -687,10 +758,18 @@ pub fn run_recall_bench(root: &Path, opts: SearchOptions) -> Result<()> {
         // document is a stronger bigram match for any question about this system than the
         // implementation it describes. The gate asserts what the offline lexical path can
         // actually do and states the limitation instead of hiding it.
+        let why = if cached_embeddings == 0 {
+            "0 cached embeddings".to_string()
+        } else {
+            format!(
+                "{cached_embeddings} cached embeddings but the semantic channel did not run; \
+                 check the embedding provider and vector snapshot"
+            )
+        };
         println!(
-            "  note: 0 cached embeddings -- semantic channel inactive. Chinese queries rely \
-             on the term glossary (ZH Hit@5 {:.3}); run `local-ace index` with a provider \
-             to evaluate true cross-lingual retrieval.",
+            "  note: {why} -- semantic channel inactive. Chinese queries rely on the term \
+             glossary (ZH Hit@5 {:.3}); run `local-ace index` with a provider to evaluate \
+             true cross-lingual retrieval.",
             zh_rate
         );
         if en_rate < 0.6 {
@@ -743,19 +822,25 @@ fn symbol_file(store: &SqliteStore, symbol: &str) -> Result<Option<String>> {
 /// Memoises file text so the verbatim-match checks do not re-read the corpus per query.
 #[derive(Default)]
 struct ContentCache {
-    files: std::collections::HashMap<String, Option<String>>,
+    files: HashMap<String, String>,
 }
 
 impl ContentCache {
-    fn contains(&mut self, root: &Path, rel: &str, needle: &str) -> bool {
-        let text = self
-            .files
-            .entry(rel.to_string())
-            .or_insert_with(|| std::fs::read_to_string(root.join(rel)).ok());
-        match text {
-            Some(t) => t.to_lowercase().contains(&needle.to_lowercase()),
-            None => false,
-        }
+    /// An unreadable file must fail the bench, not count as "the query is not verbatim in it":
+    /// the anti-water filter is what makes each query test ranking rather than `rg -l`, and
+    /// a missing file silently admits a water question into the score.
+    fn contains(&mut self, root: &Path, rel: &str, needle: &str) -> Result<bool> {
+        let text = match self.files.entry(rel.to_string()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let path = root.join(rel);
+                let text = std::fs::read_to_string(&path).map_err(|err| {
+                    anyhow::anyhow!("anti-water check cannot read {}: {err}", path.display())
+                })?;
+                e.insert(text)
+            }
+        };
+        Ok(text.to_lowercase().contains(&needle.to_lowercase()))
     }
 }
 
@@ -1080,6 +1165,24 @@ mod tests {
     }
 
     #[test]
+    fn test_scip_bench_scores_only_sources_the_index_compiled() {
+        let predicted: BTreeSet<TruthEdge> = [
+            ("guava/src/A.java".to_string(), 10, "callee".to_string()),
+            (
+                "android/guava/src/A.java".to_string(),
+                10,
+                "callee".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let scip_paths: BTreeSet<String> = ["guava/src/A.java".to_string()].into_iter().collect();
+        let kept = restrict_predicted_to_scip_paths(predicted, &scip_paths);
+        assert_eq!(kept.len(), 1);
+        assert!(kept.iter().all(|e| e.0 == "guava/src/A.java"));
+    }
+
+    #[test]
     fn test_dcg_prefers_higher_rank() {
         let mk = |path: &str| SearchHit {
             chunk_id: 1,
@@ -1103,5 +1206,24 @@ mod tests {
         );
         assert!(dcg_at(&top, "a.rs", 10) > dcg_at(&low, "a.rs", 10));
         assert_eq!(dcg_at(&top, "missing.rs", 10), 0.0);
+    }
+
+    #[test]
+    fn test_an_unreadable_anti_water_file_fails_the_bench_instead_of_scoring_the_query() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_bench_water_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = ContentCache::default();
+        let err = cache
+            .contains(&dir, "not_there.rs", "anything")
+            .expect_err("a missing source file must not look like a non-water query");
+        assert!(err.to_string().contains("not_there.rs"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

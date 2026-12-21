@@ -36,11 +36,15 @@ fn percent_decode(input: &str) -> String {
 
 pub(crate) fn parse_file_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
-        format!("/{}", after_local)
-    } else {
-        rest.to_string()
-    };
+    // Only an empty host (`file:///path`) or localhost names a file on this machine.
+    // Accepting any other host used to turn `file://elsewhere/etc/passwd` into the
+    // relative path `elsewhere/etc/passwd`, which could then be mistaken for a path
+    // inside the workspace.
+    let (host, tail) = rest.split_once('/')?;
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let path_part = format!("/{tail}");
     let decoded = percent_decode(&path_part);
     // Windows file URIs look like `file:///C:/Users/...` -> strip the leading `/` before drive letter.
     let normalized = if decoded.len() >= 3
@@ -273,6 +277,7 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
             .build()?,
     );
 
+    let root_pinned = explicit_root.is_some();
     let mut session: Option<WorkspaceSession> = match explicit_root {
         Some(ws) => Some(WorkspaceSession::open(ws, &rt)?),
         None => None,
@@ -350,61 +355,81 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
 
         // Handle JSON-RPC responses sent by the host (e.g. reply to our `roots/list` request).
         if method.is_none() {
-            if let (Some(resp_id), Some(expected_id)) =
-                (id.as_ref().and_then(|v| v.as_i64()), pending_roots_req_id)
-            {
-                if resp_id == expected_id {
-                    pending_roots_req_id = None;
-                    if let Some(result) = req.get("result") {
-                        if let Some(candidate) = extract_first_valid_root(result) {
-                            match validate_workspace_root(&candidate, allow_unmarked_root) {
-                                Ok(valid_ws) => {
-                                    let already_active = session
-                                        .as_ref()
-                                        .map(|s| s.workspace_root == valid_ws)
-                                        .unwrap_or(false);
-                                    if !already_active {
-                                        // Replace the session before opening the new one so the
-                                        // old writer queue is closed first. `WatcherHandle::drop`
-                                        // only signals the worker (it does not join); a stopping
-                                        // worker is already past its last reconcile, and the new
-                                        // root has its own index file, so the two sessions cannot
-                                        // contend for the same database.
-                                        session = None;
-                                        match WorkspaceSession::open(valid_ws, &rt) {
-                                            Ok(new_sess) => {
-                                                session = Some(new_sess);
-                                                root_error = None;
+            let is_response =
+                req.is_object() && (req.get("result").is_some() || req.get("error").is_some());
+            if is_response {
+                if let (Some(resp_id), Some(expected_id)) =
+                    (id.as_ref().and_then(|v| v.as_i64()), pending_roots_req_id)
+                {
+                    if resp_id == expected_id {
+                        pending_roots_req_id = None;
+                        if let Some(result) = req.get("result") {
+                            if let Some(candidate) = extract_first_valid_root(result) {
+                                match validate_workspace_root(&candidate, allow_unmarked_root) {
+                                    Ok(valid_ws) => {
+                                        let already_active = session
+                                            .as_ref()
+                                            .map(|s| s.workspace_root == valid_ws)
+                                            .unwrap_or(false);
+                                        if !already_active {
+                                            // Replace the session before opening the new one so the
+                                            // old writer queue is closed first.
+                                            session = None;
+                                            match WorkspaceSession::open(valid_ws, &rt) {
+                                                Ok(new_sess) => {
+                                                    session = Some(new_sess);
+                                                    root_error = None;
+                                                }
+                                                Err(e) => {
+                                                    root_error = Some(format!(
+                                                        "[ERR_STARTUP_RECONCILE] {}",
+                                                        e
+                                                    ));
+                                                }
                                             }
-                                            Err(e) => {
-                                                root_error =
-                                                    Some(format!("[ERR_STARTUP_RECONCILE] {}", e));
-                                            }
+                                        } else {
+                                            root_error = None;
                                         }
-                                    } else {
-                                        root_error = None;
                                     }
-                                }
-                                Err(e) => {
-                                    eprintln!("rejecting root from roots/list: {}", e);
-                                    if session.is_none() {
-                                        root_error = Some(e.to_string());
+                                    Err(e) => {
+                                        eprintln!("rejecting root from roots/list: {}", e);
+                                        if session.is_none() {
+                                            root_error = Some(e.to_string());
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                continue;
             }
+            let err_id = match &id {
+                Some(v) if v.is_string() || v.is_number() || v.is_null() => v.clone(),
+                _ => Value::Null,
+            };
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": err_id,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: expected JSON-RPC object with string `method`"
+                }
+            });
+            writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
+            stdout.flush()?;
             continue;
         }
 
         let method = method.unwrap_or("");
         let response = match method {
             "initialize" => {
+                if id.is_none() {
+                    continue;
+                }
                 client_supports_roots = req
                     .pointer("/params/capabilities/roots")
-                    .map(|v| !v.is_null())
+                    .map(|v| v.is_object())
                     .unwrap_or(false);
                 json!({
                     "jsonrpc": "2.0",
@@ -434,64 +459,106 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                 continue;
             }
             "notifications/roots/list_changed" => {
-                let req_id = next_server_req_id;
-                next_server_req_id += 1;
-                pending_roots_req_id = Some(req_id);
-                let roots_req = json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "roots/list",
-                    "params": {}
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&roots_req)?)?;
-                stdout.flush()?;
+                // Only a client that declared the `roots` capability may be sent a
+                // `roots/list` request, and an explicit `--root` stays pinned.
+                if !root_pinned && client_supports_roots {
+                    let req_id = next_server_req_id;
+                    next_server_req_id += 1;
+                    pending_roots_req_id = Some(req_id);
+                    let roots_req = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "roots/list",
+                        "params": {}
+                    });
+                    writeln!(stdout, "{}", serde_json::to_string(&roots_req)?)?;
+                    stdout.flush()?;
+                }
                 continue;
             }
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": static_tool_schemas() }
-            }),
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-
-                // Priority 3 fallback: discover workspace root from current_dir if neither --root nor roots/list set one.
-                if session.is_none() && root_error.is_none() {
-                    match discover_cwd_root().and_then(|p| {
-                        validate_workspace_root(&p, allow_unmarked_root).map_err(Into::into)
-                    }) {
-                        Ok(ws) => match WorkspaceSession::open(ws, &rt) {
-                            Ok(s) => session = Some(s),
-                            Err(e) => root_error = Some(format!("[ERR_STARTUP_RECONCILE] {}", e)),
-                        },
-                        Err(e) => root_error = Some(e.to_string()),
-                    }
+            "tools/list" => {
+                if id.is_none() {
+                    continue;
                 }
-
-                let (text, is_error) = if let Some(sess) = session.as_mut() {
-                    sess.sync_if_revision_changed();
-                    sess.dispatch_tool(name, &args, &rt)
-                } else {
-                    (
-                        root_error.clone().unwrap_or_else(|| {
-                            "[ERR_FORBIDDEN_ROOT] No valid workspace root available.".to_string()
-                        }),
-                        true,
-                    )
-                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": text }],
-                        "isError": is_error
-                    }
+                    "result": { "tools": static_tool_schemas() }
                 })
+            }
+            "tools/call" => {
+                if id.is_none() {
+                    continue;
+                }
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let is_known_tool = matches!(
+                    name,
+                    "ace_codebase_search"
+                        | "ace_symbol_outline"
+                        | "ace_find_references"
+                        | "ace_related_files"
+                        | "ace_workspace_status"
+                );
+                if !is_known_tool {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": format!(
+                                    "[ERR_UNKNOWN_TOOL] Unknown tool `{}`. Expected one of: \
+                                     ace_codebase_search, ace_symbol_outline, ace_find_references, \
+                                     ace_related_files, ace_workspace_status.",
+                                    name
+                                )
+                            }],
+                            "isError": true
+                        }
+                    })
+                } else {
+                    let args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+
+                    // Priority 3 fallback: discover workspace root from current_dir if neither --root nor roots/list set one.
+                    if session.is_none() && root_error.is_none() {
+                        match discover_cwd_root().and_then(|p| {
+                            validate_workspace_root(&p, allow_unmarked_root).map_err(Into::into)
+                        }) {
+                            Ok(ws) => match WorkspaceSession::open(ws, &rt) {
+                                Ok(s) => session = Some(s),
+                                Err(e) => {
+                                    root_error = Some(format!("[ERR_STARTUP_RECONCILE] {}", e))
+                                }
+                            },
+                            Err(e) => root_error = Some(e.to_string()),
+                        }
+                    }
+
+                    let (text, is_error) = if let Some(sess) = session.as_mut() {
+                        sess.sync_if_revision_changed();
+                        sess.dispatch_tool(name, &args, &rt)
+                    } else {
+                        (
+                            root_error.clone().unwrap_or_else(|| {
+                                "[ERR_FORBIDDEN_ROOT] No valid workspace root available."
+                                    .to_string()
+                            }),
+                            true,
+                        )
+                    };
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": is_error
+                        }
+                    })
+                }
             }
             _ => {
                 if id.is_none() {

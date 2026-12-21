@@ -1,6 +1,52 @@
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::Path;
+
+/// Write `data` to `path` through a same-directory temp file and a rename.
+///
+/// Every file this module touches is a user-authored config (`.mcp.json`, `CLAUDE.md`,
+/// `~/.codex/config.toml`, ...). A direct `fs::write` that was interrupted -- crash, full
+/// disk, power loss -- left a truncated file behind, and a truncated config is worse than
+/// a missing one: the client reads it, fails, and the user has no backup of what was
+/// there. The rename makes the swap atomic: the destination holds either the old bytes or
+/// the new ones, never half of either.
+fn write_atomically(path: &Path, data: &str) -> Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot write {}: the path has no parent directory",
+            path.display()
+        )
+    })?;
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp = dir.join(format!(".{stem}.local-ace-tmp.{}", std::process::id()));
+    // Preserve the destination's permissions before any content is written: `File::create`
+    // uses the process umask (typically 0644), so replacing a 0600 config through a temp
+    // file widened it and exposed its contents to other local users.
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut f = std::fs::File::create(&tmp)?;
+    if let Some(perms) = existing_perms {
+        if let Err(e) = std::fs::set_permissions(&tmp, perms) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = f.write_all(data.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
 
 const RULE_BLOCK: &str = r#"<!-- local-ace:start -->
 ## Codebase Navigation (local-ace)
@@ -61,13 +107,7 @@ pub fn configure_semantic(workspace_root: &Path, mode: &str) -> Result<()> {
         let Ok(raw) = std::fs::read_to_string(&shadow) else {
             continue;
         };
-        let overrides_embedding = raw
-            .parse::<toml_edit::DocumentMut>()
-            .ok()
-            .and_then(|doc| doc.get("embedding").and_then(|v| v.as_table()).cloned())
-            .map(|tbl| tbl.contains_key("provider") || tbl.contains_key("model"))
-            .unwrap_or(false);
-        if overrides_embedding {
+        if config_overrides_embedding(&raw) {
             eprintln!(
                 "warning: {} sets [embedding] keys that override {}",
                 shadow.display(),
@@ -78,13 +118,66 @@ pub fn configure_semantic(workspace_root: &Path, mode: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a workspace-level config file sets any `[embedding]` key, i.e. shadows the global
+/// config written by [`configure_semantic`].
+///
+/// `as_table()` only matches a `[embedding]` header; an inline `embedding = { provider = ... }`
+/// is a `Value::InlineTable` and was silently treated as "no override", so the warning the
+/// doc comment promises never printed for that spelling.
+fn config_overrides_embedding(raw: &str) -> bool {
+    raw.parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|doc| {
+            doc.get("embedding")
+                .and_then(|v| v.as_table_like())
+                .map(|tbl| tbl.contains_key("provider") || tbl.contains_key("model"))
+        })
+        .unwrap_or(false)
+}
+
+/// Return `doc[key]` as a table, creating it when absent, or an error naming the file.
+///
+/// Direct indexing (`doc[key][subkey] = ...`) panicked with `index not found` when a
+/// hand-edited config held a scalar or array under `key` -- `embedding = "disabled"` or
+/// `mcp_servers = "nope"` crashed `setup` instead of refusing the file.
+fn table_entry<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut dyn toml_edit::TableLike> {
+    if !doc.contains_key(key) {
+        doc[key] = toml_edit::table();
+    }
+    doc.get_mut(key)
+        .and_then(|item| item.as_table_like_mut())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: `{key}` is not a TOML table; refusing to overwrite it.",
+                path.display()
+            )
+        })
+}
+
 /// Merge the embedding settings into the config at `path`.
 ///
 /// A file that exists but does not parse is an error, not an empty document: falling back to
 /// an empty one silently rewrote a hand-edited config down to the two keys written here, which
 /// loses every unrelated setting the user had. Refusing to touch it is the only safe answer.
 fn write_semantic_config(path: &Path, enable: bool) -> Result<()> {
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    // A file that exists but cannot be decoded is the same data-loss case as one that cannot
+    // be parsed: `unwrap_or_default()` here used to yield an empty document that was rewritten
+    // with only our keys. Refuse and leave the bytes alone. Only a genuinely missing file is
+    // an empty document.
+    let raw = if path.exists() {
+        std::fs::read_to_string(path).map_err(|e| {
+            anyhow::anyhow!(
+                "refusing to rewrite {}: it cannot be read ({e}). Fix or remove it first.",
+                path.display()
+            )
+        })?
+    } else {
+        String::new()
+    };
     let mut doc = if raw.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
@@ -95,21 +188,21 @@ fn write_semantic_config(path: &Path, enable: bool) -> Result<()> {
             )
         })?
     };
-    if !doc.contains_key("embedding") {
-        doc["embedding"] = toml_edit::table();
+    {
+        let embedding = table_entry(&mut doc, "embedding", path)?;
+        if enable {
+            embedding.insert("provider", toml_edit::value("local"));
+            embedding.insert("model", toml_edit::value(SEMANTIC_MODEL));
+        } else {
+            embedding.insert("provider", toml_edit::value("disabled"));
+        }
     }
     if enable {
-        doc["embedding"]["provider"] = toml_edit::value("local");
-        doc["embedding"]["model"] = toml_edit::value(SEMANTIC_MODEL);
-        if !doc.contains_key("retrieval") {
-            doc["retrieval"] = toml_edit::table();
-        }
         // Measured ceiling; see RetrievalConfig::max_semantic_weight.
-        doc["retrieval"]["max_semantic_weight"] = toml_edit::value(0.2);
-    } else {
-        doc["embedding"]["provider"] = toml_edit::value("disabled");
+        let retrieval = table_entry(&mut doc, "retrieval", path)?;
+        retrieval.insert("max_semantic_weight", toml_edit::value(0.2));
     }
-    std::fs::write(path, doc.to_string())?;
+    write_atomically(path, &doc.to_string())?;
     Ok(())
 }
 
@@ -119,6 +212,11 @@ pub fn run_setup(
     enforce_tools: bool,
     uninstall: bool,
 ) -> Result<()> {
+    // An unknown value matched none of the branches below, wrote nothing, and still printed
+    // "setup completed", so a typo like `--client claud` looked like a successful install.
+    if !matches!(client, "all" | "claude" | "cursor" | "codex" | "windsurf") {
+        anyhow::bail!("--client expects all, claude, cursor, codex or windsurf, got {client:?}");
+    }
     let target_claude = matches!(client, "all" | "claude");
     let target_cursor = matches!(client, "all" | "cursor");
     let target_codex = matches!(client, "all" | "codex");
@@ -133,11 +231,22 @@ pub fn run_setup(
             uninstall,
         )?;
         let claude_md = workspace_root.join("CLAUDE.md");
-        let existing = std::fs::read_to_string(&claude_md).unwrap_or_default();
+        // Refuse an existing file we cannot decode instead of treating it as empty and
+        // replacing it with just the rule block -- that silently destroyed hand-written docs.
+        let existing = if claude_md.exists() {
+            std::fs::read_to_string(&claude_md).map_err(|e| {
+                anyhow::anyhow!(
+                    "refusing to rewrite {}: it cannot be read ({e}). Fix or remove it first.",
+                    claude_md.display()
+                )
+            })?
+        } else {
+            String::new()
+        };
         let stripped = strip_rule_block(&existing);
         if uninstall {
             if claude_md.exists() {
-                std::fs::write(&claude_md, stripped)?;
+                write_atomically(&claude_md, &stripped)?;
             }
         } else {
             let updated = if stripped.trim().is_empty() {
@@ -145,7 +254,7 @@ pub fn run_setup(
             } else {
                 format!("{}\n\n{}\n", stripped.trim_end(), RULE_BLOCK)
             };
-            std::fs::write(&claude_md, updated)?;
+            write_atomically(&claude_md, &updated)?;
         }
         let settings_dir = workspace_root.join(".claude");
         let settings_path = settings_dir.join("settings.json");
@@ -161,7 +270,9 @@ pub fn run_setup(
 
     if target_cursor {
         let cursor_dir = workspace_root.join(".cursor");
-        std::fs::create_dir_all(&cursor_dir)?;
+        if !uninstall {
+            std::fs::create_dir_all(&cursor_dir)?;
+        }
         update_mcp_json(
             &cursor_dir.join("mcp.json"),
             &exe_path,
@@ -172,28 +283,12 @@ pub fn run_setup(
 
     if target_codex {
         if let Some(home) = dirs::home_dir() {
-            let codex_dir = home.join(".codex");
-            let _ = std::fs::create_dir_all(&codex_dir);
-            let cfg_path = codex_dir.join("config.toml");
-            let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            if let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() {
-                if uninstall {
-                    if let Some(tbl) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
-                        tbl.remove("local-ace");
-                    }
-                } else {
-                    if !doc.contains_key("mcp_servers") {
-                        doc["mcp_servers"] = toml_edit::table();
-                    }
-                    doc["mcp_servers"]["local-ace"]["command"] = toml_edit::value(&exe_path);
-                    let mut arr = toml_edit::Array::new();
-                    arr.push("serve");
-                    arr.push("--root");
-                    arr.push(workspace_root.to_string_lossy().as_ref());
-                    doc["mcp_servers"]["local-ace"]["args"] = toml_edit::value(arr);
-                }
-                let _ = std::fs::write(&cfg_path, doc.to_string());
-            }
+            update_codex_toml(
+                &home.join(".codex").join("config.toml"),
+                &exe_path,
+                workspace_root,
+                uninstall,
+            )?;
         }
     }
 
@@ -202,7 +297,9 @@ pub fn run_setup(
         // it has no per-workspace file, so the workspace root is pinned in `args` instead.
         if let Some(home) = dirs::home_dir() {
             let cfg_dir = home.join(".codeium").join("windsurf");
-            let _ = std::fs::create_dir_all(&cfg_dir);
+            if !uninstall {
+                std::fs::create_dir_all(&cfg_dir)?;
+            }
             update_mcp_json(
                 &cfg_dir.join("mcp_config.json"),
                 &exe_path,
@@ -278,7 +375,86 @@ fn update_mcp_json(
             }),
         );
     }
-    std::fs::write(path, serde_json::to_string_pretty(&val)?)?;
+    write_atomically(path, &serde_json::to_string_pretty(&val)?)?;
+    Ok(())
+}
+
+/// Registers (or removes) `local-ace` in Codex's `~/.codex/config.toml`.
+///
+/// Same three rules as [`update_mcp_json`], and this branch used to break all of them: the
+/// read was `unwrap_or_default()` and the write was `let _ =`, so a `config.toml` that could
+/// not be read came back as an empty string, parsed as an empty document, and was rewritten
+/// with nothing in it but our entry -- every other Codex setting the user had was gone, with
+/// no message and no error. A file that exists but does not parse now fails loudly and is
+/// left byte-for-byte alone.
+fn update_codex_toml(
+    path: &Path,
+    exe_path: &str,
+    workspace_root: &Path,
+    uninstall: bool,
+) -> Result<()> {
+    if uninstall && !path.exists() {
+        return Ok(());
+    }
+    let mut doc = if path.exists() {
+        let raw = std::fs::read_to_string(path)?;
+        raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
+            anyhow::anyhow!(
+                "{} is not valid TOML ({}). Fix or remove it, then re-run `local-ace setup`.",
+                path.display(),
+                e
+            )
+        })?
+    } else {
+        toml_edit::DocumentMut::new()
+    };
+    if uninstall {
+        let removed = doc
+            .get_mut("mcp_servers")
+            .and_then(|v| v.as_table_like_mut())
+            .map(|tbl| tbl.remove("local-ace").is_some())
+            .unwrap_or(false);
+        // Rewriting a file we did not change only reformats the user's TOML.
+        if !removed {
+            return Ok(());
+        }
+    } else {
+        // An inline `mcp_servers = { ... }` can only hold inline values, and `InlineTable`'s
+        // `TableLike::insert` unwraps `Item::into_value()`, so inserting `Item::Table` there
+        // would panic.
+        let parent_is_inline = doc
+            .get("mcp_servers")
+            .map(|item| item.is_value())
+            .unwrap_or(false);
+        let mcp_servers = table_entry(&mut doc, "mcp_servers", path)?;
+        if !mcp_servers.contains_key("local-ace") {
+            let fresh = if parent_is_inline {
+                toml_edit::value(toml_edit::InlineTable::new())
+            } else {
+                toml_edit::table()
+            };
+            mcp_servers.insert("local-ace", fresh);
+        }
+        let entry = mcp_servers
+            .get_mut("local-ace")
+            .and_then(|item| item.as_table_like_mut())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}: `mcp_servers.local-ace` is not a TOML table; refusing to overwrite it.",
+                    path.display()
+                )
+            })?;
+        entry.insert("command", toml_edit::value(exe_path));
+        let mut arr = toml_edit::Array::new();
+        arr.push("serve");
+        arr.push("--root");
+        arr.push(workspace_root.to_string_lossy().as_ref());
+        entry.insert("args", toml_edit::value(arr));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_atomically(path, &doc.to_string())?;
     Ok(())
 }
 
@@ -397,7 +573,7 @@ fn install_pregrep_hook(path: &Path, exe_path: &str) -> Result<()> {
     // Idempotent: drop any previous local-ace entry before adding the current one.
     arr.retain(|e| !is_local_ace_hook(e));
     arr.push(hook_entry(exe_path));
-    std::fs::write(path, serde_json::to_string_pretty(&settings)?)?;
+    write_atomically(path, &serde_json::to_string_pretty(&settings)?)?;
     Ok(())
 }
 
@@ -437,13 +613,100 @@ fn remove_pregrep_hook(path: &Path) -> Result<()> {
     if !removed {
         return Ok(());
     }
-    std::fs::write(path, serde_json::to_string_pretty(&settings)?)?;
+    write_atomically(path, &serde_json::to_string_pretty(&settings)?)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `write_atomically` must land the new bytes and clean up its temp file: a leftover
+    /// `.mcp.json.local-ace-tmp.<pid>` would itself become junk the next client reads.
+    #[test]
+    fn test_write_atomically_replaces_content_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp.json");
+        std::fs::write(&path, "{\"old\":true}").unwrap();
+
+        write_atomically(&path, "{\"new\":true}").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\":true}");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("local-ace-tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the temp file must be renamed away, found {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--client` accepts exactly the values the PRD lists. An unknown value used to match
+    /// no branch, write nothing, and still print "setup completed", so a typo looked like a
+    /// successful install.
+    #[test]
+    fn test_an_unknown_client_is_refused_instead_of_silently_doing_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_setup_unknown_client_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = run_setup(&dir, "claud", false, false)
+            .expect_err("an unknown --client value must be rejected");
+        assert!(
+            err.to_string().contains("claud"),
+            "error must name the bad value: {err}"
+        );
+        assert!(!dir.join(".mcp.json").exists(), "nothing may be written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replacing a config through a fresh temp file must not change its permissions: a
+    /// 0600 config holding tokens used to come back as the temp file's default 0644.
+    #[cfg(unix)]
+    #[test]
+    fn test_write_atomically_preserves_the_destination_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ace_atomic_perms_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{\"old\":true}").unwrap();
+        // A mode no typical umask produces, so the assertion distinguishes "preserved"
+        // from "coincidentally equal to the temp file's default".
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).unwrap();
+
+        write_atomically(&path, "{\"new\":true}").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o604,
+            "atomic replace must preserve the existing file's permissions"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tmp_settings(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -615,6 +878,58 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+    /// `read_to_string().unwrap_or_default()` turned an existing config whose bytes are not
+    /// UTF-8 into an empty document, which was then rewritten with only our keys -- the same
+    /// data loss as the unparseable case, just at the read step instead of the parse step.
+    #[test]
+    fn test_an_unreadable_config_is_refused_not_overwritten() {
+        let path = tmp_cfg("non_utf8");
+        let original = [0x5b, 0xff, 0xfe, 0x5d]; // `[` + invalid bytes + `]`
+        std::fs::write(&path, original).unwrap();
+
+        let err = write_semantic_config(&path, false).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be read") || err.contains("read"),
+            "got {err}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "the file must be left byte-identical when it cannot be read"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The CLAUDE.md branch had the same `unwrap_or_default()` read: a file that exists but
+    /// cannot be decoded as UTF-8 came back empty and was replaced by the rule block alone,
+    /// destroying the user's whole document.
+    #[test]
+    fn test_an_unreadable_claude_md_is_refused_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_setup_claude_md_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CLAUDE.md");
+        let original = [b'#', b' ', 0xff, 0xfe, b'\n'];
+        std::fs::write(&path, original).unwrap();
+
+        let err = run_setup(&dir, "claude", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CLAUDE.md"), "got {err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "the file must be left byte-identical when it cannot be read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A hand-edited `.mcp.json` with a trailing comma used to be replaced by `{}` plus our
     /// entry, deleting every other MCP server the user had configured -- and `setup` printed
     /// success. Same rule as the TOML layer: refuse, and leave the bytes alone.
@@ -708,5 +1023,176 @@ mod tests {
         assert!(err.contains("not valid JSON"), "got {err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn tmp_codex(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_codex_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    /// The Codex branch used `unwrap_or_default()` on the read: an unreadable or unparseable
+    /// `~/.codex/config.toml` became an empty document and was rewritten with only our entry,
+    /// silently deleting every other Codex setting the user had.
+    #[test]
+    fn test_an_unparseable_codex_config_is_refused_not_overwritten() {
+        let path = tmp_codex("refuse");
+        let original = "[model]\nname = \"o3\"\nthis is not toml at all\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not valid TOML"), "got {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the file must be left byte-for-byte alone"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Installing must add our entry and leave the rest of the user's TOML untouched.
+    #[test]
+    fn test_codex_install_keeps_the_rest_of_the_file() {
+        let path = tmp_codex("install");
+        std::fs::write(&path, "[model]\nname = \"o3\"\n").unwrap();
+
+        update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), false).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("name = \"o3\""), "got {written}");
+        assert!(written.contains("local-ace"), "got {written}");
+        assert!(written.contains("/bin/local-ace"), "got {written}");
+        assert!(written.contains("/tmp/ws"), "got {written}");
+
+        update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), true).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("local-ace"), "got {after}");
+        assert!(
+            after.contains("name = \"o3\""),
+            "uninstall must not touch other settings: {after}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Uninstalling must not create the file it is removing an entry from.
+    #[test]
+    fn test_codex_uninstall_does_not_create_the_file() {
+        let path = tmp_codex("absent");
+        update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), true).unwrap();
+        assert!(!path.exists(), "uninstall created {}", path.display());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `doc["embedding"]["provider"] = ...` panicked with `index not found` when a hand-edited
+    /// config had a scalar where a table was expected (`embedding = "disabled"`,
+    /// `retrieval = 1`), crashing `setup` instead of naming the file and leaving it alone.
+    #[test]
+    fn test_semantic_config_with_a_non_table_section_errors_instead_of_panicking() {
+        for (name, original, enable) in [
+            ("embedding_scalar", "embedding = \"disabled\"\n", false),
+            (
+                "retrieval_scalar",
+                "retrieval = 1\n[embedding]\nprovider = \"local\"\n",
+                true,
+            ),
+        ] {
+            let path = tmp_cfg(name);
+            std::fs::write(&path, original).unwrap();
+
+            let err = write_semantic_config(&path, enable)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not a TOML table"), "got {err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                original,
+                "the file must be left byte-identical after a refused write"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// Uninstall used `as_table_mut()`, which only matches a `[mcp_servers]` header: an inline
+    /// `mcp_servers = { local-ace = { ... } }` was left in place while setup reported it
+    /// removed. Installing into an inline table must not panic on `Item::into_value()` either.
+    #[test]
+    fn test_codex_install_and_uninstall_round_trip_an_inline_mcp_servers_table() {
+        let path = tmp_codex("inline_roundtrip");
+        let original = "mcp_servers = { other = { command = \"x\" } }\n";
+        std::fs::write(&path, original).unwrap();
+
+        update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), false).unwrap();
+        let installed = std::fs::read_to_string(&path).unwrap();
+        assert!(installed.contains("local-ace"), "got {installed}");
+        assert!(installed.contains("other"), "got {installed}");
+
+        update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), true).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("local-ace"), "got {after}");
+        assert!(after.contains("other"), "got {after}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The Codex branch indexed `doc["mcp_servers"]["local-ace"]["command"]` directly: a scalar
+    /// `mcp_servers = "nope"` or an inline `local-ace = "oops"` panicked with `index not found`
+    /// instead of naming the file.
+    #[test]
+    fn test_codex_config_with_a_non_table_entry_errors_instead_of_panicking() {
+        for (name, original) in [
+            ("mcp_servers_scalar", "mcp_servers = \"nope\"\n"),
+            ("entry_scalar", "mcp_servers = { local-ace = \"oops\" }\n"),
+        ] {
+            let path = tmp_codex(name);
+            std::fs::write(&path, original).unwrap();
+
+            let err = update_codex_toml(&path, "/bin/local-ace", Path::new("/tmp/ws"), false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not a TOML table"), "got {err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                original,
+                "the file must be left byte-identical after a refused write"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// A workspace-level config that spells the override as an inline table
+    /// (`embedding = { provider = "disabled" }`) shadows the global config exactly like a
+    /// `[embedding]` header does. `as_table()` only matches the header form, so the shadow
+    /// warning was silently skipped and the user was never told why `setup --semantic on`
+    /// had no effect.
+    #[test]
+    fn test_an_inline_embedding_table_counts_as_an_override() {
+        assert!(
+            config_overrides_embedding("embedding = { provider = \"disabled\" }\n"),
+            "an inline embedding table sets provider and must be reported"
+        );
+        assert!(
+            config_overrides_embedding("embedding = { model = \"other\" }\n"),
+            "an inline embedding table sets model and must be reported"
+        );
+        assert!(
+            config_overrides_embedding("[embedding]\nmodel = \"other\"\n"),
+            "a table header must keep being reported"
+        );
+        assert!(
+            !config_overrides_embedding("embedding = \"disabled\"\n"),
+            "a scalar is not an embedding override table"
+        );
+        assert!(
+            !config_overrides_embedding("[retrieval]\ndefault_top_k = 3\n"),
+            "unrelated sections are not embedding overrides"
+        );
     }
 }

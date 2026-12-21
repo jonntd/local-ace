@@ -7,6 +7,35 @@ fn test_resolve_model_cache_dir_sanitizes_repo_id() {
     assert_eq!(name, "BAAI_bge-small-zh-v1.5");
 }
 
+/// Env vars are process-global: a test that sets one takes this lock and restores the
+/// previous value before releasing it.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `XDG_CACHE_HOME=` (set but empty) used to yield an empty `PathBuf` as the base, so
+/// the model cache resolved to a *relative* path inside whatever directory the binary
+/// happened to start from. Empty means unset, the same rule the config layer follows.
+#[test]
+fn test_an_empty_xdg_cache_home_falls_through_to_the_next_candidate() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let saved = std::env::var_os("XDG_CACHE_HOME");
+    std::env::set_var("XDG_CACHE_HOME", "");
+    let resolved = resolve_model_cache_dir("BAAI/bge-small-zh-v1.5");
+    match saved {
+        Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+        None => std::env::remove_var("XDG_CACHE_HOME"),
+    }
+    assert!(
+        resolved.is_absolute(),
+        "an empty XDG_CACHE_HOME must not become the base path: got {}",
+        resolved.display()
+    );
+    assert!(
+        resolved.ends_with("local-ace/models/BAAI_bge-small-zh-v1.5"),
+        "got {}",
+        resolved.display()
+    );
+}
+
 #[test]
 fn test_resolve_pooling_strategy_auto_and_explicit() {
     assert_eq!(

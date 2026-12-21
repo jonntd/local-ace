@@ -261,7 +261,10 @@ impl ImportMaps {
                     base_url = Some((parent.anchor.clone(), String::new()));
                 }
                 if paths.is_none() {
-                    paths = Some((parent.entries.clone(), parent_dir_of));
+                    // Preserve the parent's resolved anchor across multi-level `extends` chains;
+                    // replacing it with `parent_dir_of` shifts grandparent `paths` into the
+                    // intermediate config's directory.
+                    paths = Some((parent.entries.clone(), parent.anchor.clone()));
                 }
             }
         }
@@ -392,10 +395,13 @@ impl ImportMaps {
         }
         let found = (|| {
             if pkg_dir.is_empty() {
-                // The module root package lives directly beside go.mod.
+                // The module root package lives directly beside go.mod. `min()`, not `find()`:
+                // `HashSet` iteration order is seeded per process, so `find()` picked a
+                // different file from one run to the next and the index was not reproducible.
                 return existing
                     .iter()
-                    .find(|f| !f.contains('/') && f.ends_with(".go"))
+                    .filter(|f| !f.contains('/') && f.ends_with(".go"))
+                    .min()
                     .map(|f| f.to_string());
             }
             let stem = pkg_dir.rsplit('/').next().unwrap_or("");
@@ -406,7 +412,11 @@ impl ImportMaps {
             let prefix = format!("{}/", pkg_dir);
             let mut best: Option<&str> = None;
             for f in existing {
-                if f.starts_with(&prefix) && f.ends_with(".go") && best.is_none_or(|b| *f < b) {
+                if f.starts_with(&prefix)
+                    && !f[prefix.len()..].contains('/')
+                    && f.ends_with(".go")
+                    && best.is_none_or(|b| *f < b)
+                {
                     best = Some(f);
                 }
             }
@@ -479,6 +489,16 @@ fn parse_ts_paths(v: &serde_json::Value) -> Option<Vec<(String, Vec<String>)>> {
     if out.is_empty() {
         None
     } else {
+        // TypeScript resolves `paths` by exact match first, then the wildcard pattern with the
+        // longest prefix before `*`. `serde_json` hands us keys sorted alphabetically, so `@/*`
+        // came before `@/lib/*` and stole requests meant for the more specific alias.
+        out.sort_by(|(a, _), (b, _)| {
+            let specificity = |alias: &str| match alias.split_once('*') {
+                Some((prefix, _)) => (1u8, std::cmp::Reverse(prefix.len())),
+                None => (0u8, std::cmp::Reverse(alias.len())),
+            };
+            specificity(a).cmp(&specificity(b)).then_with(|| a.cmp(b))
+        });
         Some(out)
     }
 }
@@ -545,10 +565,34 @@ fn strip_jsonc(text: &str) -> String {
     }
 
     // Trailing commas: drop a `,` that only whitespace separates from a closing brace.
+    //
+    // This pass has to track string state itself: `no_comments` is already comment-free, but
+    // a comma can still sit *inside* a string literal, and the first version of this loop
+    // treated every `,` the same. `{"glob": "**/*, }"}` had its in-string comma deleted --
+    // the glob silently changed meaning, and once the deleted comma was the one before a real
+    // closing brace the object no longer parsed at all, dropping the entire config.
     let mut cleaned = String::with_capacity(no_comments.len());
     let mut pending_comma: Option<usize> = None;
+    let mut in_string = false;
+    let mut escaped = false;
     for c in no_comments.chars() {
+        if in_string {
+            cleaned.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
         match c {
+            '"' => {
+                in_string = true;
+                pending_comma = None;
+                cleaned.push(c);
+            }
             ',' => {
                 cleaned.push(c);
                 pending_comma = Some(cleaned.len() - 1);
@@ -580,7 +624,8 @@ fn parse_go_module(text: &str) -> Option<String> {
             if l.starts_with(')') {
                 in_block = false;
             } else if !l.is_empty() && !l.starts_with("//") {
-                return Some(l.trim_matches('"').to_string());
+                let clean = l.split("//").next().unwrap_or(l).trim();
+                return Some(clean.trim_matches('"').to_string());
             }
             continue;
         }
@@ -597,7 +642,8 @@ fn parse_go_module(text: &str) -> Option<String> {
         if rest == "(" {
             in_block = true;
         } else if !rest.is_empty() && !rest.starts_with("//") {
-            return Some(rest.trim_matches('"').to_string());
+            let clean = rest.split("//").next().unwrap_or(rest).trim();
+            return Some(clean.trim_matches('"').to_string());
         }
     }
     None
@@ -612,19 +658,48 @@ fn expand_member_globs(root: &Path, entry: &str) -> Vec<String> {
     if entry.is_empty() {
         return Vec::new();
     }
+    // A workspace member must stay inside the root: `root.join("..")` reads manifests
+    // outside the indexed tree, and an absolute entry replaces the join base outright.
+    // Any `..` segment is rejected on the raw entry -- including the glob prefix -- so
+    // `a/../../x` cannot slip past a normalisation that would saturate it back inside.
+    if entry.starts_with('/')
+        || entry.contains('\\')
+        || Path::new(entry).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Vec::new();
+    }
     match entry.split_once('*') {
-        Some((pre, _post)) => {
-            let base = if pre.is_empty() {
+        Some((pre, post)) => {
+            let pre_trimmed = pre.trim_end_matches('/');
+            let post_trimmed = post.trim_start_matches('/').trim_end_matches('/');
+            let base = if pre_trimmed.is_empty() {
                 root.to_path_buf()
             } else {
-                root.join(pre.trim_end_matches('/'))
+                root.join(pre_trimmed)
             };
             let mut out = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&base) {
                 for e in entries.flatten() {
                     if e.path().is_dir() {
                         let name = e.file_name().to_string_lossy().to_string();
-                        out.push(join_rel(pre.trim_end_matches('/'), &name));
+                        let rel = join_rel(pre_trimmed, &name);
+                        let rel = if post_trimmed.is_empty() {
+                            rel
+                        } else {
+                            let full = join_rel(&rel, post_trimmed);
+                            if !root.join(&full).is_dir() {
+                                continue;
+                            }
+                            full
+                        };
+                        out.push(rel);
                     }
                 }
             }
@@ -712,6 +787,23 @@ mod tests {
         assert_eq!(hit.as_deref(), Some("src/lib/util.ts"));
     }
 
+    /// The trailing-comma pass must not touch a comma that sits inside a string literal.
+    /// It ran over the comment-stripped text without tracking string state, so
+    /// `{"glob": "**/*, }"}` had its in-string comma deleted, turning a legal glob into a
+    /// different one -- and `serde_json` then failed on the now-malformed object, silently
+    /// dropping the whole config.
+    #[test]
+    fn test_strip_jsonc_keeps_a_comma_inside_a_string() {
+        let src = r#"{"glob": "**/*, }"}"#;
+        let stripped = strip_jsonc(src);
+        let parsed: serde_json::Value = serde_json::from_str(&stripped)
+            .unwrap_or_else(|e| panic!("stripped output must stay valid JSON ({e}): {stripped}"));
+        assert_eq!(
+            parsed["glob"], "**/*, }",
+            "the in-string comma must survive: {stripped}"
+        );
+    }
+
     #[test]
     fn test_tsconfig_jsonc_comments_and_trailing_commas_are_tolerated() {
         let root = workspace("ts_jsonc");
@@ -787,6 +879,47 @@ mod tests {
         assert!(maps
             .resolve("src/a.ts", "../lib", &existing(&files))
             .is_none());
+    }
+
+    /// TypeScript resolves `paths` by exact match first, then the wildcard pattern with the
+    /// longest prefix before `*`. Entries came out of `serde_json`'s sorted map, so `@/*` was
+    /// always tried before `@/lib/*` and captured requests meant for the more specific alias.
+    #[test]
+    fn test_the_most_specific_tsconfig_alias_wins_regardless_of_key_order() {
+        let root = workspace("ts_specificity");
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "@/*": ["src/*"],
+                        "@/lib/*": ["special/*"],
+                        "@/lib": ["exact/lib.ts"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let files = [
+            "src/lib/util.ts",
+            "special/util.ts",
+            "src/lib.ts",
+            "exact/lib.ts",
+        ];
+        let mut maps = ImportMaps::new(&root);
+        assert_eq!(
+            maps.resolve("src/a.ts", "@/lib/util", &existing(&files))
+                .as_deref(),
+            Some("special/util.ts"),
+            "the longer wildcard prefix must win over `@/*`"
+        );
+        assert_eq!(
+            maps.resolve("src/a.ts", "@/lib", &existing(&files))
+                .as_deref(),
+            Some("exact/lib.ts"),
+            "an exact alias must win over a wildcard pattern"
+        );
     }
 
     #[test]
@@ -932,6 +1065,42 @@ mod tests {
             .is_none());
     }
 
+    /// `..`-escaping and absolute workspace members must not be followed: the first reads
+    /// manifests outside the indexed tree via `root.join("..")`, the second replaces the
+    /// join base outright. Both stay unmapped, and a sibling crate named like the escape
+    /// target keeps resolving normally.
+    #[test]
+    fn test_an_escaping_workspace_member_is_refused() {
+        let root = workspace("cargo_escape");
+        std::fs::create_dir_all(root.join("crates/inside")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"../outside\", \"/abs\", \"crates/inside\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/inside/Cargo.toml"),
+            "[package]\nname = \"keeper\"\n",
+        )
+        .unwrap();
+        let files = ["crates/inside/src/lib.rs"];
+        let mut maps = ImportMaps::new(&root);
+        // The legitimate member still maps.
+        assert_eq!(
+            maps.resolve(
+                "src/main.rs",
+                "keeper::util",
+                &existing(&["crates/inside/src/util.rs"])
+            )
+            .as_deref(),
+            Some("crates/inside/src/util.rs")
+        );
+        // Nothing outside the root was consulted, so no mapping can point at it.
+        assert!(maps
+            .resolve("src/main.rs", "outside::util", &existing(&files))
+            .is_none());
+    }
+
     #[test]
     fn test_a_missing_config_directory_yields_no_mappings() {
         let root = workspace("empty");
@@ -950,5 +1119,26 @@ mod tests {
                 &existing(&files)
             )
             .is_none());
+    }
+
+    #[test]
+    fn test_go_package_file_ignores_nested_subpackages() {
+        let root = workspace("go_nested_subpkg");
+        std::fs::write(root.join("go.mod"), "module example.com/m\n").unwrap();
+        let files = ["go.mod", "internal/z.go", "internal/auth/a.go"];
+        let mut maps = ImportMaps::new(&root);
+        assert_eq!(
+            maps.resolve("main.go", "example.com/m/internal", &existing(&files))
+                .as_deref(),
+            Some("internal/z.go")
+        );
+    }
+
+    #[test]
+    fn test_parse_go_module_strips_inline_comment() {
+        assert_eq!(
+            parse_go_module("module example.com/m // main module\n").as_deref(),
+            Some("example.com/m")
+        );
     }
 }

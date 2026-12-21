@@ -1,4 +1,6 @@
-use super::helpers::{missing_required, read_symbol_slice, render_outline, OutlineNode};
+use super::helpers::{
+    missing_required, read_symbol_slice, render_outline, validate_arg_types, OutlineNode,
+};
 use super::session::{SearchCache, SearchKey, WorkspaceSession};
 use super::*;
 
@@ -68,6 +70,33 @@ fn symbol_record(
         end_byte: start_byte + text.len(),
         arity: None,
     }
+}
+
+#[test]
+fn test_present_but_wrongly_typed_arguments_are_rejected() {
+    assert!(
+        validate_arg_types("ace_codebase_search", &serde_json::json!({ "query": 123 }))
+            .unwrap()
+            .contains("query")
+    );
+    assert!(validate_arg_types(
+        "ace_symbol_outline",
+        &serde_json::json!({ "symbol_ids": ["1"] })
+    )
+    .unwrap()
+    .contains("symbol_ids"));
+    assert!(
+        validate_arg_types("ace_related_files", &serde_json::json!({ "paths": [1] }))
+            .unwrap()
+            .contains("paths")
+    );
+    assert_eq!(
+        validate_arg_types(
+            "ace_codebase_search",
+            &serde_json::json!({ "query": "alpha", "max_tokens": 600 })
+        ),
+        None
+    );
 }
 
 /// The slice reader seeks instead of slurping: a huge file must not be read in full, and
@@ -225,6 +254,36 @@ fn test_render_outline_survives_parent_cycles() {
     let nodes = vec![node(1, Some(2)), node(2, Some(1))];
     let lines = render_outline(&nodes, 5);
     assert_eq!(lines.len(), 2, "a cycle must not drop or duplicate nodes");
+}
+
+#[test]
+fn test_render_outline_suppresses_duplicate_language_keywords() {
+    let mk = |id, kind: &str, sig: &str| OutlineNode {
+        id,
+        parent: None,
+        kind: kind.to_string(),
+        signature: sig.to_string(),
+        start_line: 1,
+        end_line: 2,
+    };
+    let nodes = vec![
+        mk(1, "function", "function createAdapter()"),
+        mk(2, "function", "export async function loadPlugin()"),
+        mk(3, "function", "def run()"),
+        mk(4, "function", "func Close()"),
+        mk(5, "type", "type Foo = string"),
+        mk(6, "const", "const BAR = 1"),
+    ];
+    let lines = render_outline(&nodes, 2);
+    assert_eq!(lines[0], "- [id:1] function createAdapter() (L1-2)");
+    assert_eq!(
+        lines[1],
+        "- [id:2] export async function loadPlugin() (L1-2)"
+    );
+    assert_eq!(lines[2], "- [id:3] def run() (L1-2)");
+    assert_eq!(lines[3], "- [id:4] func Close() (L1-2)");
+    assert_eq!(lines[4], "- [id:5] type Foo = string (L1-2)");
+    assert_eq!(lines[5], "- [id:6] const BAR = 1 (L1-2)");
 }
 
 #[test]
@@ -477,6 +536,701 @@ name = "probe"
     );
     assert!(!err);
     assert!(text.contains("beta_added"), "got {text}");
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_a_file_uri_with_a_foreign_host_is_not_a_local_path() {
+    assert!(parse_file_uri("file://elsewhere.example/tmp/a.rs").is_none());
+    assert!(parse_file_uri("file://elsewhere.example").is_none());
+    assert!(parse_file_uri("file://localhost").is_none());
+    assert_eq!(
+        parse_file_uri("file:///tmp/a.rs"),
+        Some(PathBuf::from("/tmp/a.rs"))
+    );
+    assert_eq!(
+        parse_file_uri("file://LOCALHOST/tmp/a.rs"),
+        Some(PathBuf::from("/tmp/a.rs")),
+        "URI hosts are case-insensitive"
+    );
+}
+
+#[test]
+fn test_a_failed_related_graph_read_is_an_error_not_an_empty_ranking() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_graph_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    // Sanity: with the index intact the tool succeeds and yields a ranking.
+    let (ok_text, ok_err) =
+        sess.dispatch_tool("ace_related_files", &json!({ "paths": ["src/a.rs"] }), &rt);
+    assert!(!ok_err, "healthy graph must not be an error: {ok_text}");
+    assert!(ok_text.contains("@seeds"), "got {ok_text}");
+
+    // Force the graph query to fail underneath the live session. The read pool
+    // re-prepares its statement on each call, so a dropped `edges` table surfaces
+    // as a Storage error from load_weighted_file_graph instead of an empty vec.
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE edges;").unwrap();
+    }
+    // Invalidate the in-memory graph cache so the next call reads the broken DB.
+    sess.related_graph_cache = None;
+
+    let (text, err) =
+        sess.dispatch_tool("ace_related_files", &json!({ "paths": ["src/a.rs"] }), &rt);
+    assert!(err, "a failed graph read must be an error, got: {text}");
+    assert!(
+        text.contains("[ERR_GRAPH]"),
+        "the real cause must be surfaced, got: {text}"
+    );
+    assert!(
+        !text.contains("@related: 0 files"),
+        "must not report a confident empty ranking over failed SQL: {text}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Build a temp workspace with a real git history (`fix:` commit) and two call-linked
+/// files. Returns `None` when git is unavailable, matching the scanner tests' skip rule.
+fn git_workspace_with_history(name: &str) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_git_{}_{}_{}",
+        name,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).ok()?;
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    git(&["init", "-q"])?;
+    git(&["config", "user.email", "t@example.com"])?;
+    git(&["config", "user.name", "t"])?;
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").ok()?;
+    std::fs::write(dir.join("src/a.rs"), "pub fn callee() {}\n").ok()?;
+    std::fs::write(
+        dir.join("src/b.rs"),
+        "pub fn caller() {\n    callee();\n}\n",
+    )
+    .ok()?;
+    git(&["add", "-A"])?;
+    git(&["commit", "-q", "-m", "fix: wire caller to callee"])?;
+    Some(dir)
+}
+
+/// `include_history` with `direction=callees` returned no `@git_decisions` because the
+/// callee loop never added its resolved destination files to `touched_files`.
+#[test]
+fn test_callee_directions_contribute_files_to_include_history() {
+    let Some(dir) = git_workspace_with_history("callee_history") else {
+        return;
+    };
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    let (text, err) = sess.dispatch_tool(
+        "ace_find_references",
+        &json!({
+            "symbol": "caller",
+            "direction": "callees",
+            "include_history": true
+        }),
+        &rt,
+    );
+    assert!(!err, "find_references failed: {text}");
+    assert!(text.contains("@callees: 1"), "got {text}");
+    assert!(
+        text.contains("@git_decisions:") && text.contains("fix: wire caller to callee"),
+        "a callee-only query must still include the touched files' git history, got {text}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed git-history query used to vanish into `if let Ok(...)`, so a caller who asked
+/// for `include_history` got a normal-looking reply with the section silently missing.
+#[test]
+fn test_a_failed_git_history_read_is_reported_instead_of_silently_omitted() {
+    let Some(dir) = git_workspace_with_history("history_error") else {
+        return;
+    };
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE git_decision_files;")
+            .unwrap();
+    }
+
+    let (text, err) = sess.dispatch_tool(
+        "ace_find_references",
+        &json!({
+            "symbol": "callee",
+            "direction": "callers",
+            "include_history": true
+        }),
+        &rt,
+    );
+    assert!(!err, "the references themselves are still valid: {text}");
+    assert!(text.contains("@callers: 1 resolved"), "got {text}");
+    assert!(
+        text.contains("@note: git history unavailable"),
+        "the failed history read must be surfaced, got {text}"
+    );
+
+    let (text, err) = sess.dispatch_tool(
+        "ace_related_files",
+        &json!({ "paths": ["src/a.rs"], "include_history": true }),
+        &rt,
+    );
+    assert!(!err, "related_files failed: {text}");
+    assert!(
+        text.contains("@note: git history unavailable"),
+        "related_files must surface the failed history read too, got {text}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M3: after another process replaces the index database (`index --force` unlinks
+/// and recreates it), this session's connections still hold the old inode. The
+/// replacement must be detected on the next dispatch and surfaced -- by stderr and
+/// `ace_workspace_status` -- instead of silently serving the orphaned snapshot.
+#[test]
+fn test_a_session_survives_until_the_database_is_replaced_by_another_process() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_db_replaced_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+    assert!(
+        sess.db_replaced.is_none(),
+        "a freshly opened session has nothing to report"
+    );
+
+    // What `index --force` does from a second terminal: it unlinks the db, its
+    // WAL/SHM siblings and the tier-b file, then opens a fresh store. The running
+    // session keeps its orphaned inodes (every fd survives unlink), so it stays
+    // internally consistent -- but forever cut off from the new file's name.
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, tier_b_path) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    for p in [
+        db_path.clone(),
+        tier_b_path,
+        PathBuf::from(format!("{}-wal", db_path.to_string_lossy())),
+        PathBuf::from(format!("{}-shm", db_path.to_string_lossy())),
+    ] {
+        let _ = std::fs::remove_file(&p);
+    }
+    {
+        let fresh = ace_engine::storage::sqlite::SqliteStore::open(&db_path).unwrap();
+        fresh
+            .set_meta("replacement_marker", "from_the_other_process")
+            .unwrap();
+    }
+
+    sess.sync_if_revision_changed();
+    assert!(
+        sess.db_replaced.is_some(),
+        "the swapped inode must be detected on the next dispatch"
+    );
+    let msg = sess.db_replaced.clone().unwrap();
+    assert!(
+        msg.contains("restart `local-ace serve`"),
+        "the message must give the next command: {msg}"
+    );
+
+    // The diagnostic must also reach `ace_workspace_status` callers.
+    let (status, err) = sess.dispatch_tool("ace_workspace_status", &json!({}), &rt);
+    assert!(!err, "status must keep working: {status}");
+    assert!(
+        status.contains("db_replaced"),
+        "the replacement must be visible in status, got: {status}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `@note: semantic channel skipped` line is prepended after the packer ran. It used to
+/// be outside the token budget, so a failing embedding provider pushed the reply past the
+/// `max_tokens` the caller asked for.
+#[test]
+fn test_a_failed_query_embedding_note_is_charged_against_the_reply_budget() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_embed_note_budget_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    for i in 0..12 {
+        std::fs::write(
+            dir.join(format!("src/f{i}.rs")),
+            format!("pub fn alpha() -> usize {{\n    let value = {i};\n    value\n}}\n"),
+        )
+        .unwrap();
+    }
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    {
+        let sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+        drop(sess);
+    }
+
+    // Give one chunk a cached vector so the vector index is non-empty and the semantic
+    // channel is attempted at query time (and fails against the unreachable endpoint).
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let hash: Vec<u8> = conn
+            .query_row("SELECT content_only_hash FROM chunks LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO embedding_cache(content_only_hash, model_id, dim, vector_f16, updated_at)
+             VALUES (?1, 'test-model', 2, X'003C0000', 0)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+    }
+    // `.local-ace/` is ignored by reconcile, so writing the config here does not add a file
+    // or queue outbox work; it only makes the next session build a failing embed client.
+    std::fs::write(
+        dir.join(".local-ace").join("config.toml"),
+        "[embedding]\nprovider = \"openai_compat\"\nmodel = \"test-model\"\n\
+         base_url = \"http://127.0.0.1:1\"\ntimeout_secs = 1\n",
+    )
+    .unwrap();
+
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+    let (text, err) = sess.dispatch_tool(
+        "ace_codebase_search",
+        &json!({ "query": "how does alpha compute value", "max_tokens": 300 }),
+        &rt,
+    );
+    assert!(!err, "the lexical answer must still be returned: {text}");
+    assert!(
+        text.contains("@note: semantic channel skipped"),
+        "the provider failure must be reported, got: {text}"
+    );
+    let used = ace_core::compression::estimate_tokens(&text);
+    assert!(
+        used <= 300,
+        "the prepended failure note must be charged against max_tokens: {used} > 300\n{text}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ace_workspace_status` is the tool callers use to diagnose a degraded session, and
+/// `degraded_reason` is documented as how a failed embedder construction reaches them. It
+/// used to be emitted only under `Some(VectorIndex::TierA(_))`, so whenever no vector index
+/// was loaded at all -- the exact case a broken embedder produces -- the reason vanished.
+#[test]
+fn test_workspace_status_reports_degraded_reason_without_a_vector_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_status_degraded_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+    assert!(sess.vec_index.is_none());
+    sess.degraded_reason = Some("embedding client unavailable: bad endpoint".to_string());
+
+    let (text, err) = sess.dispatch_tool("ace_workspace_status", &json!({}), &rt);
+    assert!(!err, "status must keep working: {text}");
+    assert!(
+        text.contains("\"degraded_reason\""),
+        "the degraded reason must reach status even with no vector index, got: {text}"
+    );
+    assert!(
+        text.contains("embedding client unavailable: bad endpoint"),
+        "got: {text}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A vector snapshot that cannot be loaded at startup used to be swallowed by
+/// `if let Ok(..) { .. } else { None }`: `vec_index` was dropped without recording why,
+/// while the same failure on a later refresh records `vector snapshot reload failed`.
+#[test]
+fn test_a_failed_vector_snapshot_load_at_startup_is_reported() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_vector_load_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    {
+        let sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+        drop(sess);
+    }
+
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let hash: Vec<u8> = conn
+            .query_row("SELECT content_only_hash FROM chunks LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // `dim` is INTEGER-affinity: a non-numeric TEXT value stays TEXT, so reading it
+        // as i64 fails while `COUNT(*)` in stats still succeeds.
+        conn.execute(
+            "INSERT OR REPLACE INTO embedding_cache(content_only_hash, model_id, dim, vector_f16, updated_at)
+             VALUES (?1, 'test-model', 'not-a-number', X'003C0000', 0)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join(".local-ace").join("config.toml"),
+        "[embedding]\nprovider = \"openai_compat\"\nmodel = \"test-model\"\n\
+         base_url = \"http://127.0.0.1:1\"\ntimeout_secs = 1\n",
+    )
+    .unwrap();
+
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+    assert!(
+        sess.vec_index.is_none(),
+        "a failed snapshot must not serve vectors"
+    );
+    let reason = sess.degraded_reason.clone().unwrap_or_default();
+    assert!(
+        reason.contains("vector snapshot load failed"),
+        "the startup load failure must be recorded, got: {reason:?}"
+    );
+
+    let (text, err) = sess.dispatch_tool("ace_workspace_status", &json!({}), &rt);
+    assert!(!err, "status must keep working: {text}");
+    assert!(text.contains("vector snapshot load failed"), "got: {text}");
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ace_related_files` with `include_repo_map` (on by default) used to swallow a failed
+/// `get_symbols_by_path` with `if let Ok(syms)`, so a broken symbols table silently
+/// removed every `exports:` line while the reply still looked complete.
+#[test]
+fn test_a_failed_repo_map_read_in_related_files_is_reported() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_repo_map_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {\n    beta();\n}\n").unwrap();
+    std::fs::write(dir.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    // Sanity: the healthy repo map contributes an `exports:` line for the ranked file.
+    let (ok_text, ok_err) =
+        sess.dispatch_tool("ace_related_files", &json!({ "paths": ["src/a.rs"] }), &rt);
+    assert!(!ok_err, "healthy related_files failed: {ok_text}");
+    assert!(
+        ok_text.contains("exports:"),
+        "expected a repo-map exports line: {ok_text}"
+    );
+
+    // Break the symbols table underneath the live session.
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("ALTER TABLE symbols RENAME TO symbols_offline;")
+            .unwrap();
+    }
+
+    let (text, err) =
+        sess.dispatch_tool("ace_related_files", &json!({ "paths": ["src/a.rs"] }), &rt);
+    assert!(!err, "the ranking itself is still valid: {text}");
+    assert!(text.contains("@related: 1 files"), "got {text}");
+    assert!(
+        text.contains("@note: repo map unavailable"),
+        "the failed symbols read must be surfaced, got {text}"
+    );
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `index_building_age_secs` flattened a `meta_state` read failure into `None`, so a broken
+/// index looked like "no build in progress" and the tool went on to serve results instead of
+/// reporting the storage error.
+#[test]
+fn test_a_failed_index_building_meta_read_is_reported() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_building_meta_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    let (ok_text, ok_err) = sess.dispatch_tool(
+        "ace_codebase_search",
+        &json!({ "query": "alpha", "mode": "lexical" }),
+        &rt,
+    );
+    assert!(!ok_err, "healthy search failed: {ok_text}");
+
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE meta_state;").unwrap();
+    }
+
+    let (text, err) = sess.dispatch_tool(
+        "ace_codebase_search",
+        &json!({ "query": "alpha", "mode": "lexical" }),
+        &rt,
+    );
+    assert!(
+        err,
+        "a failed meta read must be an error, not a silent skip: {text}"
+    );
+    assert!(text.contains("[ERR_STORAGE]"), "got: {text}");
+    assert!(text.contains("meta_state"), "got: {text}");
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `dispatch_tool` called `store.is_empty().unwrap_or(false)`: when the probe itself failed
+/// (broken/locked index) the error vanished and the tool ran against a database it could not
+/// even read. The real failure must surface instead of being treated as "not empty".
+#[test]
+fn test_a_failed_empty_index_probe_is_reported_instead_of_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_is_empty_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    let (ok_text, ok_err) =
+        sess.dispatch_tool("ace_symbol_outline", &json!({ "path": "src/a.rs" }), &rt);
+    assert!(!ok_err, "healthy outline failed: {ok_text}");
+
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE chunks;").unwrap();
+    }
+
+    // The outline only reads `symbols`, so without the error check it would happily answer
+    // from a database whose `chunks` table is gone.
+    let (text, err) = sess.dispatch_tool("ace_symbol_outline", &json!({ "path": "src/a.rs" }), &rt);
+    assert!(
+        err,
+        "a failed empty-index probe must fail the call, got: {text}"
+    );
+    assert!(text.contains("[ERR_STORAGE]"), "got: {text}");
+    assert!(text.contains("chunks"), "got: {text}");
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// History rendering sliced `commit_hash` at byte 7. Git hashes are ASCII, but the column is
+/// plain TEXT and a corrupted or hand-edited database row with a multi-byte prefix made
+/// `&hash[..7]` land inside a UTF-8 character and panic the whole stdio server.
+#[test]
+fn test_a_non_ascii_commit_hash_is_rendered_without_panicking() {
+    let Some(dir) = git_workspace_with_history("unicode_hash") else {
+        return;
+    };
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+
+    let cfg = ace_core::config::load_config(&dir);
+    let (db_path, _) = ace_core::config::resolve_index_paths(&dir, &cfg);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO git_decisions(commit_hash, author_time, decision_type, subject, body_excerpt)
+             VALUES (?1, 1, 'fix', 'unicode hash commit', '')",
+            rusqlite::params!["修复提交abc"],
+        )
+        .unwrap();
+        for path in ["src/a.rs", "src/b.rs"] {
+            conn.execute(
+                "INSERT INTO git_decision_files(commit_hash, rel_path) VALUES (?1, ?2)",
+                rusqlite::params!["修复提交abc", path],
+            )
+            .unwrap();
+        }
+    }
+
+    let (text, err) = sess.dispatch_tool(
+        "ace_find_references",
+        &json!({
+            "symbol": "callee",
+            "direction": "callers",
+            "include_history": true
+        }),
+        &rt,
+    );
+    assert!(!err, "find_references failed: {text}");
+    assert!(
+        text.contains("修复"),
+        "the hash prefix must be cut on a character boundary, got {text}"
+    );
+
+    let (text, err) = sess.dispatch_tool(
+        "ace_related_files",
+        &json!({ "paths": ["src/a.rs"], "include_history": true }),
+        &rt,
+    );
+    assert!(!err, "related_files failed: {text}");
+    assert!(
+        text.contains("修复"),
+        "related_files must render the non-ASCII hash prefix too, got {text}"
+    );
 
     drop(sess);
     let _ = std::fs::remove_dir_all(&dir);

@@ -13,12 +13,12 @@ mod tests {
 
     #[test]
     fn test_crate_layout_maps_package_names_to_src_dirs() {
-        let files = vec![
+        let files = [
             "crates/ace-core/src/config.rs".to_string(),
             "crates/ace-engine/src/storage/sqlite.rs".to_string(),
             "src/main.rs".to_string(),
         ];
-        let layout = CrateLayout::build(&files);
+        let layout = CrateLayout::build(files.iter().map(|f| f.as_str()));
         assert_eq!(
             layout.roots.get("ace_core").map(String::as_str),
             Some("crates/ace-core/src")
@@ -32,13 +32,13 @@ mod tests {
 
     #[test]
     fn test_resolve_cross_crate_item_import() {
-        let files = vec![
+        let files = [
             "crates/ace-core/src/config.rs".to_string(),
             "crates/ace-engine/src/storage/sqlite.rs".to_string(),
             "crates/ace-engine/src/parse/ast.rs".to_string(),
         ];
         let existing: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
-        let layout = CrateLayout::build(&files);
+        let layout = CrateLayout::build(files.iter().map(|f| f.as_str()));
         let hit = layout.resolve(
             "crates/ace-engine/src/parse/ast.rs",
             "ace_core::config::AceConfig",
@@ -50,12 +50,12 @@ mod tests {
 
     #[test]
     fn test_resolve_intra_crate_module_import() {
-        let files = vec![
+        let files = [
             "crates/ace-engine/src/parse/ast.rs".to_string(),
             "crates/ace-engine/src/parse/tokenizer.rs".to_string(),
         ];
         let existing: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
-        let layout = CrateLayout::build(&files);
+        let layout = CrateLayout::build(files.iter().map(|f| f.as_str()));
         let hit = layout.resolve(
             "crates/ace-engine/src/parse/ast.rs",
             "crate::parse::tokenizer::pretokenize_text",
@@ -70,9 +70,9 @@ mod tests {
 
     #[test]
     fn test_resolve_external_crate_is_skipped() {
-        let files = vec!["crates/ace-engine/src/parse/ast.rs".to_string()];
+        let files = ["crates/ace-engine/src/parse/ast.rs".to_string()];
         let existing: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
-        let layout = CrateLayout::build(&files);
+        let layout = CrateLayout::build(files.iter().map(|f| f.as_str()));
         assert!(layout
             .resolve(
                 "crates/ace-engine/src/parse/ast.rs",
@@ -402,6 +402,34 @@ mod cascade_tests {
 
         // One public definition between two files: unique, so level 4 binds it...
         assert_eq!(row.1, 0.75, "public + unique -> L4");
+        // ...and a receiver call (`diagnostics.push`) must NOT bind to a globally unique
+        // unrelated method (`JsonLineDecoder::push`) at L4.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
+                                   dst_name_hint, receiver_hint, call_arity, edge_kind,
+                                   call_line, confidence, source)
+                 VALUES (1, NULL, NULL, NULL, 'shared', 'diagnostics', 1, 'calls', 2, 0.0, 'ast')",
+                [],
+            )
+            .unwrap();
+        let tx = store.conn_mut().transaction().unwrap();
+        resolve_edges_in_tx(&tx).unwrap();
+        tx.commit().unwrap();
+        let (recv_conf, recv_sym): (f64, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT confidence, dst_symbol_id FROM edges WHERE receiver_hint = 'diagnostics'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (recv_conf, recv_sym),
+            (0.0, None),
+            "receiver call must not bind via L4 global uniqueness"
+        );
         // ...and the second edge, which only had private candidates, stays unresolved.
         let (conf, sym): (f64, Option<String>) = store
             .conn()
@@ -567,7 +595,7 @@ mod cascade_tests {
 
         {
             let tx = store.conn_mut().transaction().unwrap();
-            resolve_edges_in_tx_scoped(&tx, false, Some(&ws)).unwrap();
+            resolve_edges_in_tx_scoped(&tx, false, &[], Some(&ws)).unwrap();
             tx.commit().unwrap();
         }
 
@@ -587,5 +615,83 @@ mod cascade_tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_file(&db);
+    }
+
+    /// `_` is the normal spelling of a receiver (`store_guard`, `tx_ctx`), and a `LIKE` pattern
+    /// built from a column treats it as a single-character wildcard: receiver `a_b` matched a
+    /// symbol qualified as `aXb::m`. L3 now compares suffixes instead of running a pattern, so
+    /// only a byte-for-byte match binds.
+    #[test]
+    fn test_l3_does_not_treat_an_underscore_in_the_receiver_as_a_wildcard() {
+        let path = std::env::temp_dir().join(format!(
+            "ace_l3_wildcard_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                   VALUES (1,'src/a.rs','rust',1,1,x'00',0);",
+            )
+            .unwrap();
+        let sym = |name: &str, qname: &str| {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO symbols(file_id, name, qualified_name, kind, signature,
+                                         visibility, start_line, end_line, start_byte, end_byte, arity)
+                     VALUES (1, ?1, ?2, 'fn', ?1, 'public', 1, 1, 0, 0, 0)",
+                    params![name, qname],
+                )
+                .unwrap();
+            store.conn().last_insert_rowid()
+        };
+        // The qualifier is nested, so the pattern has the `::` the old `LIKE` required and
+        // `a_b` can only match through its `_` wildcard hitting the `X`. The name is
+        // deliberately NOT globally unique: with a single `method` in the index, L4 would bind
+        // the edge regardless of the receiver and hide whether L3 matched at all.
+        sym("method", "mod::aXb::method");
+        sym("method", "z::method");
+
+        let edge = |receiver: &str| {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
+                                       dst_name_hint, receiver_hint, call_arity, edge_kind,
+                                       call_line, confidence, source)
+                     VALUES (1, NULL, NULL, NULL, 'method', ?1, 0, 'calls', 1, 0.0, 'ast')",
+                    params![receiver],
+                )
+                .unwrap();
+            store.conn().last_insert_rowid()
+        };
+        let near_miss = edge("a_b");
+        let exact = edge("aXb");
+
+        {
+            let tx = store.conn_mut().transaction().unwrap();
+            resolve_edges_in_tx(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(
+            resolved(&store, near_miss),
+            None,
+            "`a_b` must not match the qualifier `aXb`"
+        );
+        assert_eq!(
+            resolved(&store, exact),
+            Some(("mod::aXb::method".to_string(), 0.85)),
+            "the exact receiver still resolves at L3"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

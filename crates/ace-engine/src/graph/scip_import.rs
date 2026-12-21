@@ -65,9 +65,26 @@ pub fn short_symbol_name(symbol: &str) -> &str {
     }
 }
 
+/// A mistyped `--file` pointing at a block device or a multi-gigabyte artifact would
+/// otherwise be slurped into memory until the process dies. Refuse before reading,
+/// with the size in the message.
+const MAX_SCIP_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_scip_bytes(path: &Path) -> AceResult<Vec<u8>> {
+    let len = std::fs::metadata(path)?.len();
+    if len > MAX_SCIP_BYTES {
+        return Err(AceError::Internal(format!(
+            "SCIP dump {} is {} MiB; this build refuses dumps over 512 MiB.",
+            path.display(),
+            len / (1024 * 1024)
+        )));
+    }
+    Ok(std::fs::read(path)?)
+}
+
 /// Auto-detects native binary `.scip` (Protobuf) vs `.json` edge dump and imports into SQLite.
 pub fn import_scip(store: &mut SqliteStore, scip_path: &Path) -> AceResult<ScipImportReport> {
-    let bytes = std::fs::read(scip_path)?;
+    let bytes = read_scip_bytes(scip_path)?;
     let is_json = scip_path
         .extension()
         .and_then(|e| e.to_str())
@@ -90,8 +107,10 @@ pub fn import_scip_json(
     store: &mut SqliteStore,
     scip_json_path: &Path,
 ) -> AceResult<ScipImportReport> {
-    let raw = std::fs::read_to_string(scip_json_path)?;
-    let dump: ScipEdgeDump = serde_json::from_str(&raw)
+    let bytes = read_scip_bytes(scip_json_path)?;
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|e| AceError::Internal(format!("Invalid UTF-8 in SCIP JSON: {}", e)))?;
+    let dump: ScipEdgeDump = serde_json::from_str(raw)
         .map_err(|e| AceError::Internal(format!("Invalid SCIP JSON file: {}", e)))?;
     import_scip_edges(store, dump.edges)
 }
@@ -106,45 +125,56 @@ fn import_scip_edges(
         .map_err(|e| AceError::Storage(e.to_string()))?;
 
     let mut report = ScipImportReport::default();
-    // The DELETE below keys on (src file, line, callee), so two dump lines sharing that
-    // key would erase each other's freshly written row: the counter would claim 488
-    // imported while the table held 482. Track what we have written and skip the repeat.
+    // A `.ok()` on `query_row` folds a broken database into "path not in index": the row
+    // is counted as skipped and the corruption is invisible. "No such path" is an
+    // expected answer; anything else is an error the caller must see.
+    let file_id = |rel: &str| -> AceResult<Option<i64>> {
+        match tx.query_row(
+            "SELECT id FROM files WHERE rel_path = ?1",
+            params![rel],
+            |r| r.get(0),
+        ) {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AceError::Storage(e.to_string())),
+        }
+    };
+    // The DELETE below keys on (src file, line, callee hint), so two dump lines whose
+    // stored hint matches each other's full descriptor or short form would erase each
+    // other's freshly written row: the counter would claim 488 imported while the table
+    // held 482. Track the hints actually written so a repeat is skipped only when it
+    // would collide with an earlier row; keying on the short name alone collapsed two
+    // distinct qualified call sites that share a short name on one line.
     let mut written: HashSet<(i64, u32, String)> = HashSet::new();
     for item in edges {
-        let src_fid: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM files WHERE rel_path = ?1",
-                params![item.src_path],
-                |r| r.get(0),
-            )
-            .ok();
-        let dst_fid: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM files WHERE rel_path = ?1",
-                params![item.dst_path],
-                |r| r.get(0),
-            )
-            .ok();
-        let (Some(sf), Some(df)) = (src_fid, dst_fid) else {
-            report.skipped += 1;
-            continue;
+        let (sf, df) = match (file_id(&item.src_path)?, file_id(&item.dst_path)?) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                report.skipped += 1;
+                continue;
+            }
         };
 
         let short = short_symbol_name(&item.dst_symbol);
-        if !written.insert((sf, item.src_line, short.to_string())) {
+        if written.contains(&(sf, item.src_line, item.dst_symbol.clone()))
+            || written.contains(&(sf, item.src_line, short.to_string()))
+        {
             report.duplicates += 1;
             continue;
         }
-        let dst_sid: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM symbols WHERE file_id = ?1 AND name = ?2
-                 UNION ALL
-                 SELECT id FROM symbols WHERE file_id = ?1 AND name = ?3
-                 LIMIT 1",
-                params![df, item.dst_symbol, short],
-                |r| r.get(0),
-            )
-            .ok();
+        written.insert((sf, item.src_line, item.dst_symbol.clone()));
+        let dst_sid: Option<i64> = match tx.query_row(
+            "SELECT id FROM symbols WHERE file_id = ?1 AND name = ?2
+             UNION ALL
+             SELECT id FROM symbols WHERE file_id = ?1 AND name = ?3
+             LIMIT 1",
+            params![df, item.dst_symbol, short],
+            |r| r.get(0),
+        ) {
+            Ok(id) => Some(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(AceError::Storage(e.to_string())),
+        };
 
         // Clear whatever the cascade guessed at this call site before recording the
         // compiler's answer. Matching on both the full descriptor and its short form
@@ -153,10 +183,14 @@ fn import_scip_edges(
         //
         // Dropping the `source = 'ast'` filter is deliberate: it makes a re-import
         // idempotent, where the old filter would stack a second identical scip row
-        // on top of the first.
+        // on top of the first. The `edge_kind` filter is not optional: a type edge
+        // (`extends`, `implements`, `references`) can share both the line and the
+        // callee name with the call SCIP is correcting, and deleting it would drop
+        // a relation the compiler never spoke about.
         tx.execute(
             "DELETE FROM edges
-             WHERE src_file_id = ?1 AND call_line = ?2 AND dst_name_hint IN (?3, ?4)",
+             WHERE src_file_id = ?1 AND call_line = ?2 AND dst_name_hint IN (?3, ?4)
+               AND edge_kind = 'calls'",
             params![sf, item.src_line, item.dst_symbol, short],
         )
         .map_err(|e| AceError::Storage(e.to_string()))?;
@@ -196,6 +230,11 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> AceResult<u64> {
         }
         let byte = buf[*pos];
         *pos += 1;
+        if shift == 63 && (byte & 0x7f) > 1 {
+            return Err(AceError::Internal(
+                "Varint overflow in SCIP protobuf".into(),
+            ));
+        }
         result |= ((byte & 0x7f) as u64) << shift;
         if (byte & 0x80) == 0 {
             return Ok(result);
@@ -264,6 +303,7 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> AceResult<()> {
 fn parse_occurrence(buf: &[u8]) -> AceResult<ScipOccurrence> {
     let mut pos = 0usize;
     let mut legacy_line: Option<u32> = None;
+    let mut seen_legacy_range_elem = false;
     let mut typed_line: Option<u32> = None;
     let mut symbol = String::new();
     let mut symbol_roles = 0i32;
@@ -277,17 +317,27 @@ fn parse_occurrence(buf: &[u8]) -> AceResult<ScipOccurrence> {
                 let raw = read_bytes(buf, &mut pos)?;
                 let mut rpos = 0usize;
                 if rpos < raw.len() {
-                    let line = read_varint(raw, &mut rpos)? as i32;
-                    if legacy_line.is_none() && line >= 0 {
-                        legacy_line = Some(line as u32);
+                    let raw_val = read_varint(raw, &mut rpos)?;
+                    if !seen_legacy_range_elem {
+                        seen_legacy_range_elem = true;
+                        if let Ok(line) = i32::try_from(raw_val) {
+                            if line >= 0 {
+                                legacy_line = Some(line as u32);
+                            }
+                        }
                     }
                 }
             }
             (1, 0) => {
                 // unpacked repeated int32 range
-                let line = read_varint(buf, &mut pos)? as i32;
-                if legacy_line.is_none() && line >= 0 {
-                    legacy_line = Some(line as u32);
+                let raw_val = read_varint(buf, &mut pos)?;
+                if !seen_legacy_range_elem {
+                    seen_legacy_range_elem = true;
+                    if let Ok(line) = i32::try_from(raw_val) {
+                        if line >= 0 {
+                            legacy_line = Some(line as u32);
+                        }
+                    }
                 }
             }
             (2, 2) => {
@@ -325,8 +375,11 @@ fn parse_range_start_line(buf: &[u8]) -> AceResult<Option<u32>> {
         let field = tag >> 3;
         let wire = tag & 0x7;
         if field == 1 && wire == 0 {
-            let line = read_varint(buf, &mut pos)? as i32;
-            return Ok(if line >= 0 { Some(line as u32) } else { None });
+            let raw_val = read_varint(buf, &mut pos)?;
+            return Ok(i32::try_from(raw_val)
+                .ok()
+                .filter(|&l| l >= 0)
+                .map(|l| l as u32));
         }
         skip_field(buf, &mut pos, wire)?;
     }
@@ -542,6 +595,58 @@ mod tests {
     }
 
     #[test]
+    fn test_scip_import_keeps_a_type_edge_on_the_same_line_and_name() {
+        // `class X extends beta` and `beta()` can occupy one line and share the
+        // name hint. SCIP corrects the call, not the inheritance relation.
+        let (dir, mut store) = indexed_workspace("keep_type_edge");
+        let sf: i64 = store
+            .conn()
+            .query_row(
+                "SELECT id FROM files WHERE rel_path = 'src/a.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .conn_mut()
+            .execute(
+                "INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id, \
+                 dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source) \
+                 VALUES (?1, NULL, NULL, NULL, 'beta', NULL, NULL, 'extends', 2, 0.95, 'ast')",
+                params![sf],
+            )
+            .unwrap();
+
+        let dump = write_dump(
+            &dir,
+            r#"{"edges":[{"src_path":"src/a.rs","src_line":2,
+                         "dst_path":"src/b.rs","dst_symbol":"crate::b::beta"}]}"#,
+        );
+        assert_eq!(import_scip_json(&mut store, &dump).unwrap().imported, 1);
+
+        let kinds: Vec<String> = {
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT edge_kind FROM edges WHERE dst_name_hint LIKE '%beta%' ORDER BY edge_kind")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert!(
+            kinds.iter().any(|k| k == "extends"),
+            "the type relation must survive, got {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| k == "calls"),
+            "the compiler's call must be recorded, got {kinds:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_unindexed_paths_are_counted_as_skipped_not_imported() {
         let (dir, mut store) = indexed_workspace("skip");
         let dump = write_dump(
@@ -578,6 +683,44 @@ mod tests {
                 .count(),
             1,
             "the stored row count must match what the report claims"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_two_distinct_symbols_with_the_same_short_name_on_one_line_both_import() {
+        // `a::beta(x) || b::beta(y)` on one line: two qualified descriptors share the
+        // short name `beta`. The DELETE only clears rows whose hint matches the full
+        // descriptor or its short form, so these two rows cannot erase each other -- both
+        // call sites must be recorded, not one counted as a duplicate of the other.
+        let dir = temp_workspace("same_short");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
+        std::fs::write(dir.join("src/c.rs"), "pub fn beta() {}\n").unwrap();
+        let cfg = AceConfig::default();
+        let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let dump = write_dump(
+            &dir,
+            r#"{"edges":[{"src_path":"src/a.rs","src_line":1,
+                         "dst_path":"src/b.rs","dst_symbol":"crate::b::beta"},
+                        {"src_path":"src/a.rs","src_line":1,
+                         "dst_path":"src/c.rs","dst_symbol":"crate::c::beta"}]}"#,
+        );
+        let report = import_scip_json(&mut store, &dump).unwrap();
+        assert_eq!(
+            report.imported, 2,
+            "two distinct qualified call sites must both be imported"
+        );
+        assert_eq!(report.duplicates, 0);
+        let scip_rows = edge_rows(&store)
+            .into_iter()
+            .filter(|(_, src, _, _)| src == "scip")
+            .count();
+        assert_eq!(
+            scip_rows, 2,
+            "the table must hold both imported rows, not one"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -859,5 +1002,43 @@ mod tests {
         let mut index_pb = Vec::new();
         encode_bytes_field(2, &doc, &mut index_pb);
         assert!(decode_scip_protobuf_edges(&index_pb).unwrap().is_empty());
+    }
+
+    /// A mistyped `--file` pointing at a block device or a huge artifact must be
+    /// refused by its metadata before a single byte is read, not slurped until the
+    /// process dies. The sparse file keeps this test instant while reporting a
+    /// multi-gigabyte length.
+    #[test]
+    fn test_an_oversized_dump_is_refused_before_it_is_read() {
+        let (dir, mut store) = indexed_workspace("oversized");
+        let big = dir.join("huge.scip");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let err = import_scip(&mut store, &big).expect_err("a 2 GiB dump must be refused");
+        assert!(
+            err.to_string().contains("refuses dumps over 512 MiB"),
+            "got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_negative_unpacked_start_line_does_not_adopt_start_col() {
+        // field 1, wire 0: -1 (10-byte varint), followed by field 1, wire 0: 7 (start_col)
+        let mut buf = vec![0x08];
+        buf.extend_from_slice(&[0xff; 9]);
+        buf.push(0x01);
+        buf.push(0x08);
+        buf.push(0x07);
+        let occ = parse_occurrence(&buf).expect("valid occurrence");
+        assert_eq!(occ.start_line, None);
+
+        // 10th byte > 1 overflows u64
+        let mut overflow = vec![0x80; 9];
+        overflow.push(0x02);
+        let mut pos = 0;
+        assert!(read_varint(&overflow, &mut pos).is_err());
     }
 }

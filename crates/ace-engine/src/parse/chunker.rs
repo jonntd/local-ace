@@ -290,27 +290,29 @@ fn span_forest<'a>(n: usize, symbols: &'a [SymbolSpan]) -> (Vec<SpanNode<'a>>, V
         }
     }
 
+    // Sort by (start asc, end desc, idx asc) and maintain an active stack of enclosing spans:
+    // the nearest stack entry whose span *strictly* contains the current span is the smallest
+    // enclosing parent, keeping the same tiebreak as the previous O(S^2) scan in O(S log S).
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|&i| (nodes[i].start, std::cmp::Reverse(nodes[i].end), i));
     let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
-    for (i, inner) in nodes.iter().enumerate() {
-        let mut best: Option<(usize, usize)> = None;
-        for (j, outer) in nodes.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let strictly_contains = outer.start <= inner.start
-                && outer.end >= inner.end
-                && (outer.start < inner.start || outer.end > inner.end);
-            if !strictly_contains {
-                continue;
-            }
-            // Smallest enclosing span wins; the index tiebreak keeps equal-length parents
-            // deterministic.
-            let key = (outer.end - outer.start, j);
-            if best.is_none_or(|current| key < current) {
-                best = Some(key);
+    let mut stack: Vec<usize> = Vec::new();
+    for i in order {
+        let inner = &nodes[i];
+        while let Some(&top) = stack.last() {
+            if nodes[top].end < inner.end {
+                stack.pop();
+            } else {
+                break;
             }
         }
-        parent[i] = best.map(|(_, j)| j);
+        // Skip identical spans so `parent` only points to a strictly enclosing span.
+        parent[i] = stack
+            .iter()
+            .rev()
+            .copied()
+            .find(|&j| nodes[j].start < inner.start || nodes[j].end > inner.end);
+        stack.push(i);
     }
     for (i, slot) in parent.iter().enumerate() {
         if let Some(p) = *slot {
@@ -511,6 +513,14 @@ fn push_window_chunks(
                 .map(|prev| {
                     prev.chunk.symbol_name == symbol_name
                         && prev.scope_label == scope_label
+                        // A gap means an unowned region sits between the pieces --
+                        // identically named symbols in the same scope are the reachable
+                        // case (`def f():` twice in one file). Stitching across it
+                        // stores content whose lines the packer numbers as
+                        // `start_line + offset`, so every line after the gap would be
+                        // attributed to the wrong file line. Same guard
+                        // `merge_small_siblings` already carries.
+                        && start_idx <= prev.chunk.end_line as usize
                         && prev.chunk.non_ws_chars + acc_non_ws <= cfg.max_non_ws_chars
                 })
                 .unwrap_or(false);
@@ -722,6 +732,45 @@ mod tests {
         let names: Vec<&str> = chunks.iter().map(|c| c.symbol_name.as_str()).collect();
         assert!(names.contains(&"a"), "got {names:?}");
         assert!(names.contains(&"b"), "got {names:?}");
+    }
+
+    /// Two identically named symbols in the same scope, separated by dropped blank lines:
+    /// the tail merge used to stitch the second into the first whenever both were tiny,
+    /// silently skipping the gap. The merged content then claimed the whole range while
+    /// holding two lines, and packer.rs (which numbers lines as `start_line + offset`)
+    /// attributed the tail to the wrong file lines.
+    #[test]
+    fn test_a_tiny_piece_after_a_gap_never_merges_across_it() {
+        let filler = "\n".repeat(29);
+        let src = format!("pub fn f() {{}}\n{filler}pub fn f() {{}}\n");
+        let spans = vec![
+            SymbolSpan {
+                name: "f".to_string(),
+                kind: "function".to_string(),
+                start_line: 1,
+                end_line: 1,
+                scope_label: String::new(),
+            },
+            SymbolSpan {
+                name: "f".to_string(),
+                kind: "function".to_string(),
+                start_line: 31,
+                end_line: 31,
+                scope_label: String::new(),
+            },
+        ];
+        let chunks = chunk_source_with_symbols("src/a.rs", &src, &cfg_with_min(120), &spans);
+        assert_eq!(
+            chunks.len(),
+            2,
+            "the two pieces must stay separate: {:?}",
+            chunks
+                .iter()
+                .map(|c| (c.start_line, c.end_line))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(chunks[1].start_line, 31);
+        assert_text_matches_declared_range(&src, &chunks);
     }
 
     #[test]

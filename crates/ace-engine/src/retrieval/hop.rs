@@ -42,8 +42,18 @@ pub fn expand_one_hop(store: &SqliteStore, hits: &mut Vec<SearchHit>) -> AceResu
     if parents.is_empty() {
         return Ok(());
     }
-    let parent_score: HashMap<i64, f64> = parents.iter().copied().collect();
-    let seeds: Vec<i64> = parents.iter().map(|(sid, _)| *sid).collect();
+    // `hits` is score-sorted, so the first entry for a symbol is its strongest hit. A large
+    // symbol can span several chunks and contribute duplicate `symbol_id`s; a plain
+    // `collect()` let the weaker duplicate overwrite the stronger parent and lower every
+    // neighbor's decay base.
+    let mut parent_score: HashMap<i64, f64> = HashMap::new();
+    let mut seeds: Vec<i64> = Vec::new();
+    for (sid, score) in parents {
+        if let std::collections::hash_map::Entry::Vacant(entry) = parent_score.entry(sid) {
+            entry.insert(score);
+            seeds.push(sid);
+        }
+    }
     let existing: HashSet<i64> = hits.iter().map(|h| h.chunk_id).collect();
 
     // One chunk can be adjacent to several seeds; keep its best-scoring entry so
@@ -101,6 +111,68 @@ pub fn expand_one_hop(store: &SqliteStore, hits: &mut Vec<SearchHit>) -> AceResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A large symbol can be split across several chunks, so two hits can share the same
+    /// `symbol_id` with different scores. The parent's decay base must be the strongest hit
+    /// for that symbol: the weaker duplicate used to overwrite it in the score map, and the
+    /// hop neighbor then inherited the weaker parent's score.
+    #[test]
+    fn test_a_weaker_duplicate_hit_does_not_lower_the_parents_hop_score() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_hop_duplicate_parent_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+                   VALUES (1, 'src/a.rs', 'rust', 1, 0, X'01', 'ready', 0);
+                 INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+                   VALUES (100, 1, 'a', 'a', 'function', 'fn a()', 'public', 1, 4, 0, 40),
+                          (101, 1, 'b', 'b', 'function', 'fn b()', 'public', 5, 6, 41, 50);
+                 INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+                   VALUES (10, 1, 100, 'src/a.rs', 'a', X'02', 1, 2, 4, 'fn a() {', 'fn a'),
+                          (11, 1, 101, 'src/a.rs', 'b', X'03', 5, 6, 4, 'fn b() {}', 'fn b'),
+                          (12, 1, 100, 'src/a.rs', 'a', X'04', 3, 4, 4, '}', '');
+                 INSERT INTO edges(src_file_id, src_symbol_id, dst_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source)
+                   VALUES (1, 100, 101, 'b', NULL, 0, 'calls', 2, 1.0, 'ast');",
+            )
+            .unwrap();
+
+        let hit = |chunk_id, score| SearchHit {
+            chunk_id,
+            file_id: 1,
+            symbol_id: Some(100),
+            rel_path: "src/a.rs".to_string(),
+            symbol_name: "a".to_string(),
+            start_line: 1,
+            end_line: 2,
+            content: "fn a() {}".to_string(),
+            score,
+            sources: vec!["lex".to_string()],
+        };
+        let mut hits = vec![hit(10, 10.0), hit(12, 5.0)];
+
+        expand_one_hop(&store, &mut hits).unwrap();
+
+        let hop = hits
+            .iter()
+            .find(|h| h.chunk_id == 11)
+            .expect("the callee chunk must be added by the hop");
+        let expected = 10.0 * HOP_DECAY * 1.0;
+        assert!(
+            (hop.score - expected).abs() < 1e-9,
+            "the hop must decay the strongest parent hit ({expected}), got {}",
+            hop.score
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The decay and the cap are the two knobs that keep this "受控": the constants
     /// are asserted here so a tuning change is a visible decision, not a drift. A

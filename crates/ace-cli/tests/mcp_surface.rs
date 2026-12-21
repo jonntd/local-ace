@@ -182,6 +182,56 @@ fn test_missing_required_argument_is_an_error() {
 }
 
 #[test]
+fn test_wrong_argument_types_and_unknown_enums_are_reported() {
+    let dir = workspace("argtypes");
+    index(&dir);
+    let mut s = Server::start(&dir);
+
+    // A numeric query passed `missing_required` and became an empty search under the old
+    // `as_str().unwrap_or("")` path. It must be rejected, not answered with zero hits.
+    let (text, is_error) = s.call("ace_codebase_search", json!({ "query": 123 }));
+    assert!(is_error, "expected an error, got {text}");
+    assert!(text.contains("ERR_ARG_TYPE"), "got {text}");
+    assert!(
+        text.contains("query"),
+        "the message must name the key: {text}"
+    );
+
+    let (text, is_error) = s.call("ace_symbol_outline", json!({ "symbol_ids": ["1"] }));
+    assert!(
+        is_error,
+        "a string id must not be silently dropped, got {text}"
+    );
+    assert!(text.contains("ERR_ARG_TYPE"), "got {text}");
+
+    // Unknown enum values are normalised, but the caller must be told -- the same contract
+    // `mode` already honours.
+    for (tool, args, note) in [
+        (
+            "ace_find_references",
+            json!({ "symbol": "alpha", "direction": "parents" }),
+            "unknown direction",
+        ),
+        (
+            "ace_codebase_search",
+            json!({ "query": "alpha", "detail": "summary" }),
+            "unknown detail",
+        ),
+        (
+            "ace_workspace_status",
+            json!({ "action": "refresh" }),
+            "unknown action",
+        ),
+    ] {
+        let (text, is_error) = s.call(tool, args);
+        assert!(!is_error, "normalised call must succeed: {text}");
+        assert!(text.contains(note), "missing {note} note: {text}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_outline_reads_exact_body_and_marks_stale_after_edit() {
     let dir = workspace("outline");
     index(&dir);
@@ -473,6 +523,22 @@ fn test_partial_symbol_id_batch_keeps_the_bodies_it_found() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_status_reports_watcher_health() {
+    let dir = workspace("watcher_health");
+    index(&dir);
+    let mut s = Server::start(&dir);
+    let (text, is_error) = s.call("ace_workspace_status", json!({ "action": "status" }));
+    assert!(!is_error, "got {text}");
+    let parsed: Value = serde_json::from_str(&text).expect("status must be JSON");
+    assert_eq!(
+        parsed["watcher_healthy"],
+        json!(true),
+        "a working session must expose watcher health: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The pipeline treats any unknown `mode` as hybrid. Echoing the caller's string back claimed a
 /// mode that does not exist while the search actually ran hybrid.
 #[test]
@@ -507,6 +573,69 @@ fn test_unknown_search_mode_is_reported_and_falls_back() {
         assert!(text.contains(&format!("@mode: {}", mode)), "got {text}");
         assert!(!text.contains("unknown mode"), "got {text}");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cache key used the *normalised* `detail` ("peek"), so the reply produced for an
+/// unknown `detail` value -- which carries a `@note:` about the fallback -- was filed
+/// under the `peek` slot and replayed for callers who asked for peek outright, warning
+/// them about an argument they never sent. Same rule the mode half already follows.
+#[test]
+fn test_an_unknown_detail_note_is_not_replayed_for_a_peek_caller() {
+    let dir = workspace("detail_cache_key");
+    index(&dir);
+    let mut s = Server::start(&dir);
+
+    let (text, is_error) = s.call(
+        "ace_codebase_search",
+        json!({ "query": "alpha", "detail": "summary" }),
+    );
+    assert!(
+        !is_error,
+        "an unknown detail is a fallback, not a failure: {text}"
+    );
+    assert!(
+        text.contains("unknown detail \"summary\" ignored"),
+        "got {text}"
+    );
+
+    // The same query as a plain peek (the fallback value) must not inherit the warning.
+    let (text, _) = s.call("ace_codebase_search", json!({ "query": "alpha" }));
+    assert!(
+        !text.contains("unknown detail"),
+        "the peek reply replayed the unknown-detail note: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mode=vector` runs *only* the semantic channel, so with no vectors in the index it returns
+/// nothing -- and an empty reply is indistinguishable from "the query matched nothing". The
+/// default configuration has no embedding provider, so this is the common case, not an edge one.
+#[test]
+fn test_vector_mode_without_vectors_says_why_the_reply_is_empty() {
+    let dir = workspace("vector_note");
+    index(&dir);
+    let mut s = Server::start(&dir);
+
+    let (text, is_error) = s.call(
+        "ace_codebase_search",
+        json!({ "query": "alpha", "mode": "vector" }),
+    );
+    assert!(
+        !is_error,
+        "an empty vector search is not a failed call: {text}"
+    );
+    assert!(
+        text.contains("mode=vector found no vectors"),
+        "an empty reply must explain itself: {text}"
+    );
+    assert!(text.contains("@mode: vector"), "got {text}");
+
+    // The note is about the missing vectors, not about the query: hybrid still finds it.
+    let (text, _) = s.call("ace_codebase_search", json!({ "query": "alpha" }));
+    assert!(!text.contains("found no vectors"), "got {text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -747,4 +876,34 @@ fn test_unresolved_name_matches_do_not_extend_the_two_hop_walk() {
         !text.contains("(depth 2)"),
         "nothing should be reachable two hops from an unresolved name match: {text}"
     );
+}
+
+/// MCP only allows a server to issue `roots/list` to a client that declared the `roots`
+/// capability. A `list_changed` notification from a client that never declared it used to
+/// make the server emit a `roots/list` request anyway, desynchronising the request/response
+/// stream for that client.
+#[test]
+fn test_roots_list_changed_without_the_roots_capability_is_ignored() {
+    let dir = workspace("roots_ignored");
+    let mut s = Server::start(&dir);
+
+    s.send_raw(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
+    s.send_raw(
+        &json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" }).to_string(),
+    );
+    s.send_raw(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string());
+
+    let resp = s.read_response();
+    assert_eq!(
+        resp["id"], 2,
+        "the server must answer tools/list instead of sending roots/list to a client \
+         without the roots capability, got {resp}"
+    );
+    assert!(
+        resp.get("result").is_some(),
+        "tools/list must succeed after ignoring list_changed: {resp}"
+    );
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
 }

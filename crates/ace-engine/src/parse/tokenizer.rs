@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 pub fn tokenize_code_and_cjk(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut ascii_buf = String::new();
@@ -78,20 +80,38 @@ pub fn pretokenize_text(input: &str) -> String {
 }
 
 pub fn build_safe_fts5_query(query: &str) -> String {
-    let mut terms = tokenize_code_and_cjk(query);
-    terms.sort();
-    terms.dedup();
-    terms
+    // Deduplicate without sorting. The tokenizer emits the full identifier before its
+    // sub-tokens and query-leading words before trailing ones; sorting put every short
+    // `a`-prefixed term first, so a long query lost exactly the distinctive words the
+    // caller led with once the 24-term scan cap bit.
+    let mut seen = HashSet::new();
+    let terms: Vec<String> = tokenize_code_and_cjk(query)
         .into_iter()
+        .filter(|t| seen.insert(t.clone()))
         .take(24)
         .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect::<Vec<_>>()
-        .join(" OR ")
+        .collect();
+    terms.join(" OR ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fts_query_keeps_the_leading_terms_when_the_cap_is_hit() {
+        // 26 distinct words. Sorting alphabetically used to keep `alpha`..`yankee`
+        // and drop the two words the caller actually led with.
+        let q = "zebra alpha bravo charlie delta echo foxtrot golf hotel india juliet \
+                 kilo lima mike november oscar papa quebec romeo sierra tango uniform \
+                 victor whiskey xray yankee zulu";
+        let built = build_safe_fts5_query(q);
+        assert!(
+            built.contains("\"zebra\""),
+            "the first query word must survive the cap: {built}"
+        );
+        assert_eq!(built.matches(" OR ").count() + 1, 24, "got {built}");
+    }
 
     #[test]
     fn test_camel_and_cjk_tokenization() {

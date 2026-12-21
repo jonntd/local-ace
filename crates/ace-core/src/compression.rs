@@ -19,10 +19,13 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 pub fn compress_paths(paths: &[String]) -> (Option<String>, Vec<String>) {
-    if paths.len() < 3 {
-        return (None, paths.to_vec());
-    }
+    // Normalise before the early return, not after: the caller prints these paths, and the
+    // separator used to depend on the hit count -- two hits kept the platform's `\`, three
+    // hits got `/`. Same reply, two different spellings of the same path.
     let normalized: Vec<String> = paths.iter().map(|p| p.replace('\\', "/")).collect();
+    if paths.len() < 3 {
+        return (None, normalized);
+    }
     let mut dir_counts: HashMap<String, usize> = HashMap::new();
     for p in &normalized {
         if let Some(idx) = p.rfind('/') {
@@ -36,7 +39,14 @@ pub fn compress_paths(paths: &[String]) -> (Option<String>, Vec<String>) {
         .into_iter()
         .filter(|(_, count)| *count >= 2)
         .collect();
-    candidates.sort_by_key(|(dir, count)| std::cmp::Reverse(count * dir.len()));
+    // Break score ties on the directory name: candidates come from a `HashMap`, whose
+    // iteration order is randomised per process, so equal scores otherwise swap aliases
+    // and can keep a different eight after `truncate`.
+    candidates.sort_by(|a, b| {
+        (b.1 * b.0.len())
+            .cmp(&(a.1 * a.0.len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     candidates.truncate(8);
     if candidates.is_empty() {
         return (None, normalized);
@@ -90,5 +100,60 @@ mod tests {
     fn test_estimate_tokens_mixed() {
         let tok = estimate_tokens("fn hello_world() {} // 你好世界");
         assert!((10..=20).contains(&tok));
+    }
+
+    /// Directories that score the same (`count * len`) are common, and candidates came
+    /// from a `HashMap`, so equal scores were ordered by its random iteration state:
+    /// the same query could print `$1=d1/` in one process and `$1=d2/` in the next, and
+    /// `truncate(8)` could keep a different eight. Ties must break on the directory name.
+    #[test]
+    fn test_equal_scoring_directories_get_a_deterministic_alias_order() {
+        let dirs = [
+            "directory_1",
+            "directory_2",
+            "directory_3",
+            "directory_4",
+            "directory_5",
+            "directory_6",
+            "directory_7",
+            "directory_8",
+            "directory_9",
+        ];
+        let paths: Vec<String> = dirs
+            .iter()
+            .flat_map(|d| [format!("{d}/a.rs"), format!("{d}/b.rs")])
+            .collect();
+        let (header, _) = compress_paths(&paths);
+        let header = header.expect("paired directories earn a dictionary");
+        let expected = format!(
+            "@dirs: {}",
+            dirs.iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, d)| format!("${}={}/", i + 1, d))
+                .collect::<Vec<_>>()
+                .join("  ")
+        );
+        assert_eq!(header, expected);
+    }
+
+    /// Windows paths reached the caller with `\` in a two-hit reply and `/` in a three-hit one,
+    /// because only the compressing branch normalised. The separator must not depend on how
+    /// many hits happened to come back.
+    #[test]
+    fn test_a_short_reply_normalises_paths_the_same_way_a_long_one_does() {
+        let short = vec![r"src\a.rs".to_string(), r"src\b.rs".to_string()];
+        let (header, out) = compress_paths(&short);
+        assert!(header.is_none(), "two paths are not worth a dictionary");
+        assert_eq!(out, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+
+        let long = vec![
+            r"crates\engine\src\a.rs".to_string(),
+            r"crates\engine\src\b.rs".to_string(),
+            r"crates\engine\src\c.rs".to_string(),
+        ];
+        let (header, out) = compress_paths(&long);
+        assert!(header.is_some());
+        assert!(out.iter().all(|p| !p.contains('\\')), "got {out:?}");
     }
 }

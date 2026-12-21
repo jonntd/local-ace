@@ -260,7 +260,36 @@ const GLOSSARY: &[(&str, &[&str])] = &[
 ];
 
 /// Longest phrase in the table, in `char`s. Bounds the per-position match attempt.
-const MAX_TERM_CHARS: usize = 4;
+/// Derived from the table, not hand-maintained: a hand-written 4 once stopped matching
+/// a 5-character entry someone added below, silently -- the phrase just never expanded.
+const MAX_TERM_CHARS: usize = longest_term_chars();
+
+/// `str::chars().count()` as a `const fn` (counting non-continuation UTF-8 bytes).
+const fn char_count(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut n = 0;
+    while i < b.len() {
+        if b[i] & 0xC0 != 0x80 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+const fn longest_term_chars() -> usize {
+    let mut max = 0;
+    let mut i = 0;
+    while i < GLOSSARY.len() {
+        let n = char_count(GLOSSARY[i].0);
+        if n > max {
+            max = n;
+        }
+        i += 1;
+    }
+    max
+}
 
 /// Translates the Chinese terms found in `query` into English code vocabulary.
 ///
@@ -372,5 +401,26 @@ mod tests {
         let q = build_expansion_query("调用边").unwrap();
         assert!(q.contains("\"edge\""), "got {q}");
         assert!(q.contains(" OR "));
+    }
+
+    /// `MAX_TERM_CHARS` is derived from the table; this pins the rule that the longest
+    /// entry actually expands. When the constant was a hand-written 4, a longer phrase
+    /// added to the table would silently never match.
+    #[test]
+    fn test_the_longest_glossary_phrase_still_expands() {
+        let (longest, _) = GLOSSARY
+            .iter()
+            .max_by_key(|(zh, _)| char_count(zh))
+            .expect("glossary is non-empty");
+        assert!(char_count(longest) > 2, "table has no multi-char phrase");
+        assert!(
+            char_count(longest) == MAX_TERM_CHARS,
+            "MAX_TERM_CHARS must track the table: longest is {longest} ({})",
+            char_count(longest)
+        );
+        assert!(
+            !expand_cjk_terms(longest).is_empty(),
+            "the longest phrase {longest} must translate, not silently miss"
+        );
     }
 }

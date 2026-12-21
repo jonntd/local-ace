@@ -74,8 +74,39 @@ pub fn reconcile_workspace(
                 ))
             })
             .map_err(|e| AceError::Storage(e.to_string()))?;
-        for r in rows.flatten() {
+        for r in rows {
+            let r = r.map_err(|e| AceError::Storage(e.to_string()))?;
             existing.insert(r.0, (r.1, r.2, r.3));
+        }
+    }
+
+    // A change to `workspace.max_file_bytes` must re-evaluate every file the *old* limit
+    // exempted, in both directions: raising it re-admits `skipped_large` rows, lowering it
+    // demotes indexed files. Without this the setting only applied to files that happened
+    // to change afterwards, so tightening it never shrank an existing index. The affected
+    // rows stay in `existing` on purpose -- removing them would also drop them from the
+    // `vanished` set and leak the row of a file deleted in the same run.
+    let mut reevaluate: HashSet<String> = HashSet::new();
+    let current_limit = cfg.workspace.max_file_bytes;
+    let recorded_limit: Option<u64> = store
+        .get_meta("workspace_max_file_bytes")?
+        .and_then(|v| v.parse::<u64>().ok());
+    if recorded_limit != Some(current_limit) {
+        let mut stmt = store
+            .conn()
+            .prepare(
+                "SELECT rel_path FROM files
+                  WHERE status = 'skipped_large' OR size_bytes > ?1",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![i64::try_from(current_limit).unwrap_or(i64::MAX)],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for r in rows {
+            reevaluate.insert(r.map_err(|e| AceError::Storage(e.to_string()))?);
         }
     }
 
@@ -120,23 +151,37 @@ pub fn reconcile_workspace(
     // list first is what lets the expensive half run in parallel without touching the
     // database.
     let mut candidates: Vec<Candidate> = Vec::new();
-    for entry in builder.build().flatten() {
+    for entry in builder.build() {
+        // An unreadable directory is a walk error, not evidence that its files were deleted.
+        // Dropping the error and treating the paths as vanished used to wipe whole subtrees
+        // from the index on a transient permission or I/O failure.
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                // `ignore::Error`'s Display already carries the path for WithPath/Loop
+                // variants, so there is no need to re-derive it from the enum here.
+                return Err(AceError::Internal(format!(
+                    "workspace walk failed: {e}; refusing to treat unscannable paths as deletions"
+                )));
+            }
+        };
         if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
             continue;
         }
         let path = entry.path();
-        if path.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .map(is_ignored_dir_component)
-                .unwrap_or(false)
-        }) {
-            continue;
-        }
         let rel = match path.strip_prefix(workspace_root) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
         };
+        // Ignored directories are matched against the repository-relative path. Testing the
+        // components of the absolute path instead made the filter depend on where the
+        // checkout happens to live: a repo at `~/code/target/myrepo` or `.../vendor/myrepo`
+        // matched the `target` / `vendor` component *above* the workspace root, so every
+        // file was dropped from the walk, and the next reconcile read the empty `seen_paths`
+        // as a mass deletion and wiped the index.
+        if is_ignored_rel_path(&rel) {
+            continue;
+        }
         // PRD 5.1 level 2: lock files, bundler output and map files are completely ignored.
         // They would otherwise be admitted as "ready" -- `Cargo.lock` at 100 KB is every line
         // of every dependency, and a `.map` file is the *original source twice over*.
@@ -153,11 +198,22 @@ pub fn reconcile_workspace(
         let mtime = file_mtime_ns(&meta);
 
         // Timestamp and size agree, so the file is not even opened. This is what makes a
-        // no-op reconcile cost one stat per file instead of a read per file.
-        if let Some((old_size, old_mtime, _)) = existing.get(&rel) {
-            if *old_size == size && *old_mtime == mtime && mtime > 0 {
-                report.unchanged += 1;
-                continue;
+        // no-op reconcile cost one stat per file instead of a read per file. Two caveats
+        // keep the shortcut honest. A whole-second mtime is not a fingerprint: filesystems
+        // that store only seconds (FAT, some network mounts) can keep the exact timestamp
+        // across a rewrite, so only sub-second timestamps may skip the read. And a file
+        // flagged for limit re-evaluation must be re-read no matter what the stat says --
+        // its row still reflects the old `max_file_bytes` decision.
+        if !reevaluate.contains(&rel) {
+            if let Some((old_size, old_mtime, _)) = existing.get(&rel) {
+                if *old_size == size
+                    && *old_mtime == mtime
+                    && mtime > 0
+                    && mtime % 1_000_000_000 != 0
+                {
+                    report.unchanged += 1;
+                    continue;
+                }
             }
         }
 
@@ -200,10 +256,13 @@ pub fn reconcile_workspace(
     // edge table. An incremental run must not, or every edit pays for the whole repository.
     let mut scope = ScopeBuilder::new(!store.is_empty()?);
 
-    let tx = store
-        .conn_mut()
-        .transaction()
-        .map_err(|e| AceError::Storage(e.to_string()))?;
+    // Open the write transaction lazily so a run whose candidates all yield `Prepared::Nothing`
+    // (for example, unignored binary files or unchanged files on a 1-second-mtime filesystem)
+    // neither opens a SQLite write transaction nor creates temp tables (§8-10).
+    // Wrapping `conn` in `Option` lets NLL prove the mutable borrow happens at most once
+    // when lazily starting the write transaction inside the loop.
+    let mut conn_slot = Some(store.conn_mut());
+    let mut tx_opt: Option<rusqlite::Transaction<'_>> = None;
 
     let threads = reconcile_threads(cfg.sync.reconcile_threads);
     // Below this size the pool costs more to spawn than the work it saves.
@@ -215,6 +274,8 @@ pub fn reconcile_workspace(
                 .ok()
         })
         .flatten();
+
+    let mut limit_written = recorded_limit == Some(current_limit);
 
     for batch in candidates.chunks(PREPARE_BATCH) {
         let prepared: Vec<Prepared> = match &pool {
@@ -230,36 +291,64 @@ pub fn reconcile_workspace(
                 .collect(),
         };
         for item in prepared {
-            apply_prepared(&tx, item, &mut report, now_ts, cfg, &mut scope)?;
+            if matches!(item, Prepared::Nothing) {
+                continue;
+            }
+            let tx = match tx_opt.as_ref() {
+                Some(t) => t,
+                None => {
+                    let conn = conn_slot
+                        .take()
+                        .ok_or_else(|| AceError::Storage("Reconcile connection moved".into()))?;
+                    let t = conn
+                        .transaction()
+                        .map_err(|e| AceError::Storage(e.to_string()))?;
+                    if !limit_written {
+                        t.execute(
+                            "INSERT INTO meta_state(key, value) VALUES ('workspace_max_file_bytes', ?1)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![current_limit.to_string()],
+                        )
+                        .map_err(|e| AceError::Storage(e.to_string()))?;
+                        limit_written = true;
+                    }
+                    tx_opt.insert(t)
+                }
+            };
+            apply_prepared(tx, item, &mut report, now_ts, cfg, &mut scope)?;
         }
     }
 
-    for old_rel in &vanished {
-        if scope.enabled {
-            // Same reason as a rewritten file: the names it used to define are gone, and
-            // that can make a previously ambiguous call globally unique.
-            let old: Vec<String> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT s.name FROM symbols s JOIN files fl ON fl.id = s.file_id
-                          WHERE fl.rel_path = ?1",
-                    )
-                    .map_err(|e| AceError::Storage(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![old_rel], |r| r.get::<_, String>(0))
-                    .map_err(|e| AceError::Storage(e.to_string()))?;
-                rows.flatten().collect()
-            };
-            scope.names.extend(old);
-        }
-        tx.execute("DELETE FROM files WHERE rel_path = ?1", params![old_rel])
+    if !vanished.is_empty() && tx_opt.is_none() {
+        let conn = conn_slot
+            .take()
+            .ok_or_else(|| AceError::Storage("Reconcile connection moved".into()))?;
+        let t = conn
+            .transaction()
             .map_err(|e| AceError::Storage(e.to_string()))?;
+        if !limit_written {
+            t.execute(
+                "INSERT INTO meta_state(key, value) VALUES ('workspace_max_file_bytes', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![current_limit.to_string()],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        }
+        tx_opt = Some(t);
+    }
+
+    let Some(tx) = tx_opt else {
+        return Ok(report);
+    };
+
+    for old_rel in &vanished {
+        delete_indexed_file(&tx, old_rel, &mut scope)?;
         report.deleted += 1;
     }
 
     // Materialise the scope as a temp table the resolver's SQL can join against. It is built
     // after every write so it reflects the final state of the tree, not the state mid-run.
-    if scope.enabled {
+    if scope.enabled && (report.added_or_updated > 0 || report.deleted > 0) {
         build_edge_scope(&tx, &scope)?;
     }
 
@@ -284,14 +373,27 @@ pub fn reconcile_workspace(
         // SCIP edges are exempt: their confidence is compiler-grade ground truth, and an
         // unresolved `dst_symbol_id` there means the symbol lookup failed at import time, not
         // that the edge is stale. Resetting them silently downgraded a 1.00 edge to a 0.40
-        // guess on the next reconcile.
+        // guess on the next reconcile. File-level import edges are exempt for the same
+        // reason from the other side: their confidence is not a binding guess at all, and
+        // `sync_import_edges` owns their lifecycle (a stale one is deleted, not zeroed).
+        //
+        // Deliberately not scoped: the pass is a repair for rows in *any* state a past run
+        // left behind, not just this run's cascades -- `test_ast_edges_are_still_reset_and_
+        // reresolved` pins that. The cost is carried by the `idx_edges_stale_ast` partial
+        // index (empty in steady state), so the sweep is a probe, not a scan; `INDEXED BY`
+        // is load-bearing because the planner otherwise prefers `idx_edges_dst_sym`, whose
+        // multi-million NULL run is exactly what made this UPDATE the dominant cost of a
+        // single-file reconcile (measured ~0.4 s CPU warm / ~2.4 s cold at 3.9M edges
+        // before the index; ~0 ms after).
         tx.execute(
-            "UPDATE edges SET confidence = 0.0, dst_file_id = NULL
-             WHERE dst_symbol_id IS NULL AND confidence > 0.0 AND source <> 'scip'",
+            "UPDATE edges INDEXED BY idx_edges_stale_ast
+                SET confidence = 0.0, dst_file_id = NULL
+              WHERE dst_symbol_id IS NULL AND confidence > 0.0
+                AND source NOT IN ('scip', 'import')",
             [],
         )
         .map_err(|e| AceError::Storage(e.to_string()))?;
-        resolve_edges_in_tx_scoped(&tx, scope.enabled, Some(workspace_root))
+        resolve_edges_in_tx_scoped(&tx, scope.enabled, &scope.files, Some(workspace_root))
             .map_err(|e| AceError::Storage(e.to_string()))?;
     }
 
@@ -348,6 +450,27 @@ fn build_edge_scope(tx: &rusqlite::Transaction<'_>, scope: &ScopeBuilder) -> Ace
             names
                 .execute(params![name])
                 .map_err(|e| AceError::Storage(e.to_string()))?;
+        }
+    }
+
+    // Alias closure. An edge through `use path::thing as stuff` stores the *alias* as its
+    // dst_name_hint, so selecting scope edges by the touched callee name alone misses every
+    // call site that reaches the callee through an alias -- after the defining file's
+    // symbols are deleted and re-inserted, the FK cascade nulls those edges' dst_symbol_id
+    // and they stay unresolved forever. L1 matches them via `i.local_alias = e.dst_name_hint`,
+    // so the alias has to enter the scope too; iterating to a fixpoint covers re-export
+    // chains (an alias re-imported under a second alias).
+    loop {
+        let added = tx
+            .execute(
+                "INSERT OR IGNORE INTO _touched_names(name)
+                     SELECT DISTINCT i.local_alias FROM imports i
+                      WHERE i.imported_name IN (SELECT name FROM _touched_names)",
+                [],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        if added == 0 {
+            break;
         }
     }
 
@@ -439,8 +562,65 @@ enum Prepared {
     Touched { rel: String, size: i64, mtime: i64 },
     /// New or changed content, fully parsed and chunked, waiting for ids.
     Changed(Box<ChangedFile>),
-    /// Unreadable, binary, or removed between the walk and the read.
+    /// An indexed file became unreadable or binary. Its old rows must be purged instead of
+    /// being left behind as searchable stale content.
+    Purge(String),
+    /// Unreadable or binary file that was never indexed, so there is nothing to purge.
     Nothing,
+}
+
+/// An unreadable/binary file is a deletion from the *index* only when it was indexed before.
+/// The walk still saw the path, so the generic `vanished` pass cannot cover this case.
+fn purge_if_indexed(rel: &str, existing: &HashMap<String, (i64, i64, Vec<u8>)>) -> Prepared {
+    if existing.contains_key(rel) {
+        Prepared::Purge(rel.to_string())
+    } else {
+        Prepared::Nothing
+    }
+}
+
+/// Classify a file known to be over `max_file_bytes`: recorded as a `skipped_large` row
+/// (present in the index, never chunked) without reading its content.
+///
+/// The fingerprint covers rel and size but deliberately not mtime. Oversized files are
+/// build artifacts, rebuilt on every build; keying the row on its timestamp made every
+/// rebuild a full row rewrite even when the artifact came out length-identical, and two
+/// rebuilds in the same whole second could even collide into a false "unchanged". Size
+/// alone identifies the version well enough for a row that carries no chunks, and a
+/// matching fingerprint with a moved timestamp is a `Touched`, not a `Changed`.
+fn oversized_prepared(
+    rel: &str,
+    size: i64,
+    mtime: i64,
+    existing: &HashMap<String, (i64, i64, Vec<u8>)>,
+) -> Prepared {
+    let mut h = blake3::Hasher::new();
+    h.update(b"skipped_large\0");
+    h.update(rel.as_bytes());
+    h.update(&size.to_le_bytes());
+    let hash = *h.finalize().as_bytes();
+    if let Some((old_size, old_mtime, old_hash)) = existing.get(rel) {
+        if *old_size == size && old_hash.as_slice() == hash {
+            if *old_mtime == mtime {
+                return Prepared::Nothing;
+            }
+            return Prepared::Touched {
+                rel: rel.to_string(),
+                size,
+                mtime,
+            };
+        }
+    }
+    Prepared::Changed(Box::new(ChangedFile {
+        rel: rel.to_string(),
+        lang: detect_language(rel),
+        size,
+        mtime,
+        hash,
+        status: "skipped_large",
+        ast: AstExtractResult::default(),
+        chunks: Vec::new(),
+    }))
 }
 
 struct ChangedFile {
@@ -489,43 +669,37 @@ fn prepare_file(
     // inert: a 2 GB file was read, hashed, then discarded. With PREPARE_BATCH files in flight
     // across up to eight threads, peak memory was set by the largest file in the repository
     // rather than by this config value.
-    //
-    // No content hash is available without reading, and not reading is the point. Size and
-    // mtime are what the walker already compared to decide this file changed, so they identify
-    // the version well enough for a row that carries no chunks -- and hashing them keeps the
-    // change-detection loop stable, so an oversized file is not rewritten on every run.
     if c.size as u64 > cfg.workspace.max_file_bytes {
-        let mut h = blake3::Hasher::new();
-        h.update(b"skipped_large\0");
-        h.update(c.rel.as_bytes());
-        h.update(&c.size.to_le_bytes());
-        h.update(&c.mtime.to_le_bytes());
-        return Prepared::Changed(Box::new(ChangedFile {
-            rel: c.rel.clone(),
-            lang: detect_language(&c.rel),
-            size: c.size,
-            mtime: c.mtime,
-            hash: *h.finalize().as_bytes(),
-            status: "skipped_large",
-            ast: AstExtractResult::default(),
-            chunks: Vec::new(),
-        }));
+        return oversized_prepared(&c.rel, c.size, c.mtime, existing);
     }
     let bytes = match std::fs::read(&c.path) {
         Ok(b) => b,
-        Err(_) => return Prepared::Nothing,
+        Err(_) => return purge_if_indexed(&c.rel, existing),
     };
+    // The stat that produced `c.size` can be stale by the time the read returns: a log or
+    // dist bundle appended between the two sails past the pre-read check above. Re-check
+    // with the length actually read, before the buffer is scanned or hashed.
+    if bytes.len() as u64 > cfg.workspace.max_file_bytes {
+        return oversized_prepared(&c.rel, bytes.len() as i64, c.mtime, existing);
+    }
     // The whole buffer, not the first 4 KB: a binary file whose NUL bytes all sit past the
     // probe window was admitted as text and went through `from_utf8_lossy` into the index.
     // Scanning every byte costs nothing extra -- `blake3` below already reads all of them.
     if bytes.contains(&0) {
-        return Prepared::Nothing;
+        return purge_if_indexed(&c.rel, existing);
     }
 
     let hash = blake3::hash(&bytes);
-    if let Some((_, _, old_hash)) = existing.get(&c.rel) {
+    if let Some((old_size, old_mtime, old_hash)) = existing.get(&c.rel) {
         if old_hash.as_slice() == hash.as_bytes() {
-            // Same content, different timestamp: a checkout, a touch, a clock skew. Rewriting
+            // Same content, and the row already carries exactly this size and timestamp:
+            // nothing to record. This is the whole-second-mtime case the fast path refuses
+            // to decide -- returning `Touched` here would have made every reconcile of such
+            // a file a write.
+            if *old_size == c.size && *old_mtime == c.mtime {
+                return Prepared::Nothing;
+            }
+            // Same content, different metadata: a checkout, a touch, a clock skew. Rewriting
             // the row would throw away and re-parse a file that has not changed.
             return Prepared::Touched {
                 rel: c.rel.clone(),
@@ -536,9 +710,10 @@ fn prepare_file(
     }
 
     let lang = detect_language(&c.rel);
-    let status = if c.size as u64 > cfg.workspace.max_file_bytes {
-        "skipped_large"
-    } else if is_generated_file(&c.rel, &bytes) {
+    // The size limit is enforced by the two guards around the read, so it has no branch
+    // here: `c.size` was checked before reading and `bytes.len()` after, and a file that
+    // passed both is within the limit by construction.
+    let status = if is_generated_file(&c.rel, &bytes) {
         "skipped_generated"
     } else if longest_line_chars(&bytes) > cfg.workspace.max_line_chars {
         // Minified JS and one-line JSON. Parsing them produces one enormous chunk and
@@ -615,6 +790,37 @@ fn prepare_file(
     }))
 }
 
+/// Delete one indexed file and make its old symbol names part of the resolution scope.
+///
+/// Both a vanished path and a file that turned binary/unreadable can make a previously
+/// ambiguous callee globally unique, so they must share this logic rather than one of them
+/// silently skipping the scope update.
+fn delete_indexed_file(
+    tx: &rusqlite::Transaction<'_>,
+    rel: &str,
+    scope: &mut ScopeBuilder,
+) -> AceResult<()> {
+    if scope.enabled {
+        let old: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT s.name FROM symbols s JOIN files fl ON fl.id = s.file_id
+                      WHERE fl.rel_path = ?1",
+                )
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![rel], |r| r.get::<_, String>(0))
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| AceError::Storage(e.to_string()))?
+        };
+        scope.names.extend(old);
+    }
+    tx.execute("DELETE FROM files WHERE rel_path = ?1", params![rel])
+        .map_err(|e| AceError::Storage(e.to_string()))?;
+    Ok(())
+}
+
 /// Write one prepared file. Serial by construction: it needs the transaction.
 fn apply_prepared(
     tx: &rusqlite::Transaction<'_>,
@@ -626,6 +832,11 @@ fn apply_prepared(
 ) -> AceResult<()> {
     match prepared {
         Prepared::Nothing => Ok(()),
+        Prepared::Purge(rel) => {
+            delete_indexed_file(tx, &rel, scope)?;
+            report.deleted += 1;
+            Ok(())
+        }
         Prepared::Touched { rel, size, mtime } => {
             tx.execute(
                 "UPDATE files SET mtime_ns = ?1, size_bytes = ?2 WHERE rel_path = ?3",
@@ -671,7 +882,8 @@ fn write_changed(
             let rows = stmt
                 .query_map(params![f.rel], |r| r.get::<_, String>(0))
                 .map_err(|e| AceError::Storage(e.to_string()))?;
-            rows.flatten().collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| AceError::Storage(e.to_string()))?
         };
         scope.names.extend(old);
     }
@@ -731,7 +943,15 @@ fn write_changed(
     // the variable it is called on. Inserted here rather than during resolution
     // because the type level is a SQL join, and it needs the rows on disk.
     for (i, sym) in f.ast.symbols.iter().enumerate() {
+        // A repeated parameter name (`def f(a, a)` is legal, if unwise, Python) must not
+        // reach the `OR REPLACE` twice: the second insert silently overwrote the first
+        // param's type, which L3 receiver resolution then used for the wrong declaration.
+        // Keep the first occurrence.
+        let mut seen_locals: HashSet<&str> = HashSet::new();
         for (pname, ptype) in &sym.params {
+            if !seen_locals.insert(pname.as_str()) {
+                continue;
+            }
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO symbol_locals(symbol_id, name, type_name)
                  VALUES (?1, ?2, ?3)",
@@ -905,6 +1125,30 @@ mod tests {
         SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap()
     }
 
+    /// `reconcile_workspace` returns `AceResult`, but the `files` snapshot query flattened
+    /// row decode errors. A row that cannot be decoded was silently dropped from `existing`,
+    /// which also hid it from the vanished-file diff and let the reconcile report success.
+    #[test]
+    fn test_a_file_row_that_cannot_be_decoded_aborts_the_reconcile() {
+        let dir = temp_workspace("corrupt_file_row");
+        let mut store = store_for(&dir);
+        store
+            .conn()
+            .execute(
+                "INSERT INTO files(rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+                 VALUES (X'00', 'rust', 1, 0, X'01', 0)",
+                [],
+            )
+            .unwrap();
+
+        let result = reconcile_workspace(&mut store, &dir, &AceConfig::default());
+        assert!(
+            result.is_err(),
+            "a file row that cannot be decoded must be reported, got {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The binary probe looked at the first 4 KB only, so a file whose NUL bytes all sat past
     /// that window was admitted as text and chunked.
     #[test]
@@ -929,6 +1173,104 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0, "a binary file must not enter the index at all");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that becomes binary is still present in the walk, so the generic `vanished`
+    /// pass never saw it. The old implementation returned `Nothing` and left its chunks
+    /// searchable forever; the index must instead drop rows whose backing text is gone.
+    #[test]
+    fn test_a_file_that_turns_binary_is_purged_from_the_index() {
+        let dir = temp_workspace("turns_binary");
+        let src = dir.join("src/a.rs");
+        std::fs::write(&src, "pub fn alpha() {}\n").unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        let chunks_before: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .unwrap();
+        assert!(chunks_before > 0, "the fixture must produce chunks");
+
+        let mut binary = vec![b'x'; 4096];
+        binary[100] = 0;
+        std::fs::write(&src, &binary).unwrap();
+        let report = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            report.deleted, 1,
+            "a binary transition is an index deletion"
+        );
+
+        let chunks_after: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .unwrap();
+        let files_after: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE rel_path = 'src/a.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            chunks_after, 0,
+            "stale source text must not stay searchable"
+        );
+        assert_eq!(files_after, 0, "the file row must go with its chunks");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transient walk failure must abort the reconcile, not be flattened away and then
+    /// reinterpreted as "every unvisited file was deleted".
+    #[cfg(unix)]
+    #[test]
+    fn test_a_walk_error_never_deletes_indexed_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_workspace("walk_error");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let locked = dir.join("src/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("b.rs"), "pub fn beta() {}\n").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Running privileged enough to ignore mode bits: the discriminator is invalid.
+            let mut p = std::fs::metadata(&locked).unwrap().permissions();
+            p.set_mode(0o755);
+            let _ = std::fs::set_permissions(&locked, p);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let result = reconcile_workspace(&mut store, &dir, &cfg);
+        assert!(
+            result.is_err(),
+            "a walk error must fail the whole reconcile"
+        );
+
+        let rows: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE rel_path = 'src/a.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "an unscannable tree must not wipe the index");
+
+        let mut p = std::fs::metadata(&locked).unwrap().permissions();
+        p.set_mode(0o755);
+        let _ = std::fs::set_permissions(&locked, p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1684,6 +2026,246 @@ mod tests {
         }
     }
 
+    /// Editing the *defining* file must keep edges resolved that reach the callee through a
+    /// `use ... as` alias in an untouched file. The edge's `dst_name_hint` is the alias, so
+    /// selecting scope edges by the touched callee name alone missed them: after the FK
+    /// cascade nulled `dst_symbol_id`, no resolution level could see the edge again, and the
+    /// alias call site stayed unresolved forever while a cold rebuild resolved it fine.
+    #[test]
+    fn test_an_edit_of_the_callee_file_keeps_edges_resolved_through_other_files_aliases() {
+        let dir = temp_workspace("alias_scope");
+        std::fs::write(dir.join("src/m.rs"), "pub fn thing() -> u32 { 1 }\n").unwrap();
+        std::fs::write(
+            dir.join("src/g.rs"),
+            "use crate::m::thing as stuff;\npub fn caller() -> u32 { stuff() }\n",
+        )
+        .unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let resolved_through_alias = |fp: &[(String, u32, String, String, String, i64)]| {
+            fp.iter()
+                .find(|e| e.2 == "stuff")
+                .map(|e| (e.4.clone(), e.3.clone()))
+                .unwrap_or_default()
+        };
+        let before = edge_fingerprint(&store);
+        assert_eq!(
+            resolved_through_alias(&before),
+            ("thing".to_string(), "src/m.rs".to_string()),
+            "the aliased call must resolve on the cold pass"
+        );
+
+        // Re-parse m.rs: its symbols are deleted and re-inserted, the FK cascade nulls the
+        // edge's `dst_symbol_id`, and the scoped pass has to pick the edge up again -- the
+        // alias is the only name the edge carries, so the scope must grow to include it.
+        std::fs::write(
+            dir.join("src/m.rs"),
+            "pub fn thing() -> u32 { 2 }\npub fn extra() -> u32 { 3 }\n",
+        )
+        .unwrap();
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let after = edge_fingerprint(&store);
+        assert_eq!(
+            resolved_through_alias(&after),
+            ("thing".to_string(), "src/m.rs".to_string()),
+            "editing the callee file dropped the `use ... as` call site's resolution"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `touch -t` sets tv_nsec = 0, i.e. exactly the whole-second precision that makes the
+    /// size+mtime fast path unsafe. Spawning `touch` keeps the test free of a dev-dependency
+    /// just for utimensat, and every CI platform has it.
+    fn set_whole_second_mtime(path: &std::path::Path) {
+        let status = std::process::Command::new("touch")
+            .arg("-t")
+            .arg("202001010000")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "touch -t must be available on the test host"
+        );
+    }
+
+    /// A whole-second mtime is not a fingerprint: filesystems that store only seconds can
+    /// keep the exact same timestamp across a rewrite, and the fast path used to trust that,
+    /// skipping the read and serving the old content forever.
+    #[test]
+    fn test_a_whole_second_mtime_is_not_trusted_to_skip_the_read() {
+        let dir = temp_workspace("whole_second");
+        std::fs::write(dir.join("src/x.rs"), "pub fn one() -> u32 { 1 }\n").unwrap();
+        set_whole_second_mtime(&dir.join("src/x.rs"));
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        // Same size, same whole-second timestamp, different content.
+        std::fs::write(dir.join("src/x.rs"), "pub fn two() -> u32 { 2 }\n").unwrap();
+        set_whole_second_mtime(&dir.join("src/x.rs"));
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let symbol: String = store
+            .conn()
+            .query_row(
+                "SELECT s.name FROM symbols s JOIN files f ON f.id = s.file_id
+                  WHERE f.rel_path = 'src/x.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            symbol, "two",
+            "a rewrite that kept size and whole-second mtime must still be re-read"
+        );
+
+        // And a genuinely unchanged whole-second file must not write on every reconcile:
+        // the hash hit classifies as `Nothing` instead of `Touched`, which used to dirty
+        // the row (and the WAL) once per run.
+        let before = db_fingerprint(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            before,
+            db_fingerprint(&dir),
+            "a no-op reconcile of a whole-second file must not write"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `max_file_bytes` used to apply only to files that changed after the setting moved:
+    /// raising it never re-admitted a `skipped_large` row, lowering it never demoted an
+    /// indexed one. Both directions must converge on what a build with the new limit
+    /// would produce.
+    #[test]
+    fn test_changing_max_file_bytes_reevaluates_what_the_old_limit_exempted() {
+        let dir = temp_workspace("limit_reeval");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+        std::fs::write(
+            dir.join("src/big.rs"),
+            format!("pub fn big() -> u32 {{ {} }}\n", "1+".repeat(64)),
+        )
+        .unwrap();
+
+        let status_of = |store: &SqliteStore, rel: &str| -> String {
+            store
+                .conn()
+                .query_row("SELECT status FROM files WHERE rel_path = ?1", [rel], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+
+        let mut cfg = AceConfig::default();
+        cfg.workspace.max_file_bytes = 64; // a.rs fits, big.rs (152 bytes) does not.
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(status_of(&store, "src/big.rs"), "skipped_large");
+
+        // Raise the limit: the exempted row must be re-admitted without the file changing.
+        cfg.workspace.max_file_bytes = 1024;
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            status_of(&store, "src/big.rs"),
+            "ready",
+            "raising the limit must re-index the file the old limit exempted"
+        );
+        let chunks: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE rel_path = 'src/big.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(chunks > 0, "the re-admitted file must contribute chunks");
+
+        // Lower it again: the file must be demoted by re-evaluation, not left indexed.
+        cfg.workspace.max_file_bytes = 64;
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            status_of(&store, "src/big.rs"),
+            "skipped_large",
+            "lowering the limit must demote the file"
+        );
+        let chunks_after: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE rel_path = 'src/big.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunks_after, 0, "the demoted file must lose its chunks");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ignored-directory filter used to test the components of the *absolute* path, so
+    /// a checkout at `.../target/myrepo` or `.../vendor/myrepo` matched the component above
+    /// the workspace root: every file was dropped from the walk, the empty `seen_paths` read
+    /// as a mass deletion, and the next reconcile wiped the index.
+    #[test]
+    fn test_a_repository_nested_under_an_ignored_directory_name_is_still_indexed() {
+        let outer = temp_workspace("nested_root");
+        let dir = outer.join("vendor").join("myrepo");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        let report = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            report.added_or_updated, 1,
+            "the file must be indexed; an ancestor directory's name is not an ignore rule"
+        );
+
+        // A second pass must not mistake the filtered walk for a mass deletion either.
+        let report = reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            report.deleted, 0,
+            "an ignored ancestor must not read as vanished files"
+        );
+
+        let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    /// `fn f(a: Store, a: Config)` is a semantic error but a syntactically valid one, and it
+    /// is indexed as written. The second `a` used to overwrite the first param's type row
+    /// via `INSERT OR REPLACE`, so receiver resolution saw the wrong declaration.
+    #[test]
+    fn test_a_repeated_parameter_name_keeps_the_first_locals_row() {
+        let dir = temp_workspace("dup_params");
+        std::fs::write(dir.join("src/dup.rs"), "pub fn f(a: Store, a: Config) {}\n").unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let rows: Vec<(String, String)> = store
+            .conn()
+            .prepare(
+                "SELECT sl.name, sl.type_name FROM symbol_locals sl
+                   JOIN symbols s ON s.id = sl.symbol_id WHERE s.name = 'f'",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            rows,
+            vec![("a".to_string(), "Store".to_string())],
+            "the first declaration of a repeated parameter must survive"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// PRD 5.1 level 2: lock files, minified bundles, map files and wasm are *completely*
     /// ignored. Before this rule, `Cargo.lock` and a `.map` file were admitted as "ready" --
     /// a `.map` file is the original source next to the bundle, so the index carried every
@@ -1849,6 +2431,186 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&incr);
         let _ = std::fs::remove_dir_all(&reference);
+    }
+
+    /// PRD §7.3: `imports` edges weigh 0.7 in the file graph, but only if they exist.
+    /// `sync_import_edges` projects every resolved `imports` row into exactly one edge per
+    /// (file, target, kind): two `use` statements against the same module are one coupling,
+    /// not 0.7 twice. `source = 'import'` keeps the row out of every binding level (they all
+    /// filter `source = 'ast'`), so a module path can never be matched against a symbol name,
+    /// and the bare-call stats must not count it as repair work that never happens.
+    #[test]
+    fn test_resolved_imports_gain_exactly_one_file_edge_that_no_binding_level_touches() {
+        let dir = temp_workspace("import_file_edge");
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "pub fn alpha() -> u32 { 7 }\npub fn beta() -> u32 { 8 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/caller.rs"),
+            "use crate::a::alpha;\nuse crate::a::beta;\npub fn run() -> u32 { alpha() + beta() }\n",
+        )
+        .unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let structural = |store: &SqliteStore| -> Vec<(String, String, String, f64, Option<i64>)> {
+            store
+                .conn()
+                .prepare(
+                    "SELECT sf.rel_path, tf.rel_path, e.edge_kind, e.confidence, e.dst_symbol_id
+                       FROM edges e
+                       JOIN files sf ON sf.id = e.src_file_id
+                       JOIN files tf ON tf.id = e.dst_file_id
+                      WHERE e.source = 'import'",
+                )
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert_eq!(
+            structural(&store),
+            vec![(
+                "src/caller.rs".to_string(),
+                "src/a.rs".to_string(),
+                "imports".to_string(),
+                1.0,
+                None
+            )],
+            "two uses of crate::a collapse into one file edge; it never binds a symbol"
+        );
+
+        // A second reconcile over an unchanged tree must not grow a second edge: the
+        // repair has to be idempotent, or every sync would double the coupling weight.
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            structural(&store).len(),
+            1,
+            "re-running the projection must not duplicate the edge"
+        );
+
+        // The bare-call stats count `alpha()` and `beta()` -- not the structural edge,
+        // which would otherwise report repair work that never happens.
+        let st = store.stats("ws", "disabled", 0).unwrap();
+        assert_eq!(
+            st.edges_bare, 2,
+            "stats must exclude file-level import edges: {st:?}"
+        );
+
+        // Deleting the target must drop the edge: `resolved_file_id` goes NULL with the
+        // file row, and the repair's DELETE half collects the orphan.
+        std::fs::remove_file(dir.join("src/a.rs")).unwrap();
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert!(
+            structural(&store).is_empty(),
+            "a structural edge must not outlive the import that spawned it"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting an import target must delete the structural edge row itself, not merely
+    /// null its `dst_file_id` via the FK cascade. The scoped repair skipped the importer
+    /// because its own content did not change and its import no longer resolved to
+    /// anything, leaving an orphan `source='import'` row that a cold index never creates.
+    #[test]
+    fn test_deleting_an_import_target_removes_its_structural_edge_row() {
+        let dir = temp_workspace("import_edge_target_deleted");
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() -> u32 { 7 }\n").unwrap();
+        std::fs::write(
+            dir.join("src/caller.rs"),
+            "use crate::a::alpha;\npub fn run() -> u32 { alpha() }\n",
+        )
+        .unwrap();
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        let count = |store: &SqliteStore| -> i64 {
+            store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM edges WHERE source = 'import'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            count(&store),
+            1,
+            "the resolved import must produce one edge"
+        );
+
+        std::fs::remove_file(dir.join("src/a.rs")).unwrap();
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+        assert_eq!(
+            count(&store),
+            0,
+            "the edge must be deleted, not left orphaned with a NULL target"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PRD §7.3: a re-export is its own edge kind at 1.2 -- `pub use crate::core::compute`
+    /// in `src/a.rs` links `a.rs` to `core.rs`, while the plain `use crate::a::compute` in
+    /// `caller.rs` links `caller.rs` to `a.rs` at 0.7. Same table, same writer, two kinds,
+    /// two weights: if `is_reexport` were dropped from the projection both pairs would
+    /// collapse to `imports` and the re-export's extra weight would vanish.
+    #[test]
+    fn test_a_reexport_row_gains_a_reexports_edge() {
+        let dir = temp_workspace("reexport_file_edge");
+        std::fs::write(dir.join("src/core.rs"), "pub fn compute() -> u32 { 42 }\n").unwrap();
+        std::fs::write(dir.join("src/a.rs"), "pub use crate::core::compute;\n").unwrap();
+        std::fs::write(
+            dir.join("src/caller.rs"),
+            "use crate::a::compute;\npub fn run() -> u32 { compute() }\n",
+        )
+        .unwrap();
+
+        let cfg = AceConfig::default();
+        let mut store = store_for(&dir);
+        reconcile_workspace(&mut store, &dir, &cfg).unwrap();
+
+        let rows: Vec<(String, String, String)> = store
+            .conn()
+            .prepare(
+                "SELECT sf.rel_path, tf.rel_path, e.edge_kind
+                   FROM edges e
+                   JOIN files sf ON sf.id = e.src_file_id
+                   JOIN files tf ON tf.id = e.dst_file_id
+                  WHERE e.source = 'import'
+                 ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "src/a.rs".to_string(),
+                    "src/core.rs".to_string(),
+                    "reexports".to_string()
+                ),
+                (
+                    "src/caller.rs".to_string(),
+                    "src/a.rs".to_string(),
+                    "imports".to_string()
+                ),
+            ],
+            "the re-export and the plain use must land as their own kinds on their own pairs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// PRD §11.3: deleting a method and its call site while keeping sibling

@@ -89,6 +89,36 @@ fn test_file_graph_weights_edges_by_kind() {
         "calls@0.5 -> 0.5, got {calls_w}"
     );
 
+    // The two kinds that only file-level writers emit: `sync_import_edges` stores them at
+    // confidence 1.0, so their PRD weights must surface unchanged -- 0.7 and 1.2, never
+    // the 1.0 fall-through of an unlisted kind.
+    conn.execute("DELETE FROM edges", []).unwrap();
+    insert("imports", 1.0);
+    let imports_w = store
+        .load_weighted_file_graph()
+        .unwrap()
+        .into_iter()
+        .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
+        .map(|(_, _, w)| w)
+        .unwrap();
+    conn.execute("DELETE FROM edges", []).unwrap();
+    insert("reexports", 1.0);
+    let reexports_w = store
+        .load_weighted_file_graph()
+        .unwrap()
+        .into_iter()
+        .find(|(s, d, _)| s == "a.rs" && d == "b.rs")
+        .map(|(_, _, w)| w)
+        .unwrap();
+    assert!(
+        (imports_w - 0.7).abs() < 1e-9,
+        "imports@1.0 -> 0.7, got {imports_w}"
+    );
+    assert!(
+        (reexports_w - 1.2).abs() < 1e-9,
+        "reexports@1.0 -> 1.2, got {reexports_w}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -179,6 +209,99 @@ fn test_find_callers_reports_call_sites_only() {
     let callers = store.find_callers("Animal", None).unwrap();
     assert_eq!(callers.len(), 1, "only the call site is a caller");
     assert_eq!(callers[0].edge_kind, "calls");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Same-file call sites at equal confidence must come out in source order: the query
+/// ordered only by confidence and file path, so the row order decided how
+/// `ace_find_references` listed callers and which rows survived the LIMIT.
+#[test]
+fn test_find_callers_orders_same_file_ties_by_call_line() {
+    let (store, dir) = temp_store("callers_order");
+    let conn = store.conn();
+    conn.execute(
+        "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+         VALUES (1, 'a.rs', 'rust', 1, 0, X'00', 'ready', 0)",
+        [],
+    )
+    .unwrap();
+    for line in [50u32, 10] {
+        conn.execute(
+            "INSERT INTO edges(src_file_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source)
+             VALUES (1, 'beta', NULL, 0, 'calls', ?1, 0.9, 'ast')",
+            params![line],
+        )
+        .unwrap();
+    }
+    let lines: Vec<u32> = store
+        .find_callers("beta", None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.call_line)
+        .collect();
+    assert_eq!(lines, vec![10, 50]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two callees on the same call line at equal confidence must be ordered
+/// deterministically by name; otherwise the reply order follows insert order.
+#[test]
+fn test_find_callees_orders_same_line_ties_by_callee_name() {
+    let (store, dir) = temp_store("callees_order");
+    let conn = store.conn();
+    conn.execute_batch(
+        "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+           VALUES (1, 'a.rs', 'rust', 1, 0, X'00', 'ready', 0);
+         INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+           VALUES (10, 1, 'caller', 'caller', 'function', 'fn caller()', 'public', 1, 5, 0, 10);",
+    )
+    .unwrap();
+    for hint in ["zeta", "alpha"] {
+        conn.execute(
+            "INSERT INTO edges(src_file_id, src_symbol_id, dst_name_hint, receiver_hint, call_arity, edge_kind, call_line, confidence, source)
+             VALUES (1, 10, ?1, NULL, 0, 'calls', 5, 0.9, 'ast')",
+            params![hint],
+        )
+        .unwrap();
+    }
+    let hints: Vec<String> = store
+        .find_callees("caller", None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst_symbol_name)
+        .collect();
+    assert_eq!(hints, vec!["alpha", "zeta"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two symbols on the same line must be ordered by byte offset, not by whatever row
+/// order SQLite returned: `ace_symbol_outline` renders siblings in query order.
+#[test]
+fn test_get_symbols_by_path_orders_same_line_symbols_by_start_byte() {
+    let (store, dir) = temp_store("outline_order");
+    let conn = store.conn();
+    conn.execute(
+        "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
+         VALUES (1, 'a.rs', 'rust', 1, 0, X'00', 'ready', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO symbols(id, file_id, name, qualified_name, kind, signature, visibility, start_line, end_line, start_byte, end_byte)
+           VALUES (10, 1, 'second', 'second', 'function', 'fn second()', 'public', 3, 3, 40, 52),
+                  (11, 1, 'first', 'first', 'function', 'fn first()', 'public', 3, 3, 10, 20);",
+    )
+    .unwrap();
+    let names: Vec<String> = store
+        .get_symbols_by_path("a.rs")
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, vec!["first", "second"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -288,6 +411,13 @@ fn test_path_prefix_tolerates_the_forms_a_caller_actually_passes() {
     assert_eq!(path_prefix_filters(".\\src").0, "src");
     // A bare root means the whole repository, which is what the LIKE fallback does.
     assert_eq!(path_prefix_filters("/"), ("".to_string(), "%".to_string()));
+    // `.` and `.\` are the same request as `./`: the current directory, i.e. the whole repo.
+    // Leaving them as the literal prefix `.` matched nothing.
+    assert_eq!(path_prefix_filters("."), ("".to_string(), "%".to_string()));
+    assert_eq!(
+        path_prefix_filters(".\\"),
+        ("".to_string(), "%".to_string())
+    );
 }
 
 #[test]
@@ -308,6 +438,82 @@ fn test_dot_slash_prefix_still_finds_the_chunk() {
             "path_prefix {prefix:?} must find the file"
         );
     }
+
+    // A bare `.` is the same request as `./` ("the whole repo"). `./` normalized to empty and
+    // matched everything, but `.` was left as the literal prefix `./`, which no `rel_path`
+    // starts with -- so the most natural spelling of "search everything" returned nothing.
+    for prefix in [".", "./", ".\\"] {
+        assert!(
+            !store
+                .regex_search("alpha", Some(prefix), 10)
+                .unwrap()
+                .is_empty(),
+            "path_prefix {prefix:?} (whole repo) must find the file"
+        );
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Repeated paths must not consume the result budget.
+///
+/// `ace_find_references` builds its path list by pushing `src_file_path` once per emitted
+/// caller edge, so a symbol called forty times from one file passes that path forty times.
+/// The lookup used to run its per-path query for every occurrence and stop at `limit`, which
+/// meant the same file's two commits were listed again and again while the other files in the
+/// list were never reached -- the reply showed duplicate history and hid the rest.
+#[test]
+fn test_repeated_paths_do_not_crowd_out_other_files_git_decisions() {
+    let (store, dir) = temp_store("git_decisions_dedup");
+
+    let insert = |hash: &str, time: i64, path: &str| {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO git_decisions(commit_hash, author_time, decision_type, subject, body_excerpt)
+                 VALUES (?1, ?2, 'commit', ?3, '')",
+                rusqlite::params![hash, time, format!("subject {hash}")],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO git_decision_files(commit_hash, rel_path) VALUES (?1, ?2)",
+                rusqlite::params![hash, path],
+            )
+            .unwrap();
+    };
+    // `src/a.rs` has two decisions, `src/b.rs` three: with duplicates in the input the two
+    // a.rs rows were re-listed until the limit was hit, and b.rs never appeared.
+    insert("a1", 100, "src/a.rs");
+    insert("a2", 200, "src/a.rs");
+    insert("b1", 300, "src/b.rs");
+    insert("b2", 400, "src/b.rs");
+    insert("b3", 500, "src/b.rs");
+
+    let paths: Vec<String> = ["src/a.rs", "src/a.rs", "src/a.rs", "src/b.rs"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let decisions = store.get_git_decisions_for_files(&paths, 5).unwrap();
+
+    let mut pairs: Vec<(String, String)> = decisions
+        .iter()
+        .map(|d| (d.commit_hash.clone(), d.rel_path.clone()))
+        .collect();
+    let distinct = pairs.len();
+    pairs.sort();
+    pairs.dedup();
+    assert_eq!(
+        pairs.len(),
+        distinct,
+        "the same commit/file pair must not be listed twice, got {decisions:?}"
+    );
+    assert!(
+        pairs.iter().any(|(_, p)| p == "src/b.rs"),
+        "a file that appears once must still contribute its history, got {decisions:?}"
+    );
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
@@ -579,6 +785,66 @@ fn test_path_prefix_escapes_wildcards_and_respects_directory_boundary() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `regex_search` had no ORDER BY, so `limit` truncated whatever row order SQLite happened
+/// to return (rowid/insertion order) and the same query could return a different top-k
+/// across index rebuilds. Order by path/line/id so the limit cuts a stable stream.
+#[test]
+fn test_regex_search_orders_matches_deterministically_before_limit() {
+    let (store, dir) = temp_store("regex_order");
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at) VALUES
+               (1, 'src/z.rs', 'rust', 10, 1, X'01', 1),
+               (2, 'src/a.rs', 'rust', 10, 1, X'02', 1);
+             INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES
+               (10, 1, 'src/z.rs', 'beta', X'10', 1, 1, 4, 'beta', 'beta'),
+               (20, 2, 'src/a.rs', 'beta', X'20', 1, 1, 4, 'beta', 'beta');",
+        )
+        .unwrap();
+
+    let rx = store.regex_search("beta", None, 1).unwrap();
+    assert_eq!(rx.len(), 1);
+    assert_eq!(
+        rx[0].rel_path, "src/a.rs",
+        "limit must truncate a stable path-ordered stream, not insertion order"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The stale-fallback symbol body concatenates chunks returned by
+/// `get_chunks_for_file_range`. It only ordered by `start_line`, so two chunks starting on
+/// the same line came back in rowid order and their contents could be spliced in the wrong
+/// order. Order by `start_line, end_line, id` so the concatenation is stable.
+#[test]
+fn test_file_range_chunks_are_ordered_by_start_line_end_line_and_id() {
+    let (store, dir) = temp_store("range_order");
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at) VALUES
+               (1, 'src/a.rs', 'rust', 10, 1, X'01', 1);
+             INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized) VALUES
+               (30, 1, 'src/a.rs', 's', X'30', 5, 7, 5, 'early', 'early'),
+               (20, 1, 'src/a.rs', 's', X'20', 5, 9, 4, 'late', 'late'),
+               (10, 1, 'src/a.rs', 's', X'10', 2, 4, 5, 'first', 'first');",
+        )
+        .unwrap();
+
+    let chunks = store.get_chunks_for_file_range(1, 1, 10).unwrap();
+    let ids: Vec<i64> = chunks.iter().map(|c| c.id).collect();
+    assert_eq!(
+        ids,
+        vec![10, 30, 20],
+        "same start_line must break ties by end_line, then id"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The batched fetch must be a drop-in replacement for the per-id one: same rows, same
 /// fields, and a missing id is a miss rather than an error (a concurrent reconcile can
 /// delete a chunk between the vector search and the row fetch).
@@ -831,4 +1097,207 @@ fn test_open_validates_and_initializes_schema_version() {
     assert!(err_new.contains("newer than supported"), "got {err_new}");
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `reconcile.rs` pins its stale-AST sweep to `idx_edges_stale_ast` with `INDEXED BY`,
+/// so a schema that silently lost the index would turn every reconcile into an UPDATE
+/// failure. This pins the DDL itself: the sweep test would only catch the loss as a
+/// confusing `no such index` error at the first write.
+#[test]
+fn test_the_stale_edge_partial_index_exists_after_init() {
+    let (store, dir) = temp_store("stale_edge_index");
+    let count: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name = 'idx_edges_stale_ast'
+                AND sql LIKE '%confidence > 0.0%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "the stale-AST sweep is pinned to this index with INDEXED BY"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every count in `compute_stats` used `unwrap_or(0)`, so a database whose tables could not
+/// be read produced a complete, "healthy" report of zeros -- `doctor` printed `files: 0,
+/// chunks: 0, integrity ok` and the caller could not tell that apart from an empty index.
+#[test]
+fn test_stats_report_a_broken_query_instead_of_returning_zeros() {
+    let (store, dir) = temp_store("stats_broken");
+
+    store
+        .conn()
+        .execute_batch("DROP TABLE embedding_cache")
+        .unwrap();
+
+    let err = store.stats("/ws", "local", 0).unwrap_err().to_string();
+    assert!(
+        err.contains("embedding_cache"),
+        "the error must name the table it could not read: {err}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `open` used to run `SCHEMA_DDL` before the version gate. The DDL is additive, so a v1
+/// database was first grafted with the current build's tables and *then* rejected, leaving
+/// a half-migrated file behind the hard error that `index --force` exists to produce from a
+/// clean state. After a rejected open the old layout must be untouched.
+#[test]
+fn test_a_rejected_schema_version_leaves_the_old_layout_untouched() {
+    let (store, dir) = temp_store("ddl_after_gate");
+    let db_path = dir.join("index.db");
+    // Stand in for an old generation: a v1 stamp, and a table the current DDL would
+    // recreate on sight is already gone.
+    store
+        .conn()
+        .execute_batch("DROP TABLE embedding_cache")
+        .unwrap();
+    store.set_meta("schema_version", "1").unwrap();
+    drop(store);
+
+    let err = SqliteStore::open(&db_path).err().unwrap().to_string();
+    assert!(err.contains("older than required"), "got {err}");
+
+    let conn = Connection::open(&db_path).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'table' AND name = 'embedding_cache'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        n, 0,
+        "the DDL must not run before the version gate rejected the database"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `is_empty` flattened every query error into "empty" with `.ok()`, so a broken index
+/// answered `[ERR_INDEX_BUILDING]` ("still building") instead of surfacing the real
+/// failure. Only the no-rows answer means empty.
+#[test]
+fn test_is_empty_reports_a_broken_query_instead_of_answering_empty() {
+    let (store, dir) = temp_store("is_empty_broken");
+
+    store.conn().execute_batch("DROP TABLE chunks").unwrap();
+
+    let err = store.is_empty().unwrap_err().to_string();
+    assert!(
+        err.contains("chunks"),
+        "the error must name the table it could not read: {err}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `insert_embeddings_batch` used to `continue` past an empty vector, so a provider that
+/// answered `[]` for a chunk left its outbox row in place -- the hash never reached the
+/// cache -- and every later run silently paid for the same broken chunk again.
+#[test]
+fn test_an_empty_embedding_is_refused_and_rolls_the_batch_back() {
+    let (mut store, dir) = temp_store("empty_embedding");
+
+    let err = store
+        .insert_embeddings_batch("m", &[(vec![1u8, 2, 3], vec![])])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("empty vector"), "got {err}");
+
+    // The dim lock is written inside the same transaction, so refusing must not leave a
+    // half-applied batch behind either.
+    assert!(
+        store.locked_embedding_dim("m").unwrap().is_none(),
+        "the failed batch must roll back the dimension lock"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two chunks with identical content are one embedding: the batch used to carry one row
+/// per outbox event, paying the provider twice for the same text and storing the same
+/// vector twice. One row per hash plus the hash-keyed clear covers every duplicate.
+#[test]
+fn test_an_outbox_batch_embeds_each_content_hash_once() {
+    let (mut store, dir) = temp_store("outbox_dedupe");
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+               VALUES (1, 'src/a.rs', 'rust', 32, 1, X'01', 1),
+                      (2, 'src/b.rs', 'rust', 32, 1, X'02', 1);
+              INSERT INTO chunks(id, file_id, rel_path, symbol_name, content_only_hash,
+                                 start_line, end_line, non_ws_chars, content, pretokenized)
+               VALUES (10, 1, 'src/a.rs', 'same', X'CC', 1, 3, 12, 'fn same() {}', 'fn same'),
+                      (11, 2, 'src/b.rs', 'same', X'CC', 1, 3, 12, 'fn same() {}', 'fn same');
+              INSERT INTO outbox_events(chunk_id, op, created_at) VALUES (10, 'embed', 1), (11, 'embed', 2);",
+        )
+        .unwrap();
+
+    assert_eq!(store.outbox_pending_count().unwrap(), 2);
+    let batch = store.take_outbox_batch(10).unwrap();
+    assert_eq!(batch.len(), 1, "one row per content_only_hash");
+
+    // Embedding the single representative and clearing by hash must retire the duplicate
+    // event as well, or the queue would spin.
+    let hash = batch[0].1.clone();
+    store
+        .insert_embeddings_batch("m", &[(hash, vec![0.5, 0.5])])
+        .unwrap();
+    let cleared = store.clear_embedded_outbox("m").unwrap();
+    assert_eq!(cleared, 2, "the hash-keyed clear must drop both events");
+    assert_eq!(store.outbox_pending_count().unwrap(), 0);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decisions are ordered `author_time DESC` with no tiebreak, so two commits authored in the
+/// same second came back in insertion/rowid order -- a different order depending on how the
+/// rows were written. The tiebreak makes the reply deterministic.
+#[test]
+fn test_git_decisions_tie_break_same_author_time_by_commit_hash() {
+    let (store, dir) = temp_store("git_decisions_tiebreak");
+    for hash in ["aaa", "bbb"] {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO git_decisions(commit_hash, author_time, decision_type, subject, body_excerpt)
+                 VALUES (?1, 100, 'commit', ?2, '')",
+                rusqlite::params![hash, format!("subject {hash}")],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO git_decision_files(commit_hash, rel_path) VALUES (?1, 'src/a.rs')",
+                rusqlite::params![hash],
+            )
+            .unwrap();
+    }
+
+    let decisions = store
+        .get_git_decisions_for_files(&["src/a.rs".to_string()], 5)
+        .unwrap();
+    let hashes: Vec<&str> = decisions.iter().map(|d| d.commit_hash.as_str()).collect();
+    assert_eq!(
+        hashes,
+        vec!["bbb", "aaa"],
+        "same-second decisions must have a deterministic tiebreak, got {hashes:?}"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

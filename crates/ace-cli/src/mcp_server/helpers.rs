@@ -45,6 +45,106 @@ pub(super) fn missing_required(name: &str, args: &Value) -> Option<&'static str>
     None
 }
 
+/// The JSON schema's `"type"` is documentation only, just like `required`. A numeric
+/// `query` used to survive `missing_required` and become an empty string at `as_str()`, so
+/// the caller received a successful empty search instead of a rejected request.
+pub(super) fn validate_arg_types(name: &str, args: &Value) -> Option<String> {
+    let obj = match args.as_object() {
+        Some(o) => o,
+        None => return Some("[ERR_ARG_TYPE] arguments must be a JSON object".to_string()),
+    };
+    let wrong = |key: &str, expected: &str| {
+        Some(format!(
+            "[ERR_ARG_TYPE] `{key}` must be {expected}; got {}",
+            obj.get(key)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into())
+        ))
+    };
+    let string = |key: &str| match obj.get(key) {
+        None | Some(Value::String(_)) => None,
+        Some(_) => wrong(key, "a string"),
+    };
+    let integer = |key: &str| match obj.get(key) {
+        None => None,
+        Some(Value::Number(n)) if n.as_u64().is_some() => None,
+        Some(_) => wrong(key, "a non-negative integer"),
+    };
+    let boolean = |key: &str| match obj.get(key) {
+        None | Some(Value::Bool(_)) => None,
+        Some(_) => wrong(key, "a boolean"),
+    };
+    let string_array = |key: &str| match obj.get(key) {
+        None => None,
+        Some(Value::Array(a)) if a.iter().all(|v| v.is_string()) => None,
+        Some(_) => wrong(key, "an array of strings"),
+    };
+    let integer_array = |key: &str| match obj.get(key) {
+        None => None,
+        Some(Value::Array(a)) if a.iter().all(|v| v.as_i64().is_some()) => None,
+        Some(_) => wrong(key, "an array of integers"),
+    };
+
+    match name {
+        "ace_codebase_search" => {
+            for check in [
+                string("query"),
+                string("mode"),
+                string("detail"),
+                string("path_prefix"),
+                integer("max_tokens"),
+            ] {
+                if check.is_some() {
+                    return check;
+                }
+            }
+        }
+        "ace_symbol_outline" => {
+            for check in [
+                string("path"),
+                integer_array("symbol_ids"),
+                integer("max_depth"),
+            ] {
+                if check.is_some() {
+                    return check;
+                }
+            }
+        }
+        "ace_find_references" => {
+            for check in [
+                string("symbol"),
+                string("file_hint"),
+                string("direction"),
+                integer("depth"),
+                boolean("include_history"),
+            ] {
+                if check.is_some() {
+                    return check;
+                }
+            }
+        }
+        "ace_related_files" => {
+            for check in [
+                string_array("paths"),
+                integer("limit"),
+                boolean("include_repo_map"),
+                boolean("include_history"),
+            ] {
+                if check.is_some() {
+                    return check;
+                }
+            }
+        }
+        "ace_workspace_status" => {
+            if let Some(e) = string("action") {
+                return Some(e);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Prepended to symbol bodies that could not be read from disk and came from the index cache.
 pub(super) const STALE_FALLBACK: &str =
     "[STALE FALLBACK] the file changed since indexing; this text comes from the cached index\n";
@@ -146,19 +246,26 @@ pub(super) fn read_symbol_slice(
 pub(crate) const INDEX_BUILDING_KEY: &str = "index_building";
 const INDEX_BUILDING_TTL_SECS: i64 = 900;
 
-pub(super) fn index_building_age_secs(store: &SqliteStore) -> Option<i64> {
-    let started: i64 = store
-        .get_meta(INDEX_BUILDING_KEY)
-        .ok()
-        .flatten()?
-        .parse()
-        .ok()?;
+pub(super) fn index_building_age_secs(
+    store: &SqliteStore,
+) -> ace_core::error::AceResult<Option<i64>> {
+    // `get_meta` used to be flattened with `.ok().flatten()?`, so a broken `meta_state` read
+    // looked exactly like "no build in progress" and the tool went on to serve results.
+    let Some(raw) = store.get_meta(INDEX_BUILDING_KEY)? else {
+        return Ok(None);
+    };
+    let started: i64 = raw.trim().parse().map_err(|_| {
+        ace_core::error::AceError::Storage(format!(
+            "invalid `{}` value {:?} in meta_state; run `local-ace index --force` to rebuild.",
+            INDEX_BUILDING_KEY, raw
+        ))
+    })?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let age = now - started;
-    (0..=INDEX_BUILDING_TTL_SECS).contains(&age).then_some(age)
+    Ok((0..=INDEX_BUILDING_TTL_SECS).contains(&age).then_some(age))
 }
 
 /// One row of `symbol_outline`, reduced to what the renderer needs.
@@ -239,7 +346,7 @@ fn outline_kind_prefix<'a>(kind: &'a str, signature: &str) -> &'a str {
         }
     }
     let implied = match first {
-        "fn" => matches!(kind, "function" | "method"),
+        "fn" | "function" | "def" | "func" => matches!(kind, "function" | "method"),
         "mod" => kind == "module",
         "impl" => kind == "impl",
         "struct" => kind == "struct",
@@ -247,6 +354,8 @@ fn outline_kind_prefix<'a>(kind: &'a str, signature: &str) -> &'a str {
         "trait" => kind == "trait",
         "class" => kind == "class",
         "interface" => kind == "interface",
+        "type" => kind == "type",
+        "const" => kind == "const",
         _ => false,
     };
     if implied {
@@ -311,9 +420,11 @@ pub(super) fn collect_callers(
     // Keyed on the callee too, not just the call site: two different calls written on one line
     // (`a(); b();`) share a `call_line`, and the old key silently dropped the second one.
     let mut seen: HashSet<(String, u32, Option<String>, String, String, String)> = HashSet::new();
+    let mut visited_nodes: HashSet<(String, Option<String>)> = HashSet::new();
     let mut truncated = false;
-    let mut frontier: Vec<(String, Option<String>)> =
-        vec![(symbol.to_string(), file_hint.map(str::to_string))];
+    let initial = (symbol.to_string(), file_hint.map(str::to_string));
+    visited_nodes.insert(initial.clone());
+    let mut frontier: Vec<(String, Option<String>)> = vec![initial];
 
     for level in 1..=depth {
         let mut next: Vec<(String, Option<String>)> = Vec::new();
@@ -340,7 +451,10 @@ pub(super) fn collect_callers(
                 // presented at the same confidence as a real chain.
                 if edge.confidence > 0.0 {
                     if let Some(caller) = edge.src_symbol_name.clone() {
-                        next.push((caller, Some(edge.src_file_path.clone())));
+                        let node = (caller, Some(edge.src_file_path.clone()));
+                        if visited_nodes.insert(node.clone()) {
+                            next.push(node);
+                        }
                     }
                 }
                 out.push((level, edge));

@@ -248,14 +248,33 @@ fn main() -> Result<()> {
                 // `--no-embed` skips the work, but `serve` still drains the queue later, so
                 // those rows must survive. Only a workspace with no provider at all has
                 // nowhere for the queue to drain to.
-                let mut provider_configured = false;
-                if let Ok(client) = EmbeddingClient::new(cfg.embedding.clone()) {
-                    let client = std::sync::Arc::new(client);
-                    if client.is_enabled() {
-                        provider_configured = true;
-                        if !no_embed {
-                            let unembedded = store.get_unembedded_chunks(&cfg.embedding.model)?;
-                            if !unembedded.is_empty() {
+                //
+                // Derived from the config, not from `EmbeddingClient::new` succeeding: a
+                // configured provider whose backend fails to load (missing model file, bad
+                // dylib) used to leave this `false`, so `clear_outbox()` below deleted the
+                // chunks reconcile had just queued -- work that is never re-queued because
+                // reconcile only enqueues *new* chunks. Keeping the rows lets a later run with
+                // a working provider drain them.
+                let mut provider_configured = cfg.embedding.provider != "disabled";
+                match EmbeddingClient::new(cfg.embedding.clone()) {
+                    Ok(client) => {
+                        let client = std::sync::Arc::new(client);
+                        if !client.is_enabled() {
+                            // A disabled provider that constructed successfully: nothing will
+                            // drain the queue, so drop it (handled below).
+                            provider_configured = false;
+                        } else if !no_embed {
+                            // PRD §6.5: the embedding run degrades to lexical + symbol graph
+                            // instead of failing the index. The structural index is already
+                            // complete at this point, and the outbox keeps every unembedded
+                            // chunk queued, so the next run with a working provider resumes
+                            // instead of starting over.
+                            let embed_outcome: std::result::Result<usize, anyhow::Error> = (|| {
+                                let unembedded =
+                                    store.get_unembedded_chunks(&cfg.embedding.model)?;
+                                if unembedded.is_empty() {
+                                    return Ok(0usize);
+                                }
                                 let rt = tokio::runtime::Builder::new_current_thread()
                                     .enable_all()
                                     .build()?;
@@ -271,24 +290,48 @@ fn main() -> Result<()> {
                                         Ok(())
                                     },
                                 ))?;
-                                embedded_new = written;
-                            }
-                            // Whatever now has a vector leaves the queue; whatever does not
-                            // stays there for the next run to pick up.
-                            store.clear_embedded_outbox(&cfg.embedding.model)?;
-                            let mem_store = store.load_vector_store(&cfg.embedding.model)?;
-                            VectorIndex::build_with_hysteresis(
-                                mem_store,
-                                tier_b_path.exists(),
-                                &cfg.storage_tier,
-                                &tier_b_path,
-                            )
-                            .finish_synchronously(
-                                &store,
-                                &cfg.storage_tier,
-                                &tier_b_path,
+                                Ok(written)
+                            })(
                             );
+                            match embed_outcome {
+                                Ok(written) => {
+                                    embedded_new = written;
+                                    // Whatever now has a vector leaves the queue; whatever does
+                                    // not stays there for the next run to pick up.
+                                    store.clear_embedded_outbox(&cfg.embedding.model)?;
+                                    let mem_store =
+                                        store.load_vector_store(&cfg.embedding.model)?;
+                                    VectorIndex::build_with_hysteresis(
+                                        mem_store,
+                                        tier_b_path.exists(),
+                                        &cfg.storage_tier,
+                                        &tier_b_path,
+                                    )
+                                    .finish_synchronously(
+                                        &store,
+                                        &cfg.storage_tier,
+                                        &tier_b_path,
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[WARN_EMBED] embedding run failed: {e:#}. The index is \
+                                         complete but semantic search stays lexical + symbol graph \
+                                         this run; queued chunks are preserved -- fix the provider \
+                                         and re-run `local-ace index`."
+                                    );
+                                }
+                            }
                         }
+                    }
+                    Err(e) => {
+                        // Report it: silently treating a configured-but-broken embedder as
+                        // "no provider" made `index` print success while producing a
+                        // lexical-only index. The outbox is preserved for a later run.
+                        eprintln!(
+                            "[ERR_EMBED] embedding client unavailable: {e:#}. \
+                             Queued chunks are preserved; fix the provider and re-run `local-ace index`."
+                        );
                     }
                 }
                 store.prune_outbox()?;
@@ -343,7 +386,17 @@ fn main() -> Result<()> {
             uninstall,
             semantic,
         } => {
-            let ws = root.canonicalize()?;
+            // Setup writes into the workspace (`.mcp.json`, `CLAUDE.md`, client configs),
+            // so the root goes through the same blacklist as indexing: a bare
+            // `canonicalize` used to accept `--root /` and scatter config files across
+            // system directories. Markers are not required -- setup often runs before
+            // the first index -- matching Doctor and ImportScip.
+            let ws = validate_workspace_root(&root, true)?;
+            if let Some(mode) = semantic.as_deref() {
+                if !matches!(mode, "on" | "local" | "off" | "disabled") {
+                    anyhow::bail!("--semantic expects `on` or `off`, got {mode:?}");
+                }
+            }
             setup::run_setup(&ws, &client, enforce_tools, uninstall)?;
             if let Some(mode) = semantic {
                 setup::configure_semantic(&ws, &mode)?;
@@ -388,10 +441,18 @@ fn main() -> Result<()> {
                         None => break,
                     }
                 }
-                let probe = probe_dir.join(".doctor_write_probe");
-                let ok = std::fs::write(&probe, b"ok").is_ok();
-                let _ = std::fs::remove_file(&probe);
-                ok
+                let probe = probe_dir.join(format!(".doctor_write_probe.{}", std::process::id()));
+                let created = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&probe);
+                match created {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&probe);
+                        true
+                    }
+                    Err(_) => false,
+                }
             };
             let hook_installed = setup::is_pregrep_hook_installed(&ws);
             let embedding_latency = if cfg.embedding.provider == "disabled" {

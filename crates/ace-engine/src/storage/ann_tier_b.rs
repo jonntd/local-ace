@@ -161,7 +161,16 @@ impl TierBPartitionedIndex {
     /// meant changing `storage_tier.tier_b_partitions` had no effect: the old file kept
     /// matching and was reused forever.
     pub fn matches_store(&self, store: &MemoryVectorStore, partitions: usize) -> bool {
-        self.centroids.len() == partitions
+        // `build_from_store` clamps k to the vector count (`partitions.min(n)`), so compare
+        // against the effective partition count rather than the raw config value. Comparing
+        // the raw value made a configured `partitions > n` mismatch forever: every open
+        // rebuilt, persisted the same clamped k, and mismatched again.
+        let expected_partitions = if store.is_empty() || store.dim() == 0 {
+            0
+        } else {
+            partitions.max(1).min(store.len())
+        };
+        self.centroids.len() == expected_partitions
             && self.dim == store.dim()
             && self.len() == store.len()
             && self.fingerprint == store_fingerprint(store)
@@ -169,7 +178,9 @@ impl TierBPartitionedIndex {
 
     pub fn save_to_disk(&self, path: &Path) -> AceResult<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         // PID alone collides when two threads of the same process save at once, which turns a
         // cache write into a truncated file read by whichever thread loads it next.
@@ -182,46 +193,106 @@ impl TierBPartitionedIndex {
             TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let tmp_path = path.with_file_name(tmp_name);
-        {
-            let file = std::fs::File::create(&tmp_path)?;
-            let mut f = BufWriter::with_capacity(256 * 1024, file);
-            f.write_all(ANN_MAGIC)?;
-            f.write_all(&(self.dim as u32).to_le_bytes())?;
-            f.write_all(&(self.centroids.len() as u32).to_le_bytes())?;
-            f.write_all(&self.fingerprint.to_le_bytes())?;
-            for (cent, bucket) in self.centroids.iter().zip(self.buckets.iter()) {
-                for &v in cent {
-                    f.write_all(&v.to_le_bytes())?;
-                }
-                f.write_all(&(bucket.len() as u32).to_le_bytes())?;
-                for (cid, bits) in bucket {
-                    f.write_all(&cid.to_le_bytes())?;
-                    for &b in bits {
-                        f.write_all(&b.to_le_bytes())?;
+        let write_result = (|| -> AceResult<()> {
+            {
+                let file = std::fs::File::create(&tmp_path)?;
+                let mut f = BufWriter::with_capacity(256 * 1024, file);
+                f.write_all(ANN_MAGIC)?;
+                f.write_all(&(self.dim as u32).to_le_bytes())?;
+                f.write_all(&(self.centroids.len() as u32).to_le_bytes())?;
+                f.write_all(&self.fingerprint.to_le_bytes())?;
+                for (cent, bucket) in self.centroids.iter().zip(self.buckets.iter()) {
+                    for &v in cent {
+                        f.write_all(&v.to_le_bytes())?;
+                    }
+                    f.write_all(&(bucket.len() as u32).to_le_bytes())?;
+                    for (cid, bits) in bucket {
+                        f.write_all(&cid.to_le_bytes())?;
+                        for &b in bits {
+                            f.write_all(&b.to_le_bytes())?;
+                        }
                     }
                 }
+                f.flush()?;
             }
-            f.flush()?;
+            // `rename` refuses to replace an existing file on Windows. The error was swallowed
+            // at the call site, so the old index stayed in place, the `.tmp.<pid>` file leaked,
+            // and every launch rebuilt k-means for nothing.
+            #[cfg(windows)]
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        // A write or rename that fails used to leak the partial temp file next to the index,
+        // and every retry left another one behind (disk-full runs made the leak worse).
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
-        // `rename` refuses to replace an existing file on Windows. The error was swallowed at
-        // the call site, so the old index stayed in place, the `.tmp.<pid>` file leaked, and
-        // every launch rebuilt k-means for nothing.
-        #[cfg(windows)]
-        if path.exists() {
-            std::fs::remove_file(path)?;
-        }
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
+        write_result
     }
 
     pub fn load_from_disk(path: &Path, probe: usize) -> AceResult<Self> {
+        let read_u16 = |data: &[u8], pos: usize| -> AceResult<u16> {
+            let slice = data
+                .get(pos..pos + 2)
+                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let arr: [u8; 2] = slice
+                .try_into()
+                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            Ok(u16::from_le_bytes(arr))
+        };
+        let read_u32 = |data: &[u8], pos: usize| -> AceResult<u32> {
+            let slice = data
+                .get(pos..pos + 4)
+                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let arr: [u8; 4] = slice
+                .try_into()
+                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            Ok(u32::from_le_bytes(arr))
+        };
+        let read_u64 = |data: &[u8], pos: usize| -> AceResult<u64> {
+            let slice = data
+                .get(pos..pos + 8)
+                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let arr: [u8; 8] = slice
+                .try_into()
+                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            Ok(u64::from_le_bytes(arr))
+        };
+        let read_i64 = |data: &[u8], pos: usize| -> AceResult<i64> {
+            let slice = data
+                .get(pos..pos + 8)
+                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let arr: [u8; 8] = slice
+                .try_into()
+                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            Ok(i64::from_le_bytes(arr))
+        };
+        let read_f32 = |data: &[u8], pos: usize| -> AceResult<f32> {
+            let slice = data
+                .get(pos..pos + 4)
+                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let arr: [u8; 4] = slice
+                .try_into()
+                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let v = f32::from_le_bytes(arr);
+            if !v.is_finite() {
+                return Err(AceError::Storage(
+                    "Corrupt Tier B ANN centroid (non-finite float)".into(),
+                ));
+            }
+            Ok(v)
+        };
+
         let data = std::fs::read(path)?;
         if data.len() < 24 || &data[0..8] != ANN_MAGIC {
             return Err(AceError::Storage("Invalid Tier B ANN header".into()));
         }
-        let dim = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-        let k = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        let fingerprint = u64::from_le_bytes(data[16..24].try_into().unwrap());
+        let dim = read_u32(&data, 8)? as usize;
+        let k = read_u32(&data, 12)? as usize;
+        let fingerprint = read_u64(&data, 16)?;
         let mut pos = 24usize;
 
         let cent_bytes = dim
@@ -254,11 +325,11 @@ impl TierBPartitionedIndex {
             }
             let mut cent = Vec::with_capacity(dim);
             for _ in 0..dim {
-                let v = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+                let v = read_f32(&data, pos)?;
                 cent.push(v);
                 pos += 4;
             }
-            let b_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let b_len = read_u32(&data, pos)? as usize;
             pos += 4;
             let bucket_bytes = b_len
                 .checked_mul(item_bytes)
@@ -271,11 +342,16 @@ impl TierBPartitionedIndex {
             }
             let mut bucket = Vec::with_capacity(b_len);
             for _ in 0..b_len {
-                let cid = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                let cid = read_i64(&data, pos)?;
                 pos += 8;
                 let mut bits = Vec::with_capacity(dim);
                 for _ in 0..dim {
-                    let b = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap());
+                    let b = read_u16(&data, pos)?;
+                    if !f16::from_bits(b).to_f32().is_finite() {
+                        return Err(AceError::Storage(
+                            "Corrupt Tier B ANN vector (non-finite f16)".into(),
+                        ));
+                    }
                     bits.push(b);
                     pos += 2;
                 }
@@ -321,7 +397,7 @@ impl TierBPartitionedIndex {
                 (idx, dot)
             })
             .collect();
-        cent_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        cent_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut hits = Vec::new();
         for (probe_pos, &(bucket_idx, _)) in cent_scores.iter().enumerate() {
@@ -334,7 +410,12 @@ impl TierBPartitionedIndex {
                 break;
             }
         }
-        hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        hits.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                // Duplicate chunks score identically; tie-break by chunk id so the reply
+                // does not depend on the order the snapshot was loaded in.
+                .then_with(|| a.0.cmp(&b.0))
+        });
         hits.truncate(k);
         hits
     }
@@ -504,7 +585,21 @@ pub fn open_vector_index(
     cfg: &ace_core::config::AceConfig,
     tier_b_path: &Path,
 ) -> TierState {
-    let backlog = store.outbox_pending_count().unwrap_or(0);
+    let backlog = match store.outbox_pending_count() {
+        Ok(n) => n,
+        Err(e) => {
+            // An unreadable queue is not an empty one: without the count the outbox
+            // degradation check cannot run, so serve Tier A and say why instead of
+            // pretending the backlog is zero.
+            return TierState {
+                index: VectorIndex::TierA(mem_store),
+                rebuild_rx: None,
+                degraded_reason: Some(format!(
+                    "could not read the outbox backlog ({e:#}); serving Tier A until it can be checked"
+                )),
+            };
+        }
+    };
     if backlog > cfg.storage_tier.outbox_degrade_threshold {
         return TierState {
             index: VectorIndex::TierA(mem_store),
@@ -611,6 +706,41 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_file);
     }
 
+    /// A failed save must not leave its temporary file behind. A write that fails partway
+    /// (disk full) or a rename that fails used to leak a partial `ann_tier_b.bin.tmp.*` next
+    /// to the index, and every retry leaked another one.
+    #[test]
+    fn test_a_failed_save_leaves_no_temporary_index_file() {
+        let mut store = MemoryVectorStore::new(4);
+        store.upsert_f32(1, &[1.0, 0.0, 0.0, 0.0]);
+        let idx = TierBPartitionedIndex::build_from_store(&store, 1, 1);
+        let dir = std::env::temp_dir().join(format!(
+            "ace_ann_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("ann_tier_b.bin");
+        // A directory at the destination makes the final rename (or the Windows pre-delete)
+        // fail on every platform.
+        std::fs::create_dir(&target).unwrap();
+        assert!(idx.save_to_disk(&target).is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a failed save leaked temporary file(s): {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `matches_store` compared dim, len and fingerprint but not the partition count, so
     /// changing `storage_tier.tier_b_partitions` had no effect: the file built with the old
     /// `k` kept matching and was reused forever.
@@ -630,6 +760,39 @@ mod tests {
         assert!(
             !loaded.matches_store(&store, 4),
             "a different configured partition count must force a rebuild"
+        );
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    /// `build_from_store` clamps `k` to the vector count. When the configured partition count
+    /// exceeds that count, the saved index must still match: otherwise every open saw
+    /// `k != partitions`, served Tier A, and spawned another background rebuild forever.
+    #[test]
+    fn test_persisted_index_reuses_when_configured_partitions_exceed_the_vector_count() {
+        let mut store = MemoryVectorStore::new(4);
+        store.upsert_f32(1, &[1.0, 0.0, 0.0, 0.0]);
+        store.upsert_f32(2, &[0.0, 1.0, 0.0, 0.0]);
+        store.upsert_f32(3, &[0.0, 0.0, 1.0, 0.0]);
+        let idx = TierBPartitionedIndex::build_from_store(&store, 8, 2);
+        assert_eq!(idx.centroids.len(), 3, "k must clamp to the vector count");
+        let tmp_file = std::env::temp_dir().join(format!(
+            "test_ann_clamped_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        idx.save_to_disk(&tmp_file).unwrap();
+        let loaded = TierBPartitionedIndex::load_from_disk(&tmp_file, 2).unwrap();
+
+        assert!(
+            loaded.matches_store(&store, 8),
+            "an index whose k was clamped to n must be reused for the same config"
+        );
+        assert!(
+            !loaded.matches_store(&store, 2),
+            "a genuinely different partition count still requires a rebuild"
         );
         let _ = std::fs::remove_file(&tmp_file);
     }
@@ -677,6 +840,19 @@ mod tests {
         std::fs::write(&tmp_file, b"ACEANNB1\x04\x00\x00\x00\x00\x00\x00\x00").unwrap();
         assert!(TierBPartitionedIndex::load_from_disk(&tmp_file, 1).is_err());
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    /// Same tie as Tier A: duplicate vectors land in one bucket with equal scores, so the
+    /// reply order must come from chunk id rather than the order they were indexed in.
+    #[test]
+    fn test_equal_scoring_tier_b_hits_tie_break_by_chunk_id() {
+        let mut store = MemoryVectorStore::new(4);
+        assert!(store.upsert_f32(20, &[1.0, 0.0, 0.0, 0.0]));
+        assert!(store.upsert_f32(10, &[1.0, 0.0, 0.0, 0.0]));
+        let idx = TierBPartitionedIndex::build_from_store(&store, 1, 1);
+        let hits = idx.search_top_k(&[1.0, 0.0, 0.0, 0.0], 2);
+        let ids: Vec<i64> = hits.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![10, 20]);
     }
 
     #[test]
@@ -855,6 +1031,36 @@ mod tests {
             store.get_meta(STORAGE_TIER_META_KEY).unwrap().as_deref(),
             Some("tier_b")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An outbox count that cannot be read is not "zero backlog". Serving Tier B from a
+    /// database whose queue state is unknown would violate PRD 4.15's degradation guarantee
+    /// (a backlogged outbox must force Tier A), so the failure degrades with a reason.
+    #[test]
+    fn test_an_unreadable_outbox_backlog_degrades_instead_of_serving_tier_b() {
+        let dir = tier_test_dir("outbox_unreadable");
+        let store = SqliteStore::open(&dir.join("index.db")).unwrap();
+        let tier_b_path = dir.join("ann_tier_b.bin");
+        let cfg = tier_cfg(4, 5000);
+        let idx = TierBPartitionedIndex::build_from_store(&vectors(8, 4), 4, 2);
+        idx.save_to_disk(&tier_b_path).unwrap();
+        store.set_meta(STORAGE_TIER_META_KEY, "tier_b").unwrap();
+        store
+            .conn()
+            .execute_batch("DROP TABLE outbox_events")
+            .unwrap();
+
+        let state = open_vector_index(&store, vectors(8, 4), &cfg, &tier_b_path);
+        assert!(
+            matches!(state.index, VectorIndex::TierA(_)),
+            "an unreadable outbox must not be treated as an empty one"
+        );
+        let reason = state
+            .degraded_reason
+            .expect("the degradation must be explained");
+        assert!(reason.contains("outbox"), "got {reason}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

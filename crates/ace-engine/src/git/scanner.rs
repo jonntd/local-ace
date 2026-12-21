@@ -270,6 +270,16 @@ pub fn scan_git_history(
         .map_err(|e| AceError::Storage(e.to_string()))?;
     tx.execute("DELETE FROM git_cochange", [])
         .map_err(|e| AceError::Storage(e.to_string()))?;
+    // Decisions are rebuilt from scratch alongside co-change. Only commits still reachable
+    // from HEAD and inside `max_commits_scan` are re-inserted below; without this delete,
+    // rows from rewritten history (amend/rebase/reset) or from a previously larger scan
+    // window stayed forever, even though the fingerprint comment promises a rule change
+    // re-derives every stored decision. The link table is cleared first so the result does
+    // not depend on `PRAGMA foreign_keys` being on for this connection.
+    tx.execute("DELETE FROM git_decision_files", [])
+        .map_err(|e| AceError::Storage(e.to_string()))?;
+    tx.execute("DELETE FROM git_decisions", [])
+        .map_err(|e| AceError::Storage(e.to_string()))?;
 
     let walk = repo
         .rev_walk([head_id])
@@ -294,11 +304,21 @@ pub fn scan_git_history(
         let Ok(new_tree) = commit.tree() else {
             continue;
         };
-        let old_tree = commit
-            .parent_ids()
-            .next()
-            .and_then(|pid| repo.find_commit(pid).ok())
-            .and_then(|parent| parent.tree().ok());
+        // Distinguish a true root commit (no parents) from a shallow-clone boundary whose
+        // parent object is absent. Diffing the boundary against an empty tree would treat
+        // every file in the repository as touched by that commit.
+        let old_tree = match commit.parent_ids().next() {
+            None => None,
+            Some(pid) => {
+                let Ok(parent) = repo.find_commit(pid) else {
+                    continue;
+                };
+                let Ok(tree) = parent.tree() else {
+                    continue;
+                };
+                Some(tree)
+            }
+        };
 
         let mut files: Vec<String> = Vec::new();
         let mut overflow = false;
@@ -313,11 +333,13 @@ pub fn scan_git_history(
             tracing::warn!("tree diff failed for {}: {}", hash, e);
             continue;
         }
-        if overflow {
-            // Too large to be a meaningful co-change signal; still usable for decisions.
-            files.clear();
-        }
-
+        // `overflow` only suppresses the co-change pairs below: the commit is too large to be
+        // a meaningful co-change signal, but its decision still belongs to the paths
+        // collected so far and must stay linked in `git_decision_files`.
+        // Deduplicate paths (non-UTF-8 names can collapse under `from_utf8_lossy`) so we never
+        // emit `(a, a)` self-cochange pairs.
+        files.sort();
+        files.dedup();
         report.commits_scanned += 1;
 
         if let Some(dtype) = classify_decision(&subject) {
@@ -337,7 +359,7 @@ pub fn scan_git_history(
             report.decisions_recorded += 1;
         }
 
-        if files.len() >= 2 && files.len() <= cfg.max_files_per_cochange_commit {
+        if !overflow && files.len() >= 2 && files.len() <= cfg.max_files_per_cochange_commit {
             let age_secs = (now_secs - ts as f64).max(0.0);
             let decay = 0.5f64.powf(age_secs / half_life_secs);
             for i in 0..files.len() {
@@ -398,17 +420,28 @@ pub fn scan_git_history(
     Ok(report)
 }
 
+/// A tree nested deeper than this is pathological (git itself refuses paths over 4096
+/// bytes), and the recursive walkers below would grow one stack frame per level. Cap
+/// the depth and treat the commit like the other overflow case: decisions stay usable,
+/// the co-change signal is dropped.
+const MAX_TREE_DEPTH: usize = 512;
+
 /// Collects repo-relative paths that differ between two trees.
 ///
 /// Recursing manually instead of using `gix`'s diff machinery keeps the dependency surface
 /// small and gives exactly what the scanner needs: a path list, no hunks.
-fn collect_tree_files(
+fn collect_tree_files_depth(
     repo: &gix::Repository,
     tree: &gix::Tree,
     prefix: &str,
     out: &mut Vec<String>,
     overflow: &mut bool,
+    depth: usize,
 ) -> AceResult<()> {
+    if depth > MAX_TREE_DEPTH {
+        *overflow = true;
+        return Ok(());
+    }
     for entry in tree.iter() {
         let Ok(entry) = entry else { continue };
         if out.len() >= MAX_PATHS_PER_COMMIT {
@@ -416,9 +449,21 @@ fn collect_tree_files(
             return Ok(());
         }
         let path = format!("{}{}", prefix, String::from_utf8_lossy(entry.filename()));
+        if entry.mode().is_commit() {
+            // A gitlink names a commit in another repository; it is not a file in this
+            // one and never has content to co-change.
+            continue;
+        }
         if entry.mode().is_tree() {
             if let Ok(sub) = repo.find_tree(entry.oid().to_owned()) {
-                collect_tree_files(repo, &sub, &format!("{}/", path), out, overflow)?;
+                collect_tree_files_depth(
+                    repo,
+                    &sub,
+                    &format!("{}/", path),
+                    out,
+                    overflow,
+                    depth + 1,
+                )?;
             }
         } else {
             out.push(path);
@@ -435,13 +480,33 @@ fn walk_tree(
     out: &mut Vec<String>,
     overflow: &mut bool,
 ) -> AceResult<()> {
-    let mut old_entries: HashMap<Vec<u8>, (gix::ObjectId, bool)> = HashMap::new();
+    walk_tree_depth(repo, old, new, prefix, out, overflow, 0)
+}
+
+fn walk_tree_depth(
+    repo: &gix::Repository,
+    old: Option<&gix::Tree>,
+    new: &gix::Tree,
+    prefix: &str,
+    out: &mut Vec<String>,
+    overflow: &mut bool,
+    depth: usize,
+) -> AceResult<()> {
+    if depth > MAX_TREE_DEPTH {
+        *overflow = true;
+        return Ok(());
+    }
+    let mut old_entries: HashMap<Vec<u8>, (gix::ObjectId, gix::objs::tree::EntryMode)> =
+        HashMap::new();
     if let Some(old_tree) = old {
         for entry in old_tree.iter() {
             let Ok(entry) = entry else { continue };
+            if entry.mode().is_commit() {
+                continue;
+            }
             old_entries.insert(
                 entry.filename().to_vec(),
-                (entry.oid().to_owned(), entry.mode().is_tree()),
+                (entry.oid().to_owned(), entry.mode()),
             );
         }
     }
@@ -452,11 +517,16 @@ fn walk_tree(
             *overflow = true;
             return Ok(());
         }
+        if entry.mode().is_commit() {
+            // Submodule pointer, not a file: recording it made a submodule path show up
+            // as a co-change "file" pair member and in `git_decision_files`.
+            continue;
+        }
         let name = entry.filename().to_vec();
         let oid = entry.oid().to_owned();
         let old_entry = old_entries.remove(&name);
         let old_oid = old_entry.map(|(o, _)| o);
-        let old_was_tree = old_entry.is_some_and(|(_, is_tree)| is_tree);
+        let old_was_tree = old_entry.is_some_and(|(_, mode)| mode.is_tree());
         let changed = old_oid.as_ref() != Some(&oid);
         let path = format!("{}{}", prefix, String::from_utf8_lossy(&name));
 
@@ -470,19 +540,27 @@ fn walk_tree(
                 } else {
                     None
                 };
-                walk_tree(
+                walk_tree_depth(
                     repo,
                     old_sub.as_ref(),
                     &new_sub,
                     &format!("{}/", path),
                     out,
                     overflow,
+                    depth + 1,
                 )?;
             }
         } else if changed {
             if old_was_tree {
                 if let Some(old_sub) = old_oid.and_then(|o| repo.find_tree(o).ok()) {
-                    collect_tree_files(repo, &old_sub, &format!("{}/", path), out, overflow)?;
+                    collect_tree_files_depth(
+                        repo,
+                        &old_sub,
+                        &format!("{}/", path),
+                        out,
+                        overflow,
+                        depth + 1,
+                    )?;
                 }
             }
             if out.len() >= MAX_PATHS_PER_COMMIT {
@@ -494,15 +572,22 @@ fn walk_tree(
     }
 
     // Anything left in the old tree no longer exists in the new one.
-    for (name, (oid, is_tree)) in old_entries {
+    for (name, (oid, mode)) in old_entries {
         if out.len() >= MAX_PATHS_PER_COMMIT {
             *overflow = true;
             return Ok(());
         }
         let path = format!("{}{}", prefix, String::from_utf8_lossy(&name));
-        if is_tree {
+        if mode.is_tree() {
             if let Ok(old_sub) = repo.find_tree(oid) {
-                collect_tree_files(repo, &old_sub, &format!("{}/", path), out, overflow)?;
+                collect_tree_files_depth(
+                    repo,
+                    &old_sub,
+                    &format!("{}/", path),
+                    out,
+                    overflow,
+                    depth + 1,
+                )?;
             }
         } else {
             out.push(path);
@@ -644,6 +729,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A commit touching more paths than MAX_PATHS_PER_COMMIT drops co-change pairs (noise),
+    /// but its decision still belongs to the files it touched; clearing `files` wholesale
+    /// left `git_decision_files` empty so no reader could surface that decision.
+    #[test]
+    fn test_an_overflowing_commit_keeps_its_decision_file_links() {
+        let dir = std::env::temp_dir().join(format!(
+            "ace_git_overflow_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        };
+        let built = (|| {
+            git(&["init", "-q"])?;
+            git(&["config", "user.email", "t@example.com"])?;
+            git(&["config", "user.name", "t"])?;
+            for i in 0..(MAX_PATHS_PER_COMMIT + 1) {
+                std::fs::write(dir.join(format!("src/f{i:04}.rs")), "pub fn x() {}\n").ok()?;
+            }
+            git(&["add", "-A"])?;
+            git(&["commit", "-q", "-m", "fix: mass change"])?;
+            Some(())
+        })();
+        if built.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
+        let rep = scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
+        assert!(rep.decisions_recorded >= 1, "the commit must be classified");
+        let linked: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM git_decision_files df
+                   JOIN git_decisions d ON d.commit_hash = df.commit_hash
+                  WHERE d.subject = 'fix: mass change'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            linked, MAX_PATHS_PER_COMMIT as i64,
+            "an overflowed commit must still link its collected paths to the decision"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The fixture repository is built with the `git` CLI. That is fine here: the ban on
     /// subprocesses applies to the shipped library, and using git itself keeps the fixture
     /// honest (a `gix`-built repo could share a bug with the `gix`-based reader).
@@ -715,6 +858,52 @@ mod tests {
         assert_eq!(files, 2, "the diff must name both changed files");
 
         assert!(current_head(&dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rescan rebuilds the derived history tables, just like `git_cochange`. Decisions
+    /// whose commits are no longer reachable from HEAD (amend, rebase, `reset --hard`) or
+    /// that fell out of `max_commits_scan` must not linger forever, and their
+    /// `git_decision_files` links must go with them.
+    #[test]
+    fn test_a_rescan_drops_decisions_from_commits_no_longer_in_history() {
+        let Some(dir) = git_repo("stale_decisions") else {
+            eprintln!("git unavailable, skipping");
+            return;
+        };
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .expect("git command failed")
+        };
+        let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
+        scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
+        let before: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM git_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 1, "the `fix:` commit must be recorded");
+
+        // Drop the `fix:` commit from the branch history; HEAD moves, so the next scan runs.
+        assert!(git(&["reset", "--hard", "HEAD~1"]).status.success());
+        let report = scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
+        assert!(!report.skipped, "a moved HEAD must trigger a rescan");
+
+        let after: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM git_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            after, 0,
+            "decisions from commits no longer in history must be dropped"
+        );
+        let links: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM git_decision_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(links, 0, "their file links must be dropped too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -990,6 +1179,136 @@ mod tests {
             store.get_meta(GIT_FINGERPRINT_KEY).unwrap().as_deref(),
             Some(scan_fingerprint(&GitConfig::default()).as_str())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A gitlink (submodule pointer) names a commit in another repository; it is not a
+    /// file in this one. Recording it made `vendor/lib` show up as a decision file and
+    /// as a member of co-change pairs.
+    #[test]
+    fn test_a_gitlink_is_never_recorded_as_a_file_or_a_cochange_member() {
+        let Some(dir) = git_repo("gitlink") else {
+            eprintln!("git unavailable, skipping");
+            return;
+        };
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .expect("git command failed")
+        };
+        // Bump the submodule pointer alongside two real changes, so a naive walker
+        // would see three "files" and pair the gitlink with both of them.
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},vendor/lib"),
+        ])
+        .status
+        .success());
+        std::fs::write(dir.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
+        assert!(git(&["add", "src/a.rs", "src/b.rs"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "fix: bump vendor"])
+            .status
+            .success());
+
+        let mut store = SqliteStore::open(&dir.join(".local-ace").join("index.db")).unwrap();
+        scan_git_history(&mut store, &dir, &GitConfig::default()).unwrap();
+
+        let mut stmt = store
+            .conn()
+            .prepare(
+                "SELECT rel_path FROM git_decision_files
+                 WHERE commit_hash = (SELECT commit_hash FROM git_decisions
+                                      WHERE subject = 'fix: bump vendor')
+                 ORDER BY rel_path",
+            )
+            .unwrap();
+        let files: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            files,
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+            "the gitlink must not be recorded as a file"
+        );
+
+        let pairs: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM git_cochange
+                 WHERE file_a = 'vendor/lib' OR file_b = 'vendor/lib'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pairs, 0, "a path that is not a file must never pair");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tree nested past the recursion cap must trip the overflow flag instead of
+    /// growing one stack frame per level. The chain is written bottom-up as loose
+    /// objects: materialising 600 directories on disk would exceed PATH_MAX long
+    /// before the cap, and the fixture stays instant.
+    #[test]
+    fn test_a_tree_deeper_than_the_recursion_cap_overflows_instead_of_recursing() {
+        let Some(dir) = git_repo("deep_tree") else {
+            eprintln!("git unavailable, skipping");
+            return;
+        };
+        let repo = gix::open(&dir).unwrap();
+
+        let build_chain = |levels: usize| -> gix::ObjectId {
+            let blob = repo.write_blob("pub fn deep() {}\n").unwrap().detach();
+            let mut oid = repo
+                .write_object(gix::objs::Tree {
+                    entries: vec![gix::objs::tree::Entry {
+                        mode: gix::objs::tree::EntryKind::Blob.into(),
+                        filename: "f.rs".into(),
+                        oid: blob,
+                    }],
+                })
+                .unwrap()
+                .detach();
+            for _ in 0..levels {
+                oid = repo
+                    .write_object(gix::objs::Tree {
+                        entries: vec![gix::objs::tree::Entry {
+                            mode: gix::objs::tree::EntryKind::Tree.into(),
+                            filename: "d".into(),
+                            oid,
+                        }],
+                    })
+                    .unwrap()
+                    .detach();
+            }
+            oid
+        };
+
+        // Well under the cap: the file is reachable and nothing overflows.
+        let shallow = repo.find_tree(build_chain(100)).unwrap();
+        let mut files = Vec::new();
+        let mut overflow = false;
+        walk_tree(&repo, None, &shallow, "", &mut files, &mut overflow).unwrap();
+        assert!(!overflow);
+        assert_eq!(files, vec![format!("{}f.rs", "d/".repeat(100))]);
+
+        // Past the cap: overflow is flagged and no partial path list is returned.
+        let deep = repo.find_tree(build_chain(600)).unwrap();
+        let mut files = Vec::new();
+        let mut overflow = false;
+        walk_tree(&repo, None, &deep, "", &mut files, &mut overflow).unwrap();
+        assert!(overflow, "the deep chain must trip the cap, not the stack");
+        assert!(files.is_empty(), "got {files:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

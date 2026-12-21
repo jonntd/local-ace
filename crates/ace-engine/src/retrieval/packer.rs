@@ -178,9 +178,12 @@ pub fn format_full(
                 continue;
             }
             // The first block is always emitted -- an empty reply is worse than a cut
-            // one -- but it still has to fit. A single 40-line function can cost more
+            // one -- but its *body* still has to fit. A single 40-line function can cost more
             // than the whole budget, and emitting it whole used to overrun the promise
-            // by 50+ tokens with no way for the caller to know.
+            // by 50+ tokens with no way for the caller to know. The heading is the one
+            // unconditional part: it is what makes the reply identifiable, and dropping it
+            // would leave the caller holding lines of source with no file or line number.
+            // So `budget == 0` yields the heading alone, which is the floor of this function.
             let trimmed = fit_first_block(&heading, &b.content, block_budget.saturating_sub(used));
             *count += 1;
             used += estimate_tokens(&trimmed);
@@ -202,6 +205,7 @@ pub fn format_full(
     if !overflow_peek.is_empty() {
         let mut section = String::from("\n=== More Matches (peek) ===\n");
         let mut overflow_used = used + estimate_tokens(&section);
+        let mut listed = 0usize;
         for line in overflow_peek {
             let cost = estimate_tokens(&line) + 1;
             if overflow_used + cost > max_tokens {
@@ -210,9 +214,13 @@ pub fn format_full(
             overflow_used += cost;
             section.push_str(&line);
             section.push('\n');
+            listed += 1;
         }
-        // Only print the heading if at least one entry fit under it.
-        if section.lines().count() > 1 {
+        // Count entries, not lines. The heading alone contributes two lines to `lines()`
+        // (the leading `\n` reads as an empty first line), so the old `count() > 1` test was
+        // true even when every entry had been rejected by the budget -- and the reply grew an
+        // empty "More Matches" section that claimed to list something.
+        if listed > 0 {
             overflow_section = section;
         }
     }
@@ -365,7 +373,28 @@ fn finish_block(
         block.start_line = *first;
         block.end_line = *last;
     }
-    block.content = lines.into_values().collect::<Vec<_>>().join("\n");
+    // A merge can span a hole: two chunks whose ranges sit within `MERGE_GAP_LINES` but
+    // do not touch (the lines between belong to no hit). `join("\n")` used to splice the
+    // neighbours together, so the block read as contiguous source with up to five lines
+    // silently missing while its header claimed the full range. Mark the hole: the
+    // caller can fetch the real lines by id, but cannot detect a fabrication.
+    let mut content = String::new();
+    let mut prev: Option<u32> = None;
+    for (no, line) in &lines {
+        if let Some(p) = prev {
+            if *no > p + 1 {
+                content.push_str(&format!(
+                    "... (lines {}-{} elided between merged chunks) ...\n",
+                    p + 1,
+                    no - 1
+                ));
+            }
+        }
+        content.push_str(line);
+        content.push('\n');
+        prev = Some(*no);
+    }
+    block.content = content.trim_end_matches('\n').to_string();
     block
 }
 
@@ -417,6 +446,28 @@ mod tests {
             merge_blocks(&far, MERGE_GAP_LINES).len(),
             2,
             "gap of 6 lines does not"
+        );
+    }
+
+    /// A merge can span un-indexed lines: chunks 1-2 and 7-8 merge into one block whose
+    /// header claims the range 1-8, but lines 3-6 belong to neither chunk. The old
+    /// `join("\n")` spliced `b` straight onto `g`, presenting a contiguous-looking
+    /// fabrication of the file while claiming the full range.
+    #[test]
+    fn test_a_merged_block_marks_the_lines_it_skipped() {
+        let hits = vec![hit(1, 1, 2, "a\nb", 0.5), hit(1, 7, 8, "g\nh", 0.4)];
+        let blocks = merge_blocks(&hits, MERGE_GAP_LINES);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start_line, blocks[0].end_line), (1, 8));
+        assert_eq!(
+            blocks[0].content,
+            "a\nb\n... (lines 3-6 elided between merged chunks) ...\ng\nh"
+        );
+
+        let out = format_full(&hits, "hybrid", 4_000, 3, false, None);
+        assert!(
+            out.contains("elided between merged chunks"),
+            "the rendered reply must mark the hole: {out}"
         );
     }
 
@@ -536,6 +587,26 @@ mod tests {
         assert!(
             text.contains("1 blocks / 2 chunks"),
             "a trimmed block must still report both members: {text}"
+        );
+    }
+
+    /// The heading counts as two lines on its own (the leading `\n` reads as an empty first
+    /// line), so the old `section.lines().count() > 1` guard was true even when every entry had
+    /// been rejected -- and the reply grew a "More Matches" section that listed nothing.
+    #[test]
+    fn test_an_overflow_heading_is_omitted_when_no_entry_fits() {
+        // Different files, so `merge_blocks` keeps them as two blocks and the second one has
+        // somewhere to overflow to.
+        let hits = vec![
+            hit(1, 1, 2, "fn a() {}", 1.0),
+            hit(2, 1, 2, "fn b() {}", 0.9),
+        ];
+        // A budget below `OVERFLOW_RESERVE_TOKENS` leaves the first block as a heading only and
+        // no room at all for the overflow index.
+        let out = format_full(&hits, "hybrid", 10, 3, false, None);
+        assert!(
+            !out.contains("More Matches"),
+            "an empty overflow index must not print its heading:\n{out}"
         );
     }
 }
