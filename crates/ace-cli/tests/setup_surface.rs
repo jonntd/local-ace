@@ -5,7 +5,10 @@
 //! and proceed, accepting `--root /tmp` and scattering config files into system
 //! directories that nothing would ever clean up.
 
+// Only the #[cfg(unix)] tests below use these; ungated, Windows clippy flags them.
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 /// A forbidden root must be refused before anything is written. `/tmp` doubles as the
