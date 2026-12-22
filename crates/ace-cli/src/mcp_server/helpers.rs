@@ -405,6 +405,17 @@ fn emit_outline(
     }
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct CallerEdgeKey {
+    src_file: String,
+    call_line: u32,
+    dst_file: Option<String>,
+    dst_symbol: String,
+    edge_kind: String,
+    source: String,
+    src_symbol: Option<String>,
+}
+
 /// Direct callers of `symbol`, walking up to `depth` levels.
 ///
 /// `file_hint` only pins down the starting definition; each further hop is scoped to the file
@@ -419,7 +430,7 @@ pub(super) fn collect_callers(
     let mut out: Vec<(usize, ace_core::model::EdgeRecord)> = Vec::new();
     // Keyed on the callee too, not just the call site: two different calls written on one line
     // (`a(); b();`) share a `call_line`, and the old key silently dropped the second one.
-    let mut seen: HashSet<(String, u32, Option<String>, String, String, String)> = HashSet::new();
+    let mut seen: HashSet<CallerEdgeKey> = HashSet::new();
     let mut visited_nodes: HashSet<(String, Option<String>)> = HashSet::new();
     let mut truncated = false;
     let initial = (symbol.to_string(), file_hint.map(str::to_string));
@@ -434,14 +445,15 @@ pub(super) fn collect_callers(
                 truncated = true;
             }
             for edge in callers {
-                let key = (
-                    edge.src_file_path.clone(),
-                    edge.call_line,
-                    edge.dst_file_path.clone(),
-                    edge.dst_symbol_name.clone(),
-                    edge.edge_kind.clone(),
-                    edge.source.clone(),
-                );
+                let key = CallerEdgeKey {
+                    src_file: edge.src_file_path.clone(),
+                    call_line: edge.call_line,
+                    dst_file: edge.dst_file_path.clone(),
+                    dst_symbol: edge.dst_symbol_name.clone(),
+                    edge_kind: edge.edge_kind.clone(),
+                    source: edge.source.clone(),
+                    src_symbol: edge.src_symbol_name.clone(),
+                };
                 if !seen.insert(key) {
                     continue;
                 }

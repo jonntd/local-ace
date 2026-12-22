@@ -878,6 +878,22 @@ fn test_unresolved_name_matches_do_not_extend_the_two_hop_walk() {
     );
 }
 
+/// `initialize` advertised a hardcoded `"0.2.2"` after the crate was bumped to 0.2.3, so
+/// every client recorded a version the binary is not. The field must track the package.
+#[test]
+fn test_initialize_reports_the_crate_version() {
+    let dir = workspace("version");
+    let mut s = Server::start(&dir);
+    let init = s.request("initialize", json!({}));
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "serverInfo.version must match the crate version: {init}"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// MCP only allows a server to issue `roots/list` to a client that declared the `roots`
 /// capability. A `list_changed` notification from a client that never declared it used to
 /// make the server emit a `roots/list` request anyway, desynchronising the request/response

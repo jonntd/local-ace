@@ -1235,3 +1235,45 @@ fn test_a_non_ascii_commit_hash_is_rendered_without_panicking() {
     drop(sess);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two different callers on one line share `call_line` and the callee. `collect_callers`
+/// keyed its dedupe set without the caller symbol, so the second call site was silently
+/// dropped from `ace_find_references` even though the reply lists the caller symbol.
+#[test]
+fn test_two_callers_on_the_same_line_both_appear_in_find_references() {
+    let dir = std::env::temp_dir().join(format!(
+        "ace_mcp_same_line_callers_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    std::fs::write(
+        dir.join("src/a.rs"),
+        "pub fn target() -> i32 { 1 }\npub fn first() -> i32 { target() } pub fn second() -> i32 { target() }\n",
+    )
+    .unwrap();
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut sess = WorkspaceSession::open(dir.clone(), &rt).unwrap();
+    let (text, err) = sess.dispatch_tool(
+        "ace_find_references",
+        &json!({ "symbol": "target", "direction": "callers" }),
+        &rt,
+    );
+    assert!(!err, "find_references failed: {text}");
+    assert!(text.contains("@callers: 2 resolved"), "got {text}");
+    assert!(text.contains("in first"), "got {text}");
+    assert!(text.contains("in second"), "got {text}");
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}

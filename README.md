@@ -167,6 +167,21 @@ local-ace setup --root /path/to/repo --uninstall
 |---|---|---|---|
 | `action` | `string` | 否 | 传入 `"sync_now"` 可立即执行增量对账、Git 扫描并刷新向量快照与缓存 |
 
+### 4.6 如何在聊天中触发 MCP（可直接复制的提示词）
+
+完成 `local-ace setup --root /path/to/repo --enforce-tools` 并重启 AI 客户端后，日常提问时客户端会自动调用 MCP；如需**强制指定**使用 `local-ace`，可在对话中直接点名工具：
+
+| 场景 | 可直接复制的提示词 |
+|---|---|
+| 确认已连上 | `查一下 ace_workspace_status` |
+| 搜代码逻辑 | `用 ace_codebase_search 帮我找一下登录鉴权是在哪里处理的` |
+| 看文件结构 / 读函数体 | `用 ace_symbol_outline 看一下 src/main.rs 里有哪些函数` |
+| 查谁调用了某个函数 | `用 ace_find_references 查一下 find_callers 被哪些地方调用了，顺便看下最近的修改历史` |
+| 改文件前看关联模块 | `用 ace_related_files 看看和 src/storage/sqlite.rs 关联最紧的文件` |
+| 切分支后手动刷新索引 | `用 ace_workspace_status 执行 sync_now 刷新索引` |
+
+> **说明**：`local-ace serve` 启动时**会自动建索引并扫描 Git 历史**，运行期间修改文件也会自动增量更新，正常情况下**无需手动跑 `local-ace index`**。只有在超大仓库、或开启本地语义向量（首次需下载模型/生成向量）时，才建议先在终端手动执行一次 `local-ace index --root .`（避免客户端启动超时）；如果索引正在构建中，MCP 会先返回 `[ERR_INDEX_BUILDING]`。
+
 ---
 
 ## 5. 配置与环境变量

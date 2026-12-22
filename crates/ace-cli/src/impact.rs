@@ -111,7 +111,12 @@ pub fn compute_impact(
             continue;
         }
         let key = (name.to_string(), None);
-        if seen_seeds.insert(key) {
+        if !seen_seeds.contains(&key) {
+            if seeds.len() >= MAX_SEED_SYMBOLS {
+                truncated = true;
+                break;
+            }
+            seen_seeds.insert(key);
             seeds.push(ImpactSeed {
                 symbol: name.to_string(),
                 file: None,
@@ -174,6 +179,16 @@ pub fn compute_impact(
     })
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct HitKey {
+    caller_file: String,
+    caller_symbol: Option<String>,
+    call_line: u32,
+    target_symbol: String,
+    target_file: Option<String>,
+    source: String,
+}
+
 fn reverse_bfs(
     store: &SqliteStore,
     seeds: &[ImpactSeed],
@@ -183,7 +198,7 @@ fn reverse_bfs(
     // Queue entries: (symbol_name, optional_file_hint, hop_depth, weakest_confidence_so_far).
     let mut queue: VecDeque<(String, Option<String>, usize, f32)> = VecDeque::new();
     let mut visited_nodes: HashSet<(String, Option<String>)> = HashSet::new();
-    let mut seen_hits: HashSet<(String, u32, String)> = HashSet::new();
+    let mut seen_hits: HashSet<HitKey> = HashSet::new();
     let mut hits: Vec<ImpactHit> = Vec::new();
     let mut truncated = false;
 
@@ -202,11 +217,14 @@ fn reverse_bfs(
         for edge in callers {
             let next_depth = depth + 1;
             let edge_weakest = weakest.min(edge.confidence);
-            let hit_key = (
-                edge.src_file_path.clone(),
-                edge.call_line,
-                edge.dst_symbol_name.clone(),
-            );
+            let hit_key = HitKey {
+                caller_file: edge.src_file_path.clone(),
+                caller_symbol: edge.src_symbol_name.clone(),
+                call_line: edge.call_line,
+                target_symbol: edge.dst_symbol_name.clone(),
+                target_file: edge.dst_file_path.clone(),
+                source: edge.source.clone(),
+            };
             if !seen_hits.insert(hit_key) {
                 continue;
             }
@@ -257,6 +275,9 @@ fn reverse_bfs(
             .then_with(|| a.caller_file.cmp(&b.caller_file))
             .then_with(|| a.call_line.cmp(&b.call_line))
             .then_with(|| a.target_symbol.cmp(&b.target_symbol))
+            .then_with(|| a.caller_symbol.cmp(&b.caller_symbol))
+            .then_with(|| a.target_file.cmp(&b.target_file))
+            .then_with(|| a.source.cmp(&b.source))
     });
     Ok((hits, truncated))
 }
@@ -483,6 +504,55 @@ mod tests {
         assert_eq!(d2.map(|h| h.depth), Some(2));
         assert!(d2.is_some_and(|h| h.is_test));
         assert!(d2.is_some_and(|h| h.weakest_confidence <= h.confidence));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// Two different callers written on the same line (`fn first() { target() } fn second()
+    /// { target() }`) share `call_line` and the target symbol; the dedupe key omitted the
+    /// caller symbol and silently dropped the second call site.
+    #[test]
+    fn test_two_callers_on_the_same_line_are_both_reported() {
+        let ws = temp_workspace("same_line");
+        fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        fs::write(
+            ws.join("src/one_line.rs"),
+            "pub fn target() -> i32 { 1 }\npub fn first() -> i32 { target() } pub fn second() -> i32 { target() }\n",
+        )
+        .expect("write one_line.rs");
+
+        let db = ws.join("index.db");
+        let mut store = SqliteStore::open(&db).expect("open db");
+        let cfg = ace_core::config::AceConfig::default();
+        reconcile_workspace(&mut store, &ws, &cfg).expect("reconcile");
+
+        let report =
+            compute_impact(&store, &["target".to_string()], &[], 2).expect("compute impact");
+        let callers: Vec<&str> = report
+            .hits
+            .iter()
+            .filter_map(|h| h.caller_symbol.as_deref())
+            .collect();
+        assert!(callers.contains(&"first"), "got {callers:?}");
+        assert!(callers.contains(&"second"), "got {callers:?}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// The seed cap is documented in the truncation note and enforced for file-derived
+    /// seeds; symbol seeds passed with `--symbol` bypassed it entirely.
+    #[test]
+    fn test_more_symbol_seeds_than_the_cap_are_truncated() {
+        let ws = temp_workspace("seed_cap");
+        let db = ws.join("index.db");
+        let store = SqliteStore::open(&db).expect("open db");
+        let symbols: Vec<String> = (0..MAX_SEED_SYMBOLS + 5)
+            .map(|i| format!("sym_{i}"))
+            .collect();
+
+        let report = compute_impact(&store, &symbols, &[], 1).expect("compute impact");
+        assert_eq!(report.seeds.len(), MAX_SEED_SYMBOLS);
+        assert!(report.truncated);
 
         let _ = fs::remove_dir_all(&ws);
     }
