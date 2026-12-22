@@ -442,6 +442,23 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                     }
                 })
             }
+            // Modern (2026-07-28) clients probe with server/discover before initialize to
+            // pick a mutually supported protocol revision; without this arm they fall back
+            // to a legacy handshake that rejects our declared version.
+            "server/discover" => {
+                if id.is_none() {
+                    continue;
+                }
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "local-ace", "version": env!("CARGO_PKG_VERSION") }
+                    }
+                })
+            }
             "notifications/initialized" => {
                 if session.is_none() && client_supports_roots {
                     let req_id = next_server_req_id;
@@ -480,10 +497,17 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                 if id.is_none() {
                     continue;
                 }
+                // 2026-07-28 requires resultType on list/call results and ttlMs/cacheScope
+                // on list results; the tool schemas are static, so a short cache is safe.
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "tools": static_tool_schemas() }
+                    "result": {
+                        "resultType": "complete",
+                        "ttlMs": 60_000,
+                        "cacheScope": "private",
+                        "tools": static_tool_schemas()
+                    }
                 })
             }
             "tools/call" => {
@@ -505,6 +529,7 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
+                            "resultType": "complete",
                             "content": [{
                                 "type": "text",
                                 "text": format!(
@@ -554,6 +579,7 @@ pub fn run_stdio_server(explicit_root: Option<PathBuf>, allow_unmarked_root: boo
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
+                            "resultType": "complete",
                             "content": [{ "type": "text", "text": text }],
                             "isError": is_error
                         }

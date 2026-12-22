@@ -160,6 +160,56 @@ fn test_tool_list_is_the_static_five() {
 }
 
 #[test]
+fn test_modern_protocol_wire_fields_are_present() {
+    let dir = workspace("wire");
+    index(&dir);
+    let mut s = Server::start(&dir);
+
+    // 2026-07-28 clients probe with server/discover before initialize; without it,
+    // pin-mode clients refuse the connection and legacy fallbacks reject the version.
+    let disc = s.request("server/discover", json!({}));
+    let result = disc
+        .get("result")
+        .unwrap_or_else(|| panic!("no discover result: {disc}"));
+    assert_eq!(
+        result["supportedVersions"],
+        json!(["2026-07-28"]),
+        "got {disc}"
+    );
+    assert!(result["capabilities"]["tools"].is_object(), "got {disc}");
+    assert!(result["serverInfo"]["name"].is_string(), "got {disc}");
+
+    // List results must carry resultType plus cache hints (ttlMs/cacheScope).
+    let list = s.request("tools/list", json!({}));
+    let lresult = list
+        .get("result")
+        .unwrap_or_else(|| panic!("no tools/list result: {list}"));
+    assert_eq!(lresult["resultType"], json!("complete"), "got {list}");
+    assert!(lresult["ttlMs"].as_u64().is_some(), "got {list}");
+    let scope = lresult["cacheScope"].as_str().unwrap_or_default();
+    assert!(scope == "public" || scope == "private", "got {list}");
+
+    // Call results must carry resultType on both the success and unknown-tool paths.
+    let call = s.request(
+        "tools/call",
+        json!({ "name": "ace_workspace_status", "arguments": { "action": "status" } }),
+    );
+    let cresult = call
+        .get("result")
+        .unwrap_or_else(|| panic!("no tools/call result: {call}"));
+    assert_eq!(cresult["resultType"], json!("complete"), "got {call}");
+
+    let bad = s.request("tools/call", json!({ "name": "nope", "arguments": {} }));
+    let bresult = bad
+        .get("result")
+        .unwrap_or_else(|| panic!("no result: {bad}"));
+    assert_eq!(bresult["resultType"], json!("complete"), "got {bad}");
+    assert_eq!(bresult["isError"], json!(true), "got {bad}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_missing_required_argument_is_an_error() {
     let dir = workspace("args");
     index(&dir);
