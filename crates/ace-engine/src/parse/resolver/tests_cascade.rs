@@ -260,12 +260,8 @@ mod cascade_tests {
             "CREATE TEMP TABLE IF NOT EXISTS _edge_scope(edge_id INTEGER PRIMARY KEY);",
         )
         .unwrap();
-        for (conf, sql) in [
-            (0.95, L1_SQL),
-            (0.90, L2_SQL),
-            (0.85, L3_SQL),
-            (0.75, L4_SQL),
-        ] {
+        // L3 runs in Rust (`apply_l3`) rather than a single SQL JOIN statement.
+        for (conf, sql) in [(0.95, L1_SQL), (0.90, L2_SQL), (0.75, L4_SQL)] {
             for scoped in [false, true] {
                 let stmt = format!("EXPLAIN {}", with_scope(sql, scoped));
                 tx.prepare(&stmt).unwrap_or_else(|e| {

@@ -1073,6 +1073,46 @@ fn test_embedding_text_leaves_chinese_bodies_untouched() {
 }
 
 #[test]
+fn test_unembedded_chunks_prioritizes_hub_files_and_public_symbols() {
+    let (store, dir) = temp_store("unembedded_priority");
+    store
+        .conn()
+        .execute_batch(
+            "INSERT INTO files(id, rel_path, language, size_bytes, mtime_ns, content_hash, indexed_at)
+               VALUES (1, 'src/cold_priv.rs', 'rust', 10, 1, X'01', 1),
+                      (2, 'src/cold_pub.rs', 'rust', 10, 1, X'02', 1),
+                      (3, 'src/hub.rs', 'rust', 10, 1, X'03', 1);
+             INSERT INTO symbols(id, file_id, parent_symbol_id, name, qualified_name, kind,
+                                 signature, visibility, start_line, end_line, start_byte, end_byte)
+               VALUES (10, 1, NULL, 'priv_fn', 'priv_fn', 'function', 'fn priv_fn()', 'private', 1, 1, 0, 10),
+                      (20, 2, NULL, 'pub_fn', 'pub_fn', 'function', 'pub fn pub_fn()', 'public', 1, 1, 0, 10),
+                      (30, 3, NULL, 'hub_fn', 'hub_fn', 'function', 'fn hub_fn()', 'private', 1, 1, 0, 10);
+             INSERT INTO chunks(id, file_id, primary_symbol_id, rel_path, symbol_name,
+                                content_only_hash, start_line, end_line, non_ws_chars, content, pretokenized)
+               VALUES (1, 1, 10, 'src/cold_priv.rs', 'priv_fn', X'A1', 1, 1, 10, 'priv', 'priv'),
+                      (2, 2, 20, 'src/cold_pub.rs', 'pub_fn', X'A2', 1, 1, 10, 'pub', 'pub'),
+                      (3, 3, 30, 'src/hub.rs', 'hub_fn', X'A3', 1, 1, 10, 'hub', 'hub');
+             INSERT INTO edges(src_file_id, src_symbol_id, dst_file_id, dst_symbol_id,
+                               dst_name_hint, edge_kind, call_line, confidence, source)
+               VALUES (1, 10, 3, 30, 'hub_fn', 'calls', 1, 0.9, 'ast'),
+                      (2, 20, 3, 30, 'hub_fn', 'calls', 1, 0.9, 'ast');",
+        )
+        .unwrap();
+
+    let order: Vec<Vec<u8>> = store
+        .get_unembedded_chunks("test-model")
+        .unwrap()
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
+    // Hub file (in_deg=2) comes first, then public symbol, then unreferenced private symbol.
+    assert_eq!(order, vec![vec![0xA3], vec![0xA2], vec![0xA1]]);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn test_open_validates_and_initializes_schema_version() {
     let (store, dir) = temp_store("schema_version_check");
     let db_path = dir.join("index.db");

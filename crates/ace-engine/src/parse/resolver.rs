@@ -88,18 +88,19 @@ pub fn resolve_edges_in_tx_scoped(
     )?;
 
     let mut total = 0usize;
-    for (conf, sql) in [
-        (0.95f64, L1_SQL),
-        (0.90f64, L2_SQL),
-        (0.85f64, L3_SQL),
-        (0.75f64, L4_SQL),
-    ] {
+    for (conf, sql) in [(0.95f64, L1_SQL), (0.90f64, L2_SQL), (0.75f64, L4_SQL)] {
         total += apply_level(tx, conf, &with_scope(sql, scoped))?;
         if conf == 0.90 {
             // Level 2 also covers the caller's package (same directory in Go/Java/Python).
             // This has to run before level 4, otherwise the global-unique rule resolves the
             // same edge first and the package match can never be reached.
             total += apply_l2_package_scope(tx, scoped)?;
+            // Level 3 runs in Rust with a pre-indexed `(symbol_name, lower_type_suffix)` map.
+            // The SQL JOIN on `s.name = e.dst_name_hint` multiplied common method names
+            // (`new`, `clone`, `from`, `default`) into millions of pairs and ran LOWER/substr
+            // plus correlated EXISTS per pair (~13.3 s of a 13.8 s cold resolve on 4k Rust
+            // files).
+            total += apply_l3(tx, scoped)?;
         }
         if conf == 0.95 {
             // L1 includes re-export penetration (PRD §5.4), so the chain walk must land
@@ -382,58 +383,274 @@ SELECT edge_id, sym_id, file_id, 0.90 FROM (
 ///
 /// Two ways a receiver names a type:
 ///
-/// 1. It *is* the type -- `SqliteStore::new()`, `AceError::Storage(..)`. This is what the
-///    level used to match, and it is the minority of real calls.
+/// 1. It *is* the type -- `SqliteStore::new()`, `AceError::Storage(..)`.
 /// 2. It is a *variable* whose declared type is known -- `store.fts_search()`, where the
-///    enclosing function takes `store: &mut SqliteStore`. `symbol_locals` carries the
-///    parameter types, so the join can go through them.
+///    enclosing function takes `store: &mut SqliteStore` (recorded in `symbol_locals`).
 ///
-/// Without (2) the level resolved 9.6% of method calls: receivers are almost always
-/// variables (`store`, `tx`, `stmt`, `out`, `row`), never type names.
-const L3_SQL: &str = r#"
-SELECT edge_id, sym_id, file_id, 0.85 FROM (
-    SELECT e.id      AS edge_id,
-           s.id      AS sym_id,
-           s.file_id AS file_id,
-           ROW_NUMBER() OVER (
-               PARTITION BY e.id
-               ORDER BY CASE WHEN e.call_arity IS NOT NULL AND s.arity = e.call_arity THEN 0 ELSE 1 END,
-                        CASE WHEN L.type_name IS NOT NULL THEN 0 ELSE 1 END,
-                        s.id
-           ) AS rn
-    FROM edges e
-    JOIN symbols s
-      ON s.name = e.dst_name_hint
-     AND (
-            LOWER(s.qualified_name) = LOWER(e.receiver_hint) || '::' || LOWER(e.dst_name_hint)
-         -- Suffix equality instead of `LIKE '%::' || receiver || '::' || name`. A `LIKE`
-         -- pattern built from a column treats `_` and `%` in the receiver as wildcards, and
-         -- `_` is the normal spelling of a receiver (`store_guard`, `tx_ctx`): receiver `a_b`
-         -- also matched a symbol qualified as `aXb::m`. `substr(x, -n)` counts characters
-         -- from the right and returns the whole string when n exceeds its length, so this is
-         -- exactly the old pattern with the wildcards gone -- `%` could only ever match the
-         -- empty string here, since the literal `::` follows it.
-         OR substr(LOWER(s.qualified_name), -(length(e.receiver_hint) + length(e.dst_name_hint) + 4))
-            = '::' || LOWER(e.receiver_hint) || '::' || LOWER(e.dst_name_hint)
-         OR EXISTS (
-                SELECT 1 FROM symbol_locals L
-                WHERE L.symbol_id = e.src_symbol_id
-                  AND L.name = e.receiver_hint
-                  AND (
-                      LOWER(s.qualified_name) = LOWER(L.type_name) || '::' || LOWER(e.dst_name_hint)
-                   OR substr(LOWER(s.qualified_name), -(length(L.type_name) + length(e.dst_name_hint) + 4))
-                      = '::' || LOWER(L.type_name) || '::' || LOWER(e.dst_name_hint)
-                  )
-            )
-         )
-    LEFT JOIN symbol_locals L
-      ON L.symbol_id = e.src_symbol_id AND L.name = e.receiver_hint
-    WHERE e.dst_symbol_id IS NULL AND e.source = 'ast' AND e.receiver_hint IS NOT NULL
-      -- A receiver call that resolves to its own enclosing symbol is a mismatched receiver,
-      -- not recursion (`self.foo()` has no receiver by the time it reaches here).
-      AND (e.src_symbol_id IS NULL OR s.id <> e.src_symbol_id){scope}
-) WHERE rn = 1
-"#;
+/// Implemented in Rust with a `(name, ascii_lower_type_suffix) -> symbols` index rather than
+/// a SQL `JOIN symbols s ON s.name = e.dst_name_hint`, which hits quadratic blowup on common
+/// method names (`new`, `clone`, `from`, `default`) and evaluates `LOWER`/`substr`/`EXISTS`
+/// for every pair. Matches the exact SQLite ASCII `LOWER()` semantics and tie-breaking order
+/// `(arity match, s.id ASC)`.
+fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
+    struct PendingEdge {
+        id: i64,
+        src_symbol_id: Option<i64>,
+        dst_name: String,
+        receiver: String,
+        call_arity: Option<i64>,
+    }
+
+    let mut pending: Vec<PendingEdge> = Vec::new();
+    {
+        let sql = with_scope(
+            "SELECT e.id, e.src_symbol_id, e.dst_name_hint, e.receiver_hint, e.call_arity
+               FROM edges e
+              WHERE e.dst_symbol_id IS NULL AND e.source = 'ast'
+                AND e.receiver_hint IS NOT NULL{scope}",
+            scoped,
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingEdge {
+                id: r.get(0)?,
+                src_symbol_id: r.get(1)?,
+                dst_name: r.get(2)?,
+                receiver: r.get(3)?,
+                call_arity: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            pending.push(row?);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    // Load `symbol_locals` entries relevant to the pending edges.
+    let mut locals: HashMap<(i64, String), Vec<String>> = HashMap::new();
+    if scoped {
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _l3_src_syms(sym_id INTEGER PRIMARY KEY);
+             DELETE FROM _l3_src_syms;",
+        )?;
+        {
+            let mut src_syms: Vec<i64> = pending.iter().filter_map(|e| e.src_symbol_id).collect();
+            src_syms.sort_unstable();
+            src_syms.dedup();
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO _l3_src_syms(sym_id) VALUES (?1)")?;
+            for id in src_syms {
+                ins.execute(params![id])?;
+            }
+        }
+        let mut stmt = tx.prepare(
+            "SELECT L.symbol_id, L.name, L.type_name
+               FROM _l3_src_syms ss
+               JOIN symbol_locals L ON L.symbol_id = ss.sym_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (sym_id, name, type_name) = row?;
+            locals
+                .entry((sym_id, name))
+                .or_default()
+                .push(type_name.to_ascii_lowercase());
+        }
+        drop(stmt);
+        tx.execute_batch("DELETE FROM _l3_src_syms;")?;
+    } else {
+        let mut stmt = tx.prepare("SELECT symbol_id, name, type_name FROM symbol_locals")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (sym_id, name, type_name) = row?;
+            locals
+                .entry((sym_id, name))
+                .or_default()
+                .push(type_name.to_ascii_lowercase());
+        }
+    }
+
+    // Collect the exact `dst_name -> {lower_type_suffix}` map requested by pending edges so
+    // the symbol index only stores entries that can match an edge (and each name is stored
+    // once rather than cloned into every key tuple).
+    let mut needed: HashMap<String, HashSet<String>> = HashMap::new();
+    for e in &pending {
+        let entry = needed.entry(e.dst_name.clone()).or_default();
+        entry.insert(e.receiver.to_ascii_lowercase());
+        if let Some(src_sym) = e.src_symbol_id {
+            if let Some(types) = locals.get(&(src_sym, e.receiver.clone())) {
+                for t in types {
+                    entry.insert(t.clone());
+                }
+            }
+        }
+    }
+
+    type SuffixMap = HashMap<String, Vec<(i64, i64, Option<i64>)>>;
+    let mut sym_index: HashMap<String, SuffixMap> = HashMap::with_capacity(needed.len());
+    let mut index_symbol =
+        |sym_id: i64, file_id: i64, name: String, qname: String, arity: Option<i64>| {
+            let Some(wanted_suffixes) = needed.get(&name) else {
+                return;
+            };
+            let q_lower = qname.to_ascii_lowercase();
+            let n_lower = name.to_ascii_lowercase();
+            // Match `q_lower == type || "::" || n_lower` or `q_lower` ending with `"::" || type || "::" || n_lower`.
+            let suffix_len = n_lower.len() + 2;
+            if q_lower.len() < suffix_len || !q_lower.ends_with(&n_lower) {
+                return;
+            }
+            let prefix_end = q_lower.len() - n_lower.len();
+            if !q_lower[..prefix_end].ends_with("::") {
+                return;
+            }
+            let prefix = &q_lower[..prefix_end - 2];
+
+            let mut add_match = |tail: &str| {
+                if wanted_suffixes.contains(tail) {
+                    sym_index
+                        .entry(name.clone())
+                        .or_default()
+                        .entry(tail.to_string())
+                        .or_default()
+                        .push((sym_id, file_id, arity));
+                }
+            };
+            // Full prefix (for `LOWER(qualified_name) = LOWER(type) || '::' || LOWER(name)`).
+            add_match(prefix);
+            // Every `::`-aligned suffix of `prefix` (for `'::' || LOWER(type) || '::' || LOWER(name)`).
+            for (pos, _) in prefix.match_indices("::") {
+                add_match(&prefix[pos + 2..]);
+            }
+        };
+
+    if scoped {
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _l3_names(name TEXT PRIMARY KEY);
+             DELETE FROM _l3_names;",
+        )?;
+        {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO _l3_names(name) VALUES (?1)")?;
+            for name in needed.keys() {
+                ins.execute(params![name])?;
+            }
+        }
+        let mut stmt = tx.prepare(
+            "SELECT s.id, s.file_id, s.name, s.qualified_name, s.arity
+               FROM _l3_names n
+               JOIN symbols s ON s.name = n.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, file_id, name, qname, arity) = row?;
+            index_symbol(id, file_id, name, qname, arity);
+        }
+        drop(stmt);
+        tx.execute_batch("DELETE FROM _l3_names;")?;
+    } else {
+        let mut stmt =
+            tx.prepare("SELECT id, file_id, name, qualified_name, arity FROM symbols")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, file_id, name, qname, arity) = row?;
+            index_symbol(id, file_id, name, qname, arity);
+        }
+    }
+    drop(needed);
+
+    tx.execute_batch("DELETE FROM _edge_match;")?;
+    let mut matched = 0usize;
+    {
+        let mut ins = tx.prepare_cached(
+            "INSERT OR REPLACE INTO _edge_match(edge_id, sym_id, file_id, conf)
+             VALUES (?1, ?2, ?3, 0.85)",
+        )?;
+        for e in &pending {
+            let Some(by_suffix) = sym_index.get(e.dst_name.as_str()) else {
+                continue;
+            };
+            let mut best: Option<((u8, i64), i64)> = None;
+            let mut consider = |cands: &[(i64, i64, Option<i64>)]| {
+                for &(sym_id, file_id, arity) in cands {
+                    if e.src_symbol_id == Some(sym_id) {
+                        continue;
+                    }
+                    let arity_rank = match (e.call_arity, arity) {
+                        (Some(a), Some(b)) if a == b => 0u8,
+                        _ => 1u8,
+                    };
+                    let key = (arity_rank, sym_id);
+                    if best.is_none_or(|(cur, _)| key < cur) {
+                        best = Some((key, file_id));
+                    }
+                }
+            };
+
+            let recv_lower = e.receiver.to_ascii_lowercase();
+            if let Some(cands) = by_suffix.get(recv_lower.as_str()) {
+                consider(cands);
+            }
+            if let Some(src_sym) = e.src_symbol_id {
+                if let Some(types) = locals.get(&(src_sym, e.receiver.clone())) {
+                    for t in types {
+                        if let Some(cands) = by_suffix.get(t.as_str()) {
+                            consider(cands);
+                        }
+                    }
+                }
+            }
+
+            if let Some(((_, sym_id), file_id)) = best {
+                ins.execute(params![e.id, sym_id, file_id])?;
+                matched += 1;
+            }
+        }
+    }
+
+    if matched == 0 {
+        return Ok(0);
+    }
+    tx.execute(
+        "UPDATE edges SET
+             dst_symbol_id = m.sym_id,
+             dst_file_id   = m.file_id,
+             confidence    = 0.85
+         FROM _edge_match m
+         WHERE edges.id = m.edge_id AND edges.dst_symbol_id IS NULL",
+        [],
+    )?;
+    tx.execute_batch("DELETE FROM _edge_match;")?;
+    Ok(matched)
+}
 
 /// L4: globally unique *public* name.
 ///
@@ -610,19 +827,15 @@ fn apply_l5_with_candidates(tx: &Transaction, scoped: bool) -> rusqlite::Result<
         ))
     })?;
 
-    // Rows arrive ordered by edge id, so a running group keeps each edge's candidates together.
-    let mut grouped: Vec<(i64, String, Option<i64>, Vec<Candidate>)> = Vec::new();
-    for row in rows {
-        let (edge_id, src_path, call_arity, cand) = row?;
-        match grouped.last_mut() {
-            Some((id, _, _, list)) if *id == edge_id => list.push(cand),
-            _ => grouped.push((edge_id, src_path, call_arity, vec![cand])),
-        }
-    }
-    drop(stmt);
-
-    let mut resolved = 0usize;
-    for (edge_id, src_path, call_arity, cands) in grouped {
+    // Stream rows ordered by `edge_id`, processing one group at a time so we never buffer
+    // every ambiguous edge and up to 15 candidates (with cloned path strings) in memory at once.
+    let flush_group = |edge_id: i64,
+                       src_path: String,
+                       call_arity: Option<i64>,
+                       cands: Vec<Candidate>,
+                       ins_cand: &mut rusqlite::Statement<'_>,
+                       ins_pick: &mut rusqlite::Statement<'_>|
+     -> rusqlite::Result<()> {
         // PRD §5.4 ordering: common directory prefix depth, then arity match, then public.
         let mut ranked: Vec<((usize, u8, u8), Candidate)> = cands
             .into_iter()
@@ -641,19 +854,14 @@ fn apply_l5_with_candidates(tx: &Transaction, scoped: bool) -> rusqlite::Result<
 
         // Record the top 3 so ambiguity stays inspectable downstream.
         for (i, (key, c)) in ranked.iter().take(3).enumerate() {
-            tx.execute(
-                "INSERT OR REPLACE INTO edge_candidates
-                     (edge_id, rank, symbol_id, dir_depth, arity_match, is_public)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    edge_id,
-                    i as i64 + 1,
-                    c.sym_id,
-                    key.0 as i64,
-                    key.1 as i64,
-                    key.2 as i64
-                ],
-            )?;
+            ins_cand.execute(params![
+                edge_id,
+                i as i64 + 1,
+                c.sym_id,
+                key.0 as i64,
+                key.1 as i64,
+                key.2 as i64
+            ])?;
         }
 
         let dominated = match (ranked.first(), ranked.get(1)) {
@@ -662,17 +870,57 @@ fn apply_l5_with_candidates(tx: &Transaction, scoped: bool) -> rusqlite::Result<
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if !dominated {
-            continue;
+        if dominated {
+            let top = &ranked[0].1;
+            ins_pick.execute(params![edge_id, top.sym_id, top.file_id])?;
         }
-        let top = &ranked[0].1;
-        tx.execute(
-            "INSERT OR REPLACE INTO _l5_pick(edge_id, sym_id, file_id) VALUES (?1, ?2, ?3)",
-            params![edge_id, top.sym_id, top.file_id],
+        Ok(())
+    };
+
+    let mut ins_cand = tx.prepare_cached(
+        "INSERT OR REPLACE INTO edge_candidates
+             (edge_id, rank, symbol_id, dir_depth, arity_match, is_public)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut ins_pick = tx.prepare_cached(
+        "INSERT OR REPLACE INTO _l5_pick(edge_id, sym_id, file_id) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut current: Option<(i64, String, Option<i64>, Vec<Candidate>)> = None;
+    for row in rows {
+        let (edge_id, src_path, call_arity, cand) = row?;
+        match current.as_mut() {
+            Some((id, _, _, list)) if *id == edge_id => list.push(cand),
+            Some(_) => {
+                let (prev_id, prev_path, prev_arity, prev_cands) = current
+                    .replace((edge_id, src_path, call_arity, vec![cand]))
+                    .unwrap_or((0, String::new(), None, Vec::new()));
+                flush_group(
+                    prev_id,
+                    prev_path,
+                    prev_arity,
+                    prev_cands,
+                    &mut ins_cand,
+                    &mut ins_pick,
+                )?;
+            }
+            None => current = Some((edge_id, src_path, call_arity, vec![cand])),
+        }
+    }
+    if let Some((prev_id, prev_path, prev_arity, prev_cands)) = current {
+        flush_group(
+            prev_id,
+            prev_path,
+            prev_arity,
+            prev_cands,
+            &mut ins_cand,
+            &mut ins_pick,
         )?;
     }
+    drop(ins_cand);
+    drop(ins_pick);
+    drop(stmt);
 
-    resolved += tx.execute(
+    let resolved = tx.execute(
         "UPDATE edges SET
              dst_symbol_id = m.sym_id,
              dst_file_id   = m.file_id,

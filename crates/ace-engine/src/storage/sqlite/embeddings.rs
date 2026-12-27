@@ -24,7 +24,20 @@ impl SqliteStore {
                  -- file-only form; an inner join here would silently stop embedding them.
                  LEFT JOIN symbols s ON s.id = c.primary_symbol_id
                  LEFT JOIN symbols p ON p.id = s.parent_symbol_id
-                 ORDER BY c.id ASC",
+                 LEFT JOIN (
+                     SELECT dst_file_id AS file_id, COUNT(*) AS in_deg
+                     FROM edges
+                     WHERE dst_file_id IS NOT NULL
+                     GROUP BY dst_file_id
+                 ) deg ON deg.file_id = c.file_id
+                 -- Embed high-value code first (hub files by inbound edges, then public
+                 -- exported symbols, then symbolized chunks) so a long CPU embed run makes
+                 -- core APIs semantically searchable right away rather than waiting for an
+                 -- arbitrary alphabetical walk to finish.
+                 ORDER BY COALESCE(deg.in_deg, 0) DESC,
+                          CASE WHEN s.visibility = 'public' THEN 0 ELSE 1 END ASC,
+                          CASE WHEN c.primary_symbol_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+                          c.id ASC",
             )
             .map_err(|e| AceError::Storage(e.to_string()))?;
         let rows = stmt

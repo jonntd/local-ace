@@ -72,7 +72,7 @@ impl SqliteStore {
              LIMIT ?3";
             let mut stmt = self
                 .conn
-                .prepare(sql)
+                .prepare_cached(sql)
                 .map_err(|e| AceError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(
@@ -100,7 +100,7 @@ impl SqliteStore {
              LIMIT ?2";
             let mut stmt = self
                 .conn
-                .prepare(sql)
+                .prepare_cached(sql)
                 .map_err(|e| AceError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![fts_query, POOL_SCAN_LIMIT], |row| {

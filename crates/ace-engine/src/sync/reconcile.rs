@@ -7,10 +7,10 @@ use crate::storage::sqlite::SqliteStore;
 use ace_core::config::AceConfig;
 use ace_core::error::{AceError, AceResult};
 use ignore::WalkBuilder;
-use rayon::prelude::*;
 use rusqlite::params;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -256,43 +256,46 @@ pub fn reconcile_workspace(
     // edge table. An incremental run must not, or every edit pays for the whole repository.
     let mut scope = ScopeBuilder::new(!store.is_empty()?);
 
-    // Open the write transaction lazily so a run whose candidates all yield `Prepared::Nothing`
-    // (for example, unignored binary files or unchanged files on a 1-second-mtime filesystem)
-    // neither opens a SQLite write transaction nor creates temp tables (§8-10).
-    // Wrapping `conn` in `Option` lets NLL prove the mutable borrow happens at most once
-    // when lazily starting the write transaction inside the loop.
-    let mut conn_slot = Some(store.conn_mut());
-    let mut tx_opt: Option<rusqlite::Transaction<'_>> = None;
+    // Temporarily lift the connection page cache during a cold build (without touching
+    // `SCHEMA_DDL` or steady-state `serve` RSS) only modestly: deferring FTS5 triggers and
+    // secondary indexes already removes most of the old `pread` thrashing, and keeping the
+    // boost at 32 MiB avoids blowing the 350 MB RSS budget on 300k+ chunk builds.
+    let boost_cache = !scope.enabled && candidates.len() >= PARALLEL_MIN_FILES;
+    if boost_cache {
+        let _ = store.conn().execute_batch("PRAGMA cache_size = -32000;");
+    }
+    struct ColdCacheGuard<'a> {
+        conn: &'a rusqlite::Connection,
+        restore: bool,
+    }
+    impl Drop for ColdCacheGuard<'_> {
+        fn drop(&mut self) {
+            if self.restore {
+                let _ = self.conn.execute_batch("PRAGMA cache_size = -16000;");
+            }
+        }
+    }
 
-    let threads = reconcile_threads(cfg.sync.reconcile_threads);
-    // Below this size the pool costs more to spawn than the work it saves.
-    let pool = (candidates.len() >= PARALLEL_MIN_FILES)
-        .then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .ok()
-        })
-        .flatten();
+    let reconcile_result: AceResult<ReconcileReport> = (|| {
+        // Open the write transaction lazily so a run whose candidates all yield `Prepared::Nothing`
+        // (for example, unignored binary files or unchanged files on a 1-second-mtime filesystem)
+        // neither opens a SQLite write transaction nor creates temp tables (§8-10).
+        // Wrapping `conn` in `Option` lets NLL prove the mutable borrow happens at most once
+        // when lazily starting the write transaction inside the loop.
+        let mut conn_slot = Some(store.conn_mut());
+        let mut tx_opt: Option<rusqlite::Transaction<'_>> = None;
 
-    let mut limit_written = recorded_limit == Some(current_limit);
+        let threads = reconcile_threads(cfg.sync.reconcile_threads);
+        let mut limit_written = recorded_limit == Some(current_limit);
 
-    for batch in candidates.chunks(PREPARE_BATCH) {
-        let prepared: Vec<Prepared> = match &pool {
-            Some(p) => p.install(|| {
-                batch
-                    .par_iter()
-                    .map(|c| prepare_file(c, cfg, &existing))
-                    .collect()
-            }),
-            None => batch
-                .iter()
-                .map(|c| prepare_file(c, cfg, &existing))
-                .collect(),
-        };
-        for item in prepared {
+        let defer_cold_ddl =
+            !scope.enabled && existing.is_empty() && candidates.len() >= PARALLEL_MIN_FILES;
+        let mut deferred_indexes: Vec<(String, String)> = Vec::new();
+        let mut deferred_triggers: Vec<(String, String)> = Vec::new();
+
+        let mut handle_prepared = |item: Prepared| -> AceResult<()> {
             if matches!(item, Prepared::Nothing) {
-                continue;
+                return Ok(());
             }
             let tx = match tx_opt.as_ref() {
                 Some(t) => t,
@@ -312,93 +315,348 @@ pub fn reconcile_workspace(
                         .map_err(|e| AceError::Storage(e.to_string()))?;
                         limit_written = true;
                     }
+                    // On an empty cold build, maintaining secondary B-trees and firing the
+                    // `chunks_ai` FTS5 trigger per row costs ~2.3x more than bulk-inserting and
+                    // building them once. Capture the live DDL from `sqlite_master` inside this
+                    // transaction so there is no hardcoded schema drift and any error rolls back
+                    // atomically with every index and trigger intact.
+                    if defer_cold_ddl {
+                        capture_and_drop_cold_ddl(
+                            &t,
+                            &mut deferred_indexes,
+                            &mut deferred_triggers,
+                        )?;
+                    }
                     tx_opt.insert(t)
                 }
             };
-            apply_prepared(tx, item, &mut report, now_ts, cfg, &mut scope)?;
-        }
-    }
+            apply_prepared(tx, item, &mut report, now_ts, cfg, &mut scope, &existing)
+        };
 
-    if !vanished.is_empty() && tx_opt.is_none() {
-        let conn = conn_slot
-            .take()
-            .ok_or_else(|| AceError::Storage("Reconcile connection moved".into()))?;
-        let t = conn
-            .transaction()
-            .map_err(|e| AceError::Storage(e.to_string()))?;
-        if !limit_written {
-            t.execute(
-                "INSERT INTO meta_state(key, value) VALUES ('workspace_max_file_bytes', ?1)
+        // Below this size (or with one thread) spawning workers costs more than it saves.
+        if candidates.len() < PARALLEL_MIN_FILES || threads <= 1 {
+            for c in &candidates {
+                handle_prepared(prepare_file(c, cfg, &existing))?;
+            }
+        } else {
+            // Bounded sliding-window pipeline: workers continuously parse while the main thread
+            // writes to SQLite, eliminating the old per-batch barrier where one large file or a
+            // SQLite write phase left every other core idle. Indices are issued strictly in
+            // `[next_write, next_write + window)` and drained in order, so row/id order stays
+            // identical to serial execution, memory stays bounded to `window` files, and the
+            // worker holding `next_write` can never block waiting for window space.
+            struct PipelineState {
+                next_issue: usize,
+                next_write: usize,
+                active_workers: usize,
+                aborted: bool,
+                ready: BTreeMap<usize, Prepared>,
+            }
+            struct WorkerGuard<'a> {
+                pair: &'a (Mutex<PipelineState>, Condvar),
+            }
+            impl Drop for WorkerGuard<'_> {
+                fn drop(&mut self) {
+                    let (lock, cvar) = self.pair;
+                    if let Ok(mut st) = lock.lock() {
+                        st.active_workers = st.active_workers.saturating_sub(1);
+                        cvar.notify_all();
+                    }
+                }
+            }
+
+            let total = candidates.len();
+            let worker_count = threads.min(total);
+            let window = (worker_count * 8).max(PREPARE_BATCH);
+            let shared = (
+                Mutex::new(PipelineState {
+                    next_issue: 0,
+                    next_write: 0,
+                    active_workers: worker_count,
+                    aborted: false,
+                    ready: BTreeMap::new(),
+                }),
+                Condvar::new(),
+            );
+            let candidates_ref = &candidates;
+            let existing_ref = &existing;
+
+            let pipeline_res: AceResult<()> = std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    let shared_ref = &shared;
+                    s.spawn(move || {
+                        let _guard = WorkerGuard { pair: shared_ref };
+                        let (lock, cvar) = shared_ref;
+                        loop {
+                            let idx = {
+                                let mut st = match lock.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                loop {
+                                    if st.aborted || st.next_issue >= total {
+                                        return;
+                                    }
+                                    if st.next_issue < st.next_write + window {
+                                        let idx = st.next_issue;
+                                        st.next_issue += 1;
+                                        break idx;
+                                    }
+                                    st = match cvar.wait(st) {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                }
+                            };
+                            let item = prepare_file(&candidates_ref[idx], cfg, existing_ref);
+                            let mut st = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            if st.aborted {
+                                return;
+                            }
+                            st.ready.insert(idx, item);
+                            if idx == st.next_write {
+                                cvar.notify_all();
+                            }
+                        }
+                    });
+                }
+
+                let (lock, cvar) = &shared;
+                let mut drained: Vec<Prepared> = Vec::with_capacity(16);
+                loop {
+                    drained.clear();
+                    let done = {
+                        let mut st = lock.lock().map_err(|_| {
+                            AceError::Internal("reconcile pipeline lock poisoned".into())
+                        })?;
+                        while st.next_write < total
+                            && !st.ready.contains_key(&st.next_write)
+                            && st.active_workers > 0
+                        {
+                            st = cvar.wait(st).map_err(|_| {
+                                AceError::Internal("reconcile pipeline lock poisoned".into())
+                            })?;
+                        }
+                        if st.next_write >= total {
+                            true
+                        } else if !st.ready.contains_key(&st.next_write) {
+                            st.aborted = true;
+                            cvar.notify_all();
+                            return Err(AceError::Internal(
+                                "reconcile worker exited before finishing batch".into(),
+                            ));
+                        } else {
+                            loop {
+                                let key = st.next_write;
+                                let Some(item) = st.ready.remove(&key) else {
+                                    break;
+                                };
+                                st.next_write += 1;
+                                drained.push(item);
+                            }
+                            cvar.notify_all();
+                            false
+                        }
+                    };
+                    if done {
+                        break;
+                    }
+                    for item in drained.drain(..) {
+                        if let Err(e) = handle_prepared(item) {
+                            if let Ok(mut st) = lock.lock() {
+                                st.aborted = true;
+                                cvar.notify_all();
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(())
+            });
+            pipeline_res?;
+        }
+
+        if !vanished.is_empty() && tx_opt.is_none() {
+            let conn = conn_slot
+                .take()
+                .ok_or_else(|| AceError::Storage("Reconcile connection moved".into()))?;
+            let t = conn
+                .transaction()
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            if !limit_written {
+                t.execute(
+                    "INSERT INTO meta_state(key, value) VALUES ('workspace_max_file_bytes', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![current_limit.to_string()],
+                    params![current_limit.to_string()],
+                )
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+            }
+            tx_opt = Some(t);
+        }
+
+        let Some(tx) = tx_opt else {
+            return Ok(report);
+        };
+
+        for old_rel in &vanished {
+            delete_indexed_file(&tx, old_rel, &mut scope)?;
+            report.deleted += 1;
+        }
+
+        // Materialise the scope as a temp table the resolver's SQL can join against. It is built
+        // after every write so it reflects the final state of the tree, not the state mid-run.
+        if scope.enabled && (report.added_or_updated > 0 || report.deleted > 0) {
+            build_edge_scope(&tx, &scope)?;
+        }
+
+        if !deferred_indexes.is_empty() {
+            // Recreate secondary indexes before the resolver runs (it queries `idx_symbols_name`,
+            // `idx_imports_alias`, `idx_edges_src_file`, etc.). FTS5 rebuild and triggers run
+            // after `resolve_edges` (which never touches `chunks_fts`) so the two working sets
+            // do not overlap in memory.
+            restore_cold_indexes(&tx, &deferred_indexes)?;
+            if boost_cache {
+                let _ = tx.execute_batch("PRAGMA cache_size = -16000; PRAGMA shrink_memory;");
+            }
+        }
+
+        if report.added_or_updated > 0 || report.deleted > 0 {
+            // Chunks belonging to deleted or re-chunked files leave orphaned queue entries behind.
+            // Without this the outbox grows forever and `outbox_pending` stops meaning anything.
+            // It lives inside this branch because that is the only way an orphan can appear: the
+            // queue rows and the chunks they point at are written in this same transaction, so a
+            // run that writes nothing cannot have produced one.
+            tx.execute(
+                "DELETE FROM outbox_events WHERE chunk_id NOT IN (SELECT id FROM chunks)",
+                [],
             )
             .map_err(|e| AceError::Storage(e.to_string()))?;
-        }
-        tx_opt = Some(t);
-    }
 
-    let Some(tx) = tx_opt else {
-        return Ok(report);
-    };
-
-    for old_rel in &vanished {
-        delete_indexed_file(&tx, old_rel, &mut scope)?;
-        report.deleted += 1;
-    }
-
-    // Materialise the scope as a temp table the resolver's SQL can join against. It is built
-    // after every write so it reflects the final state of the tree, not the state mid-run.
-    if scope.enabled && (report.added_or_updated > 0 || report.deleted > 0) {
-        build_edge_scope(&tx, &scope)?;
-    }
-
-    if report.added_or_updated > 0 || report.deleted > 0 {
-        // Chunks belonging to deleted or re-chunked files leave orphaned queue entries behind.
-        // Without this the outbox grows forever and `outbox_pending` stops meaning anything.
-        // It lives inside this branch because that is the only way an orphan can appear: the
-        // queue rows and the chunks they point at are written in this same transaction, so a
-        // run that writes nothing cannot have produced one.
-        tx.execute(
-            "DELETE FROM outbox_events WHERE chunk_id NOT IN (SELECT id FROM chunks)",
-            [],
-        )
-        .map_err(|e| AceError::Storage(e.to_string()))?;
-
-        // Re-parsing or deleting a file drops its symbols, and the FK cascade nulls
-        // `dst_symbol_id` / `dst_file_id` on every edge that pointed at them -- but it leaves
-        // `confidence` behind. Those edges then look resolved (they sort above genuine L5
-        // matches and inflate relatedness) while pointing at nothing. Reset them so the
-        // cascade actually reads as "unresolved" and the resolver can re-target them.
-        //
-        // SCIP edges are exempt: their confidence is compiler-grade ground truth, and an
-        // unresolved `dst_symbol_id` there means the symbol lookup failed at import time, not
-        // that the edge is stale. Resetting them silently downgraded a 1.00 edge to a 0.40
-        // guess on the next reconcile. File-level import edges are exempt for the same
-        // reason from the other side: their confidence is not a binding guess at all, and
-        // `sync_import_edges` owns their lifecycle (a stale one is deleted, not zeroed).
-        //
-        // Deliberately not scoped: the pass is a repair for rows in *any* state a past run
-        // left behind, not just this run's cascades -- `test_ast_edges_are_still_reset_and_
-        // reresolved` pins that. The cost is carried by the `idx_edges_stale_ast` partial
-        // index (empty in steady state), so the sweep is a probe, not a scan; `INDEXED BY`
-        // is load-bearing because the planner otherwise prefers `idx_edges_dst_sym`, whose
-        // multi-million NULL run is exactly what made this UPDATE the dominant cost of a
-        // single-file reconcile (measured ~0.4 s CPU warm / ~2.4 s cold at 3.9M edges
-        // before the index; ~0 ms after).
-        tx.execute(
-            "UPDATE edges INDEXED BY idx_edges_stale_ast
+            // Re-parsing or deleting a file drops its symbols, and the FK cascade nulls
+            // `dst_symbol_id` / `dst_file_id` on every edge that pointed at them -- but it leaves
+            // `confidence` behind. Those edges then look resolved (they sort above genuine L5
+            // matches and inflate relatedness) while pointing at nothing. Reset them so the
+            // cascade actually reads as "unresolved" and the resolver can re-target them.
+            //
+            // SCIP edges are exempt: their confidence is compiler-grade ground truth, and an
+            // unresolved `dst_symbol_id` there means the symbol lookup failed at import time, not
+            // that the edge is stale. Resetting them silently downgraded a 1.00 edge to a 0.40
+            // guess on the next reconcile. File-level import edges are exempt for the same
+            // reason from the other side: their confidence is not a binding guess at all, and
+            // `sync_import_edges` owns their lifecycle (a stale one is deleted, not zeroed).
+            //
+            // Deliberately not scoped: the pass is a repair for rows in *any* state a past run
+            // left behind, not just this run's cascades -- `test_ast_edges_are_still_reset_and_
+            // reresolved` pins that. The cost is carried by the `idx_edges_stale_ast` partial
+            // index (empty in steady state), so the sweep is a probe, not a scan; `INDEXED BY`
+            // is load-bearing because the planner otherwise prefers `idx_edges_dst_sym`, whose
+            // multi-million NULL run is exactly what made this UPDATE the dominant cost of a
+            // single-file reconcile (measured ~0.4 s CPU warm / ~2.4 s cold at 3.9M edges
+            // before the index; ~0 ms after).
+            tx.execute(
+                "UPDATE edges INDEXED BY idx_edges_stale_ast
                 SET confidence = 0.0, dst_file_id = NULL
               WHERE dst_symbol_id IS NULL AND confidence > 0.0
                 AND source NOT IN ('scip', 'import')",
-            [],
-        )
-        .map_err(|e| AceError::Storage(e.to_string()))?;
-        resolve_edges_in_tx_scoped(&tx, scope.enabled, &scope.files, Some(workspace_root))
+                [],
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+            resolve_edges_in_tx_scoped(&tx, scope.enabled, &scope.files, Some(workspace_root))
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+        }
+
+        if !deferred_triggers.is_empty() {
+            let _ = tx.execute_batch("PRAGMA shrink_memory;");
+            restore_cold_fts_and_triggers(&tx, &deferred_triggers)?;
+        }
+
+        tx.commit().map_err(|e| AceError::Storage(e.to_string()))?;
+        Ok(report)
+    })();
+    let _guard = ColdCacheGuard {
+        conn: store.conn(),
+        restore: boost_cache,
+    };
+    reconcile_result
+}
+
+/// Capture explicit secondary indexes on the bulk-loaded tables and triggers on `chunks`,
+/// then drop them for the duration of a cold-build transaction. Autoindexes (`sql IS NULL`,
+/// e.g. `UNIQUE` constraints) stay active.
+fn capture_and_drop_cold_ddl(
+    tx: &rusqlite::Transaction<'_>,
+    indexes: &mut Vec<(String, String)>,
+    triggers: &mut Vec<(String, String)>,
+) -> AceResult<()> {
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT name, sql FROM sqlite_master
+                  WHERE type = 'index' AND sql IS NOT NULL
+                    AND tbl_name IN ('files', 'symbols', 'chunks', 'imports', 'edges', 'symbol_locals')",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for r in rows {
+            indexes.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+    }
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT name, sql FROM sqlite_master
+                  WHERE type = 'trigger' AND sql IS NOT NULL AND tbl_name = 'chunks'",
+            )
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for r in rows {
+            triggers.push(r.map_err(|e| AceError::Storage(e.to_string()))?);
+        }
+    }
+    for (name, _) in triggers.iter() {
+        let escaped = name.replace('"', "\"\"");
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{escaped}\";"))
             .map_err(|e| AceError::Storage(e.to_string()))?;
     }
+    for (name, _) in indexes.iter() {
+        let escaped = name.replace('"', "\"\"");
+        tx.execute_batch(&format!("DROP INDEX IF EXISTS \"{escaped}\";"))
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+    }
+    Ok(())
+}
 
-    tx.commit().map_err(|e| AceError::Storage(e.to_string()))?;
-    Ok(report)
+fn restore_cold_indexes(
+    tx: &rusqlite::Transaction<'_>,
+    indexes: &[(String, String)],
+) -> AceResult<()> {
+    for (_, sql) in indexes {
+        tx.execute_batch(sql)
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn restore_cold_fts_and_triggers(
+    tx: &rusqlite::Transaction<'_>,
+    triggers: &[(String, String)],
+) -> AceResult<()> {
+    if !triggers.is_empty() {
+        tx.execute_batch("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+        for (_, sql) in triggers {
+            tx.execute_batch(sql)
+                .map_err(|e| AceError::Storage(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The set of edges an incremental reconcile could possibly change.
@@ -615,6 +873,7 @@ fn oversized_prepared(
         hash,
         status: "skipped_large",
         ast: AstExtractResult::default(),
+        parent_indices: Vec::new(),
         chunks: Vec::new(),
     }))
 }
@@ -627,10 +886,12 @@ struct ChangedFile {
     hash: [u8; 32],
     status: &'static str,
     ast: AstExtractResult,
-    /// Each chunk paired with the index of the symbol whose body contains it. The id is not
-    /// known yet -- symbol rows are only inserted in the write phase -- so the attribution is
-    /// resolved by position here and by `sym_ids[idx]` later.
-    chunks: Vec<(ExtractedChunk, Option<usize>)>,
+    /// Precomputed parent symbol index for each entry in `ast.symbols` (computed once on the
+    /// worker thread and shared between chunk scope breadcrumbs and `symbols.parent_symbol_id`).
+    parent_indices: Vec<Option<usize>>,
+    /// Each chunk paired with its owning symbol index and precomputed blake3 content hash.
+    /// Hashing happens on the worker thread so the single SQLite writer thread stays light.
+    chunks: Vec<(ExtractedChunk, Option<usize>, [u8; 32])>,
 }
 
 /// `workspace.reconcile_threads`, with `0` meaning "auto" as documented in the PRD: half the
@@ -722,36 +983,30 @@ fn prepare_file(
 
     let text = String::from_utf8_lossy(&bytes);
 
-    let (ast, chunks) = if status == "ready" {
+    let (ast, parent_indices, chunks) = if status == "ready" {
         let ast = extract_symbols_and_calls(lang, &text);
-        let mut spans: Vec<SymbolSpan> = ast
+        let raw_spans: Vec<(u32, u32)> = ast
             .symbols
             .iter()
-            .map(|s| SymbolSpan {
+            .map(|s| (s.start_line, s.end_line))
+            .collect();
+        // PRD 5.3 breadcrumb: smallest-strictly-containing rule, computed once here and reused
+        // when persisting `symbols.parent_symbol_id`.
+        let parent_indices = compute_parent_indices(&raw_spans);
+        let spans: Vec<SymbolSpan> = ast
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SymbolSpan {
                 name: s.name.clone(),
                 kind: s.kind.clone(),
                 start_line: s.start_line,
                 end_line: s.end_line,
-                scope_label: String::new(),
+                scope_label: parent_indices[i]
+                    .map(|j| ast.symbols[j].qualified_name.clone())
+                    .unwrap_or_default(),
             })
             .collect();
-        // PRD 5.3 breadcrumb: a chunk of symbol i is prefixed with the parent
-        // symbol's qualified name (the same smallest-strictly-containing rule
-        // applied to parent_symbol_id), so a lexical match can tell
-        // Store::save from Tx::save without opening the file.
-        for i in 0..spans.len() {
-            let parent = (0..spans.len())
-                .filter(|j| {
-                    *j != i
-                        && spans[*j].start_line <= spans[i].start_line
-                        && spans[*j].end_line >= spans[i].end_line
-                        && (spans[*j].start_line < spans[i].start_line
-                            || spans[*j].end_line > spans[i].end_line)
-                })
-                .min_by_key(|j| (spans[*j].end_line.saturating_sub(spans[*j].start_line), *j))
-                .map(|j| ast.symbols[j].qualified_name.clone());
-            spans[i].scope_label = parent.unwrap_or_default();
-        }
         let chunks = chunk_source_with_symbols(&c.rel, &text, &cfg.chunking, &spans)
             .into_iter()
             .map(|ch| {
@@ -766,12 +1021,13 @@ fn prepare_file(
                     .filter(|(_, s)| s.start_line <= ch.start_line && s.end_line >= ch.start_line)
                     .min_by_key(|(_, s)| s.end_line.saturating_sub(s.start_line))
                     .map(|(i, _)| i);
-                (ch, idx)
+                let ch_hash = *blake3::hash(ch.content.as_bytes()).as_bytes();
+                (ch, idx, ch_hash)
             })
             .collect();
-        (ast, chunks)
+        (ast, parent_indices, chunks)
     } else {
-        (AstExtractResult::default(), Vec::new())
+        (AstExtractResult::default(), Vec::new(), Vec::new())
     };
 
     Prepared::Changed(Box::new(ChangedFile {
@@ -782,8 +1038,50 @@ fn prepare_file(
         hash: *hash.as_bytes(),
         status,
         ast,
+        parent_indices,
         chunks,
     }))
+}
+
+fn compute_parent_indices(spans: &[(u32, u32)]) -> Vec<Option<usize>> {
+    let mut out = vec![None; spans.len()];
+    if spans.len() <= 64 {
+        for (i, &(start, end)) in spans.iter().enumerate() {
+            out[i] = spans
+                .iter()
+                .enumerate()
+                .filter(|&(j, &(s2, e2))| {
+                    j != i && s2 <= start && e2 >= end && (s2 < start || e2 > end)
+                })
+                .min_by_key(|&(j, &(s2, e2))| (e2.saturating_sub(s2), j))
+                .map(|(j, _)| j);
+        }
+        return out;
+    }
+
+    // For large files, sweep sorted intervals with an active enclosing stack to avoid O(n^2).
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_unstable_by_key(|&i| (spans[i].0, std::cmp::Reverse(spans[i].1), i));
+    let mut stack: Vec<usize> = Vec::new();
+    for i in order {
+        let (s, e) = spans[i];
+        while let Some(&top) = stack.last() {
+            if spans[top].1 < e {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        out[i] = stack
+            .iter()
+            .rev()
+            .copied()
+            .find(|&j| spans[j].0 < s || spans[j].1 > e);
+        if stack.last().is_none_or(|&top| spans[top] != spans[i]) {
+            stack.push(i);
+        }
+    }
+    out
 }
 
 /// Delete one indexed file and make its old symbol names part of the resolution scope.
@@ -825,6 +1123,7 @@ fn apply_prepared(
     now_ts: i64,
     cfg: &AceConfig,
     scope: &mut ScopeBuilder,
+    existing: &HashMap<String, (i64, i64, Vec<u8>)>,
 ) -> AceResult<()> {
     match prepared {
         Prepared::Nothing => Ok(()),
@@ -842,7 +1141,7 @@ fn apply_prepared(
             report.unchanged += 1;
             Ok(())
         }
-        Prepared::Changed(f) => write_changed(tx, *f, report, now_ts, cfg, scope),
+        Prepared::Changed(f) => write_changed(tx, *f, report, now_ts, cfg, scope, existing),
     }
 }
 
@@ -853,6 +1152,7 @@ fn write_changed(
     now_ts: i64,
     cfg: &AceConfig,
     scope: &mut ScopeBuilder,
+    existing: &HashMap<String, (i64, i64, Vec<u8>)>,
 ) -> AceResult<()> {
     if scope.enabled {
         // The names this file defines *now* are half the scope: an edge anywhere in the repo
@@ -884,8 +1184,12 @@ fn write_changed(
         scope.names.extend(old);
     }
 
-    tx.execute("DELETE FROM files WHERE rel_path = ?1", params![f.rel])
-        .map_err(|e| AceError::Storage(e.to_string()))?;
+    if existing.contains_key(&f.rel) {
+        tx.prepare_cached("DELETE FROM files WHERE rel_path = ?1")
+            .map_err(|e| AceError::Storage(e.to_string()))?
+            .execute(params![f.rel])
+            .map_err(|e| AceError::Storage(e.to_string()))?;
+    }
 
     tx.execute(
         "INSERT INTO files(rel_path, language, size_bytes, mtime_ns, content_hash, status, indexed_at)
@@ -959,30 +1263,13 @@ fn write_changed(
     }
 
     // Record containment so `symbol_outline` can nest methods under their type and
-    // honour max_depth. parent_symbol_id was always NULL before this, which made the
-    // declared max_depth parameter impossible to implement.
-    let spans: Vec<(u32, u32)> = f
-        .ast
-        .symbols
-        .iter()
-        .map(|s| (s.start_line, s.end_line))
-        .collect();
-    for i in 0..spans.len() {
-        let (start, end) = spans[i];
-        let parent = spans
-            .iter()
-            .enumerate()
-            .filter(|(j, (s2, e2))| {
-                *j != i && *s2 <= start && *e2 >= end && (*s2 < start || *e2 > end)
-            })
-            .min_by_key(|(_, (s2, e2))| e2.saturating_sub(*s2))
-            .map(|(j, _)| sym_ids[j]);
-        if let Some(parent_id) = parent {
-            tx.execute(
-                "UPDATE symbols SET parent_symbol_id = ?1 WHERE id = ?2",
-                params![parent_id, sym_ids[i]],
-            )
-            .map_err(|e| AceError::Storage(e.to_string()))?;
+    // honour max_depth. Indices were computed once on the worker thread.
+    for (i, parent_opt) in f.parent_indices.iter().enumerate() {
+        if let Some(j) = *parent_opt {
+            tx.prepare_cached("UPDATE symbols SET parent_symbol_id = ?1 WHERE id = ?2")
+                .map_err(|e| AceError::Storage(e.to_string()))?
+                .execute(params![sym_ids[j], sym_ids[i]])
+                .map_err(|e| AceError::Storage(e.to_string()))?;
         }
     }
 
@@ -1026,12 +1313,11 @@ fn write_changed(
         .map_err(|e| AceError::Storage(e.to_string()))?;
     }
 
-    for (c, sym_idx) in &f.chunks {
+    for (c, sym_idx, ch_hash) in &f.chunks {
         let (primary_sym_id, sym_name) = match sym_idx {
             Some(i) => (Some(sym_ids[*i]), f.ast.symbols[*i].name.as_str()),
             None => (None, c.symbol_name.as_str()),
         };
-        let ch_hash = blake3::hash(c.content.as_bytes());
         // `prepare_cached` rather than `execute`: the statement is re-prepared on every call
         // otherwise, and a cold index runs this query once per chunk. The cache lives on the
         // connection, so it survives across files and across reconciles.
@@ -1045,7 +1331,7 @@ fn write_changed(
             primary_sym_id,
             f.rel,
             sym_name,
-            ch_hash.as_bytes().as_slice(),
+            ch_hash.as_slice(),
             c.start_line,
             c.end_line,
             c.non_ws_chars as i64,
@@ -1834,6 +2120,46 @@ mod tests {
             content.contains("fn f7("),
             "chunk attributed to f7 must contain f7's body, got: {:?}",
             content
+        );
+
+        // Guard the deferred cold-build path (cache boost + dropped indexes/FTS triggers):
+        // after reconcile returns, `cache_size` is back at -16000, `chunks_fts` matches newly
+        // indexed content, and every trigger & secondary index matches the serial schema.
+        let cache_size: i64 = store
+            .conn()
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            cache_size, -16000,
+            "cold-build cache boost must be restored"
+        );
+        let fts_hits: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'f7'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fts_hits >= 1, "chunks_fts must be rebuilt after cold load");
+        let schema_of = |dir: &Path| -> Vec<(String, String, String)> {
+            let s = store_for(dir);
+            let mut stmt = s
+                .conn()
+                .prepare(
+                    "SELECT type, name, sql FROM sqlite_master
+                      WHERE sql IS NOT NULL ORDER BY type, name",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            schema_of(&dirs[0]),
+            schema_of(&dirs[1]),
+            "deferred cold-build DDL must restore every index and trigger verbatim"
         );
 
         for dir in &dirs {

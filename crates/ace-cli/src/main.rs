@@ -323,6 +323,13 @@ fn main() -> Result<()> {
                         Default::default()
                     }
                 };
+                // The structural index (files, chunks, FTS5, symbols, edges, git history) is now
+                // committed and queryable. Clear `INDEX_BUILDING_KEY` before entering the
+                // potentially multi-minute embedding drain so a concurrent `serve` can answer
+                // lexical and symbol-graph queries immediately instead of returning
+                // ERR_INDEX_BUILDING until every vector finishes. (The outer cleanup below still
+                // covers errors raised before this point.)
+                let _ = store.clear_meta(mcp_server::INDEX_BUILDING_KEY);
 
                 let mut embedded_new = 0usize;
                 // Whether a provider is *configured*, not whether this run embedded anything.
