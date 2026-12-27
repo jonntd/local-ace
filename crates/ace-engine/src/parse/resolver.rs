@@ -430,7 +430,7 @@ fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
 
     // Load `symbol_locals` entries relevant to the pending edges.
     let mut locals: HashMap<(i64, String), Vec<String>> = HashMap::new();
-    if scoped {
+    let locals_sql = if scoped {
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS _l3_src_syms(sym_id INTEGER PRIMARY KEY);
              DELETE FROM _l3_src_syms;",
@@ -444,29 +444,14 @@ fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
                 ins.execute(params![id])?;
             }
         }
-        let mut stmt = tx.prepare(
-            "SELECT L.symbol_id, L.name, L.type_name
-               FROM _l3_src_syms ss
-               JOIN symbol_locals L ON L.symbol_id = ss.sym_id",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (sym_id, name, type_name) = row?;
-            locals
-                .entry((sym_id, name))
-                .or_default()
-                .push(type_name.to_ascii_lowercase());
-        }
-        drop(stmt);
-        tx.execute_batch("DELETE FROM _l3_src_syms;")?;
+        "SELECT L.symbol_id, L.name, L.type_name
+           FROM _l3_src_syms ss
+           JOIN symbol_locals L ON L.symbol_id = ss.sym_id"
     } else {
-        let mut stmt = tx.prepare("SELECT symbol_id, name, type_name FROM symbol_locals")?;
+        "SELECT symbol_id, name, type_name FROM symbol_locals"
+    };
+    {
+        let mut stmt = tx.prepare(locals_sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -481,6 +466,9 @@ fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
                 .or_default()
                 .push(type_name.to_ascii_lowercase());
         }
+    }
+    if scoped {
+        tx.execute_batch("DELETE FROM _l3_src_syms;")?;
     }
 
     // Collect the exact `dst_name -> {lower_type_suffix}` map requested by pending edges so
@@ -537,7 +525,7 @@ fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
             }
         };
 
-    if scoped {
+    let symbols_sql = if scoped {
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS _l3_names(name TEXT PRIMARY KEY);
              DELETE FROM _l3_names;",
@@ -548,29 +536,14 @@ fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
                 ins.execute(params![name])?;
             }
         }
-        let mut stmt = tx.prepare(
-            "SELECT s.id, s.file_id, s.name, s.qualified_name, s.arity
-               FROM _l3_names n
-               JOIN symbols s ON s.name = n.name",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, file_id, name, qname, arity) = row?;
-            index_symbol(id, file_id, name, qname, arity);
-        }
-        drop(stmt);
-        tx.execute_batch("DELETE FROM _l3_names;")?;
+        "SELECT s.id, s.file_id, s.name, s.qualified_name, s.arity
+           FROM _l3_names n
+           JOIN symbols s ON s.name = n.name"
     } else {
-        let mut stmt =
-            tx.prepare("SELECT id, file_id, name, qualified_name, arity FROM symbols")?;
+        "SELECT id, file_id, name, qualified_name, arity FROM symbols"
+    };
+    {
+        let mut stmt = tx.prepare(symbols_sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -584,6 +557,9 @@ fn apply_l3(tx: &Transaction, scoped: bool) -> rusqlite::Result<usize> {
             let (id, file_id, name, qname, arity) = row?;
             index_symbol(id, file_id, name, qname, arity);
         }
+    }
+    if scoped {
+        tx.execute_batch("DELETE FROM _l3_names;")?;
     }
     drop(needed);
 

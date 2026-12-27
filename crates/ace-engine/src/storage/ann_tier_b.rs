@@ -3,7 +3,7 @@ use ace_core::config::StorageTierConfig;
 use ace_core::error::{AceError, AceResult};
 use half::f16;
 use rayon::prelude::*;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 const ANN_MAGIC: &[u8; 8] = b"ACEANNB2";
@@ -45,7 +45,11 @@ pub struct TierBPartitionedIndex {
     probe: usize,
     fingerprint: u64,
     centroids: Vec<Vec<f32>>,
-    buckets: Vec<Vec<(i64, Vec<u16>)>>,
+    /// Per-bucket `(start_item_idx, item_len)` slice into `chunk_ids` and `vectors`.
+    bucket_ranges: Vec<(usize, usize)>,
+    chunk_ids: Vec<i64>,
+    /// Flattened row-major normalized f16 bit patterns (`len == chunk_ids.len() * dim`).
+    vectors: Vec<u16>,
 }
 
 impl TierBPartitionedIndex {
@@ -62,7 +66,9 @@ impl TierBPartitionedIndex {
                 probe,
                 fingerprint: store_fingerprint(store),
                 centroids: Vec::new(),
-                buckets: Vec::new(),
+                bucket_ranges: Vec::new(),
+                chunk_ids: Vec::new(),
+                vectors: Vec::new(),
             };
         }
         let k = num_partitions.max(1).min(n);
@@ -125,9 +131,28 @@ impl TierBPartitionedIndex {
             }
         }
 
-        let mut buckets: Vec<Vec<(i64, Vec<u16>)>> = vec![Vec::new(); k];
-        for (idx, item) in items.into_iter().enumerate() {
-            buckets[assignments[idx]].push(item);
+        // Pack items into contiguous `chunk_ids` + `vectors` buffers grouped by bucket,
+        // avoiding one heap allocation per vector while preserving within-bucket order.
+        let mut counts = vec![0usize; k];
+        for &c in &assignments {
+            counts[c] += 1;
+        }
+        let mut bucket_ranges = Vec::with_capacity(k);
+        let mut cursor = vec![0usize; k];
+        let mut offset = 0usize;
+        for c in 0..k {
+            bucket_ranges.push((offset, counts[c]));
+            cursor[c] = offset;
+            offset += counts[c];
+        }
+        let mut chunk_ids = vec![0i64; n];
+        let mut vectors = vec![0u16; n * dim];
+        for (idx, (cid, bits)) in items.into_iter().enumerate() {
+            let slot = cursor[assignments[idx]];
+            cursor[assignments[idx]] = slot + 1;
+            chunk_ids[slot] = cid;
+            let vec_start = slot * dim;
+            vectors[vec_start..vec_start + dim].copy_from_slice(&bits);
         }
 
         Self {
@@ -135,7 +160,9 @@ impl TierBPartitionedIndex {
             probe: probe.max(1).min(k),
             fingerprint: store_fingerprint(store),
             centroids,
-            buckets,
+            bucket_ranges,
+            chunk_ids,
+            vectors,
         }
     }
 
@@ -144,7 +171,7 @@ impl TierBPartitionedIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.buckets.iter().map(|b| b.len()).sum()
+        self.chunk_ids.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -201,14 +228,15 @@ impl TierBPartitionedIndex {
                 f.write_all(&(self.dim as u32).to_le_bytes())?;
                 f.write_all(&(self.centroids.len() as u32).to_le_bytes())?;
                 f.write_all(&self.fingerprint.to_le_bytes())?;
-                for (cent, bucket) in self.centroids.iter().zip(self.buckets.iter()) {
+                for (cent, &(start, len)) in self.centroids.iter().zip(self.bucket_ranges.iter()) {
                     for &v in cent {
                         f.write_all(&v.to_le_bytes())?;
                     }
-                    f.write_all(&(bucket.len() as u32).to_le_bytes())?;
-                    for (cid, bits) in bucket {
-                        f.write_all(&cid.to_le_bytes())?;
-                        for &b in bits {
+                    f.write_all(&(len as u32).to_le_bytes())?;
+                    for idx in start..start + len {
+                        f.write_all(&self.chunk_ids[idx].to_le_bytes())?;
+                        let vec_start = idx * self.dim;
+                        for &b in &self.vectors[vec_start..vec_start + self.dim] {
                             f.write_all(&b.to_le_bytes())?;
                         }
                     }
@@ -234,131 +262,127 @@ impl TierBPartitionedIndex {
     }
 
     pub fn load_from_disk(path: &Path, probe: usize) -> AceResult<Self> {
-        let read_u16 = |data: &[u8], pos: usize| -> AceResult<u16> {
-            let slice = data
-                .get(pos..pos + 2)
-                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            let arr: [u8; 2] = slice
-                .try_into()
-                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            Ok(u16::from_le_bytes(arr))
-        };
-        let read_u32 = |data: &[u8], pos: usize| -> AceResult<u32> {
-            let slice = data
-                .get(pos..pos + 4)
-                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            let arr: [u8; 4] = slice
-                .try_into()
-                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            Ok(u32::from_le_bytes(arr))
-        };
-        let read_u64 = |data: &[u8], pos: usize| -> AceResult<u64> {
-            let slice = data
-                .get(pos..pos + 8)
-                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            let arr: [u8; 8] = slice
-                .try_into()
-                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            Ok(u64::from_le_bytes(arr))
-        };
-        let read_i64 = |data: &[u8], pos: usize| -> AceResult<i64> {
-            let slice = data
-                .get(pos..pos + 8)
-                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            let arr: [u8; 8] = slice
-                .try_into()
-                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            Ok(i64::from_le_bytes(arr))
-        };
-        let read_f32 = |data: &[u8], pos: usize| -> AceResult<f32> {
-            let slice = data
-                .get(pos..pos + 4)
-                .ok_or_else(|| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            let arr: [u8; 4] = slice
-                .try_into()
-                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
-            let v = f32::from_le_bytes(arr);
-            if !v.is_finite() {
-                return Err(AceError::Storage(
-                    "Corrupt Tier B ANN centroid (non-finite float)".into(),
-                ));
-            }
-            Ok(v)
-        };
+        let file = std::fs::File::open(path)?;
+        let file_len = file.metadata()?.len();
+        // Stream through a bounded buffer instead of `std::fs::read` so loading a large
+        // Tier B file does not keep a full raw byte copy alongside the parsed vectors.
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
 
-        let data = std::fs::read(path)?;
-        if data.len() < 24 || &data[0..8] != ANN_MAGIC {
+        let mut header = [0u8; 24];
+        if file_len < header.len() as u64 {
             return Err(AceError::Storage("Invalid Tier B ANN header".into()));
         }
-        let dim = read_u32(&data, 8)? as usize;
-        let k = read_u32(&data, 12)? as usize;
-        let fingerprint = read_u64(&data, 16)?;
-        let mut pos = 24usize;
+        reader
+            .read_exact(&mut header)
+            .map_err(|_| AceError::Storage("Invalid Tier B ANN header".into()))?;
+        if &header[0..8] != ANN_MAGIC {
+            return Err(AceError::Storage("Invalid Tier B ANN header".into()));
+        }
+        let dim = u32::from_le_bytes(
+            header[8..12]
+                .try_into()
+                .map_err(|_| AceError::Storage("Invalid Tier B ANN header".into()))?,
+        ) as usize;
+        let k = u32::from_le_bytes(
+            header[12..16]
+                .try_into()
+                .map_err(|_| AceError::Storage("Invalid Tier B ANN header".into()))?,
+        ) as usize;
+        let fingerprint = u64::from_le_bytes(
+            header[16..24]
+                .try_into()
+                .map_err(|_| AceError::Storage("Invalid Tier B ANN header".into()))?,
+        );
+        let mut pos = header.len() as u64;
 
-        let cent_bytes = dim
+        let cent_bytes = (dim as u64)
             .checked_mul(4)
             .and_then(|b| b.checked_add(4))
             .ok_or_else(|| AceError::Storage("Invalid Tier B ANN dimension".into()))?;
-        let min_all_centroids = k
+        let min_all_centroids = (k as u64)
             .checked_mul(cent_bytes)
             .ok_or_else(|| AceError::Storage("Invalid Tier B ANN partition count".into()))?;
         if pos
             .checked_add(min_all_centroids)
-            .is_none_or(|end| end > data.len())
+            .is_none_or(|end| end > file_len)
         {
             return Err(AceError::Storage("Truncated Tier B ANN file".into()));
         }
-        let item_bytes = dim
+        let item_bytes = (dim as u64)
             .checked_mul(2)
             .and_then(|b| b.checked_add(8))
             .ok_or_else(|| AceError::Storage("Invalid Tier B ANN item size".into()))?;
+        let item_bytes_usize = usize::try_from(item_bytes)
+            .map_err(|_| AceError::Storage("Invalid Tier B ANN item size".into()))?;
 
+        // Reserve the exact upper bound implied by remaining bytes after centroid headers so
+        // `chunk_ids` and `vectors` grow at most once without risking OOM on corrupt headers.
+        let payload_budget = file_len.saturating_sub(pos + min_all_centroids);
+        let est_items = (payload_budget / item_bytes) as usize;
         let mut centroids = Vec::with_capacity(k);
-        let mut buckets = Vec::with_capacity(k);
+        let mut bucket_ranges = Vec::with_capacity(k);
+        let mut chunk_ids = Vec::with_capacity(est_items);
+        let mut vectors = Vec::with_capacity(est_items.saturating_mul(dim));
+        let mut item_buf = vec![0u8; item_bytes_usize];
+        let mut u32_buf = [0u8; 4];
 
         for _ in 0..k {
-            if pos
-                .checked_add(cent_bytes)
-                .is_none_or(|end| end > data.len())
-            {
+            if pos.checked_add(cent_bytes).is_none_or(|end| end > file_len) {
                 return Err(AceError::Storage("Truncated Tier B ANN file".into()));
             }
             let mut cent = Vec::with_capacity(dim);
             for _ in 0..dim {
-                let v = read_f32(&data, pos)?;
+                reader
+                    .read_exact(&mut u32_buf)
+                    .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+                let v = f32::from_le_bytes(u32_buf);
+                if !v.is_finite() {
+                    return Err(AceError::Storage(
+                        "Corrupt Tier B ANN centroid (non-finite float)".into(),
+                    ));
+                }
                 cent.push(v);
                 pos += 4;
             }
-            let b_len = read_u32(&data, pos)? as usize;
+            reader
+                .read_exact(&mut u32_buf)
+                .map_err(|_| AceError::Storage("Truncated Tier B ANN file".into()))?;
+            let b_len = u32::from_le_bytes(u32_buf) as usize;
             pos += 4;
-            let bucket_bytes = b_len
+            let bucket_bytes = (b_len as u64)
                 .checked_mul(item_bytes)
                 .ok_or_else(|| AceError::Storage("Invalid Tier B bucket size".into()))?;
             if pos
                 .checked_add(bucket_bytes)
-                .is_none_or(|end| end > data.len())
+                .is_none_or(|end| end > file_len)
             {
                 return Err(AceError::Storage("Truncated Tier B bucket".into()));
             }
-            let mut bucket = Vec::with_capacity(b_len);
+            let start = chunk_ids.len();
             for _ in 0..b_len {
-                let cid = read_i64(&data, pos)?;
-                pos += 8;
-                let mut bits = Vec::with_capacity(dim);
-                for _ in 0..dim {
-                    let b = read_u16(&data, pos)?;
+                reader
+                    .read_exact(&mut item_buf)
+                    .map_err(|_| AceError::Storage("Truncated Tier B bucket".into()))?;
+                let cid = i64::from_le_bytes(
+                    item_buf[0..8]
+                        .try_into()
+                        .map_err(|_| AceError::Storage("Truncated Tier B bucket".into()))?,
+                );
+                chunk_ids.push(cid);
+                let vec_bytes = &item_buf[8..];
+                for pair in vec_bytes.chunks_exact(2) {
+                    let b = u16::from_le_bytes([pair[0], pair[1]]);
                     if !f16::from_bits(b).to_f32().is_finite() {
                         return Err(AceError::Storage(
                             "Corrupt Tier B ANN vector (non-finite f16)".into(),
                         ));
                     }
-                    bits.push(b);
-                    pos += 2;
+                    vectors.push(b);
                 }
-                bucket.push((cid, bits));
+                pos += item_bytes;
             }
             centroids.push(cent);
-            buckets.push(bucket);
+            bucket_ranges.push((start, b_len));
         }
 
         Ok(Self {
@@ -366,7 +390,9 @@ impl TierBPartitionedIndex {
             probe: probe.max(1).min(k.max(1)),
             fingerprint,
             centroids,
-            buckets,
+            bucket_ranges,
+            chunk_ids,
+            vectors,
         })
     }
 
@@ -401,9 +427,13 @@ impl TierBPartitionedIndex {
 
         let mut hits = Vec::new();
         for (probe_pos, &(bucket_idx, _)) in cent_scores.iter().enumerate() {
-            for (cid, bits) in &self.buckets[bucket_idx] {
-                if allow(*cid) {
-                    hits.push((*cid, dot_f16_f32(bits, &q_norm)));
+            let (start, len) = self.bucket_ranges[bucket_idx];
+            for idx in start..start + len {
+                let cid = self.chunk_ids[idx];
+                if allow(cid) {
+                    let vec_start = idx * self.dim;
+                    let bits = &self.vectors[vec_start..vec_start + self.dim];
+                    hits.push((cid, dot_f16_f32(bits, &q_norm)));
                 }
             }
             if probe_pos + 1 >= self.probe && hits.len() >= k {

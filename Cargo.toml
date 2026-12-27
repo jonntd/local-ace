@@ -30,7 +30,10 @@ rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite", "vtab"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.40", features = ["full"] }
+# Narrowed from "full" to the features actually used across the workspace
+# (`Builder::new_current_thread().enable_all()`, `spawn_blocking`/`JoinSet`,
+# `sync::mpsc`, `time::sleep`, `fs::File`, `io::AsyncWriteExt`).
+tokio = { version = "1.40", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 toml = "0.8"
 toml_edit = "0.22"
 tracing = "0.1"
@@ -49,7 +52,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# Must stay "unwind": watcher (`catch_unwind`), HF download, embedder, and
+# conn_pool/session worker threads rely on unwinding to isolate panics without
+# aborting the entire `local-ace serve` MCP process.
+panic = "unwind"
 
 # cargo-dist builds release artifacts with this profile.
 [profile.dist]

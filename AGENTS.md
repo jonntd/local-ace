@@ -234,7 +234,7 @@ cargo run -- import-scip <dump.scip> --root .
 
 | 缺口 | 影响 | 处置 |
 |---|---|---|
-| CI 已定义但尚未接入 | 仓库无 remote，`.github/workflows/ci.yml` 不会自动触发；接入 GitHub 后按 §6.1 生效 | 接入前以本地命令为门禁，不得因「CI 会兜底」省略验证 |
+| CI 门禁与本地自验 | 已配置 remote `origin`（`https://github.com/jonntd/local-ace.git`）及 `.github/workflows/ci.yml`；推送前仍须在本地跑通 §6.1 同组命令 | 不得因「CI 会兜底」省略本地验证 |
 | 语义检索默认关闭（`embedding.provider = "disabled"`） | 向量通道及其约 2700 行开箱不运行；小模型（MiniLM 384 维）路线已实测 SLO 内可用（180k 块：serve 稳态 267.1 MiB、peek P95 77.6 ms、语义首开一次性 43 min），质量混合（EN +0.069 Hit@5 / MRR −0.075，ZH 持平——模型无中文）；0.6B 级模型 serve 恒超 2× SLO 且全量嵌入 ~18 h | 保持显式 opt-in；`doctor` 与 `index` 各打一行提示；模型选型（bge-small / 代码专用）为调优轴，见 `docs/perf-analysis.md` §13 |
 | Tier B 驻留内存随维数线性（`ann_tier_b.rs` 全量堆驻留，非 mmap） | 180k 块实测：384 维稳态 268.7 MiB ✓（真实 MiniLM 嵌入复验 267.1 MiB ✓，含模型驻留）但加载瞬态峰值 424–473 MiB 超 350 MB SLO；1024 维稳态 531.5 MiB ✗；0.6B 模型 serve 714.7 MiB ✗ 且查询嵌入 48 ms | 见 `docs/perf-analysis.md` §12–§13；修法（流式/mmap 加载、加载窗预算 carve-out、维数约束、SLO 修订）均动 §8 不变式相邻行为或 PRD，须维护者裁定后立项 |
 | 未解析调用边仍在 `edges` 里（`dst_symbol_id IS NULL`），本仓库约占 85% | 6 个 COUNT 查询耗时偏高；删掉可 0.85 ms → 0.11 ms | 前提是先把 `doctor` 的 `edges_bare_resolvable` 改成 reconcile 期计数器 |

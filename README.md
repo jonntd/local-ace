@@ -180,7 +180,7 @@ local-ace setup --root /path/to/repo --uninstall
 | 改文件前看关联模块 | `用 ace_related_files 看看和 src/storage/sqlite.rs 关联最紧的文件` |
 | 切分支后手动刷新索引 | `用 ace_workspace_status 执行 sync_now 刷新索引` |
 
-> **说明**：`local-ace serve` 启动时**会自动建索引并扫描 Git 历史**，运行期间修改文件也会自动增量更新，正常情况下**无需手动跑 `local-ace index`**。只有在超大仓库、或开启本地语义向量（首次需下载模型/生成向量）时，才建议先在终端手动执行一次 `local-ace index --root .`（避免客户端启动超时）；如果索引正在构建中，MCP 会先返回 `[ERR_INDEX_BUILDING]`。
+> **说明**：`local-ace serve` 启动时**会自动建索引并扫描 Git 历史**，运行期间修改文件也会自动增量更新，正常情况下**无需手动跑 `local-ace index`**。只有在超大仓库、或开启本地语义向量（首次需下载模型/生成向量）时，才建议先在终端手动执行一次 `local-ace index --root .`（避免客户端启动超时）；结构索引构建期间 MCP 会返回 `[ERR_INDEX_BUILDING]`，结构索引与 Git 扫描完成后即刻解除锁定，后续向量回填期间词法与符号图查询可正常响应。
 
 ---
 
@@ -212,14 +212,21 @@ export LOCAL_ACE_EMBEDDING_MODEL=Xenova/all-MiniLM-L6-v2
 
 | 模型 | 维度 | 体积 | 单条查询延迟 | 特点与适用场景 |
 |---|---:|---:|---:|---|
-| `Xenova/all-MiniLM-L6-v2` | 384 | 23 MB | 轻量快速 | 适合英文仓库与低内存预算（180k 块稳态 ~267 MiB）；无中文跨语言对齐 |
-| `onnx-community/F2LLM-v2-0.6B-ONNX` | 1024 | 581 MB | ~53–66 ms | 中英文跨语言代码检索质量显著更强（`setup --semantic on` 默认模型）；164k 块全量首次嵌入在纯 CPU 下需数小时，内存高于小模型 |
+| `Xenova/all-MiniLM-L6-v2` | 384 | 23 MB | `cold 3 / warm 2 ms` | 适合英文仓库与低内存预算（180k 块稳态 ~267 MiB）；无中文跨语言对齐 |
+| `onnx-community/F2LLM-v2-0.6B-ONNX` | 1024 | 581 MB | `cold 75 / warm 52 ms`（ORT CPU：`28 / 26 ms`） | 中英文跨语言代码检索质量显著更强（`setup --semantic on` 默认模型）；164k 块全量首次嵌入在纯 CPU 下需数小时，内存高于小模型 |
+
+> **后端建议**：上述两款 `int8` 量化模型在 macOS **ORT CoreML** 上实测反而比 CPU 慢 **4.8–8.1×**（动态形状子图重编译/回退），默认保持 `local-rten`（CPU）即可；若对 `0.6B` 单条查询延迟敏感，可选 `local-onnx`（CPU）。
 
 ---
 
 ## 6. 实测性能参考（`release` 构建）
 
-在 18,658 文件 / 66,494 符号 / 163,966 chunks / 818,325 边（909.8 MB DB）的 TypeScript monorepo 实测：
+### 全量冷建优化复测（`282d59a`，Rust 真实语料，关闭向量）
+
+- **3,988–3,992 `.rs` 文件 / ~77–83k chunks / ~202 MB DB**：冷建 p50 **`29.83 s` → `3.49 s`**（**~8.5×**，峰值 RSS `326 MiB`）
+- **9,976 `.rs` 文件 / 331,410 chunks / 625 MB DB**：冷建 **`14.17 s`**，峰值 RSS **`339.8 MiB`**（< `350 MiB`）
+
+### 历史基线（优化前，18,658 文件 / 66,494 符号 / 163,966 chunks / 818,325 边，909.8 MB DB 的 TypeScript monorepo）
 
 - **全量冷建索引（`--force`，关闭向量）**：`30.23 s`，峰值 RSS `194.3 MiB`
 - **无变更增量对账**：`0.21 s`，峰值 RSS `28.2 MiB`，不写库、不生成 `-wal`/`-shm`
